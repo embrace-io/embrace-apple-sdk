@@ -8,8 +8,8 @@ import Foundation
 /// Upload transport that answers requests with the responses mocked in `EmbraceHTTPMock`,
 /// without going through `URLSession`.
 ///
-/// Works on every platform, including watchOS, where `URLSession` ignores custom
-/// `URLProtocol` classes such as `EmbraceHTTPMock`.
+/// Works on every platform, including watchOS, where `EmbraceHTTPMock` doesn't intercept
+/// upload requests made through `URLSession`.
 package final class MockUploadTransport: EmbraceUploadTransport {
 
     private let queue = DispatchQueue(label: "com.embrace.test.mock_upload_transport", attributes: .concurrent)

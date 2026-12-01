@@ -18,24 +18,23 @@ extension EmbraceUpload {
 
         public let urlSessionConfiguration: URLSessionConfiguration
 
-        /// Transport used to send the uploads. When `nil`, a `URLSession` created with `urlSessionConfiguration` is used.
+        /// Transport used to send the uploads. When `nil`, a `URLSession` created with `urlSessionConfiguration` is used;
+        /// when set, `urlSessionConfiguration` is ignored.
         package let transport: EmbraceUploadTransport?
 
-        public convenience init(
+        public init(
             endpoints: EndpointOptions,
             cache: CacheOptions,
             metadata: MetadataOptions,
             redundancy: RedundancyOptions = RedundancyOptions(),
             urlSessionConfiguration: URLSessionConfiguration? = nil
         ) {
-            self.init(
-                endpoints: endpoints,
-                cache: cache,
-                metadata: metadata,
-                redundancy: redundancy,
-                urlSessionConfiguration: urlSessionConfiguration,
-                transport: nil
-            )
+            self.endpoints = endpoints
+            self.cache = cache
+            self.metadata = metadata
+            self.redundancy = redundancy
+            self.urlSessionConfiguration = urlSessionConfiguration ?? Options.defaultUrlSessionConfiguration()
+            self.transport = nil
         }
 
         package init(
@@ -43,14 +42,13 @@ extension EmbraceUpload {
             cache: CacheOptions,
             metadata: MetadataOptions,
             redundancy: RedundancyOptions = RedundancyOptions(),
-            urlSessionConfiguration: URLSessionConfiguration? = nil,
-            transport: EmbraceUploadTransport?
+            transport: EmbraceUploadTransport
         ) {
             self.endpoints = endpoints
             self.cache = cache
             self.metadata = metadata
             self.redundancy = redundancy
-            self.urlSessionConfiguration = urlSessionConfiguration ?? Options.defaultUrlSessionConfiguration()
+            self.urlSessionConfiguration = Options.defaultUrlSessionConfiguration()
             self.transport = transport
         }
 

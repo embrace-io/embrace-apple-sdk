@@ -117,8 +117,7 @@ class EmbraceUploadOperationTests: XCTestCase {
     }
 
     func test_successfulOperation_withURLSession() throws {
-        // `URLSession` ignores custom `URLProtocol` classes on watchOS, so `EmbraceHTTPMock` can't intercept the request there.
-        try XCTSkipIf(XCTestCase.isWatchOS(), "URLSession doesn't use custom URLProtocol classes on watchOS")
+        try XCTSkipIf(XCTestCase.isWatchOS(), "EmbraceHTTPMock doesn't intercept upload requests on watchOS")
 
         // given a real url session whose requests are answered by EmbraceHTTPMock
         let urlSessionConfig = URLSessionConfiguration.ephemeral
