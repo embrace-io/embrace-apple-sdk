@@ -11,7 +11,7 @@
         import EmbraceSemantics
     #endif
 
-    /// Frame accounting for one closed foreground part, with dropped frames in Android's 60fps reference units.
+    /// Frame accounting for one closed foreground part, with dropped frames in 60fps reference units.
     struct SmoothnessPartStats {
 
         /// The fixed frame rate all dropped-frame counts are normalized to.
@@ -23,8 +23,7 @@
         /// rendered.
         ///
         /// The display link fires at the display's refresh rate whether or not the app draws, so an idle
-        /// screen still counts 60 or 120 per second. Android's `frameCount` only counts rendered frames,
-        /// so ratios against it are not comparable across platforms.
+        /// screen still counts 60 or 120 per second.
         let frameCount: Int
 
         /// Total late time while the part was open, after the hang ceiling is applied, in 60fps

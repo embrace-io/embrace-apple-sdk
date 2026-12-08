@@ -321,6 +321,7 @@
                     attributes: [SpanSemantics.keyPrivate: "true"]
                 )
             else {
+                Embrace.logger.error("SmoothnessCaptureService: failed to create smoothness span for part \(partId)")
                 return
             }
 

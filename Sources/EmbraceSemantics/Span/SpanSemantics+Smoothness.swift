@@ -7,18 +7,17 @@ extension EmbraceType {
 }
 
 extension SpanSemantics {
-    /// Attribute keys for smoothness spans. Matches Android's `emb.smoothness` semconv.
+    /// Attribute keys for smoothness spans.
     public struct Smoothness {
         public static let name = "emb-smoothness"
 
         /// Display link ticks (vsyncs) while the span was open, not frames the app rendered. An idle
-        /// screen still counts at the display's refresh rate. Android's `frame_count` only counts rendered
-        /// frames, so ratios against it are not comparable across platforms.
+        /// screen still counts at the display's refresh rate.
         public static let keyFrameCount = "smoothness.frame_count"
 
-        /// Total late time while the span was open, in 60fps reference frames. On iOS this is main-thread
+        /// Total late time while the span was open, in 60fps reference frames. This is main-thread
         /// lateness only: frames missed in the commit, render server, or GPU while the main thread was
-        /// free are not counted, unlike Android, which includes render time.
+        /// free are not counted.
         public static let keyNormalizedDroppedFrames = "smoothness.normalized_dropped_frames"
 
         /// Main-thread hangs while the span was open: frames later than the hang threshold, each of which
