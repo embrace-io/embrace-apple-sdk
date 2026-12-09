@@ -49,6 +49,7 @@ let package = Package(
             name: "EmbraceIO",
             dependencies: [
                 "EmbraceCaptureService",
+                "EmbraceConfiguration",
                 "EmbraceCore",
                 "EmbraceCommonInternal",
                 "EmbraceSemantics",
@@ -338,6 +339,7 @@ let package = Package(
             dependencies: [
                 "EmbraceCore",
                 "EmbraceCommonInternal",
+                "EmbraceUploadInternal",
                 .product(name: "OpenTelemetrySdk", package: "opentelemetry-swift-core")
             ],
             path: "Tests/TestSupport",
