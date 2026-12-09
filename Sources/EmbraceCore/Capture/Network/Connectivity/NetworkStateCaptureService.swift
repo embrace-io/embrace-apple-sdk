@@ -29,6 +29,7 @@ public final class NetworkStateCaptureService: CaptureService {
 
     private let mutableState = EmbraceMutex(MutableState())
     private let createMonitor: () -> NetworkPathMonitoring
+    private let stateController: () -> StateController?
 
     /// The recorder, once the first start has built it.
     var recorder: StateRecorder<NetworkConnectivity>? {
@@ -39,8 +40,12 @@ public final class NetworkStateCaptureService: CaptureService {
         self.init(createMonitor: { NetworkPathMonitor() })
     }
 
-    init(createMonitor: @escaping () -> NetworkPathMonitoring) {
+    init(
+        createMonitor: @escaping () -> NetworkPathMonitoring,
+        stateController: @escaping () -> StateController? = { Embrace.client?.stateController }
+    ) {
         self.createMonitor = createMonitor
+        self.stateController = stateController
         super.init()
     }
 
@@ -58,6 +63,14 @@ public final class NetworkStateCaptureService: CaptureService {
         if let existing {
             recorder = existing
         } else {
+            // The recorder is only built once it can also be registered: one stored without
+            // registration could never feed the state controller, and no later start would
+            // retry, because it would take the `existing` branch above.
+            guard let stateController = stateController() else {
+                Embrace.logger.warning(
+                    "Network state capture could not start: the SDK client is not set up yet.")
+                return
+            }
             recorder = StateRecorder(
                 stateName: Self.stateName,
                 initialValue: nil,
@@ -65,7 +78,7 @@ public final class NetworkStateCaptureService: CaptureService {
                 maxTransitions: Self.maxTransitions
             )
             mutableState.withLock { $0.recorder = recorder }
-            Embrace.client?.stateController.register(recorder)
+            stateController.register(recorder)
         }
 
         // A fresh monitor on every start: `NWPathMonitor` cannot be restarted once cancelled.
@@ -76,7 +89,15 @@ public final class NetworkStateCaptureService: CaptureService {
             guard let self, self.isActive else {
                 return
             }
-            recorder.onStateChange(to: NetworkConnectivity(snapshot), at: time)
+            // `NWPathMonitor` reports every path change, including ones the mapping ignores
+            // (interface details, expense, DNS). A reading equal to the current value is not a
+            // connectivity change, so it must not reach the recorder, where it would count as a
+            // change dropped by instrumentation.
+            let value = NetworkConnectivity(snapshot)
+            guard value != recorder.currentValue else {
+                return
+            }
+            recorder.onStateChange(to: value, at: time)
         }
 
         let previous = mutableState.withLock { state -> NetworkPathMonitoring? in

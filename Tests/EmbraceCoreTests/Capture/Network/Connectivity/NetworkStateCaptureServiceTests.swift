@@ -8,9 +8,9 @@ import XCTest
 
 @testable import EmbraceCore
 
-/// A monitor the tests feed by hand. Mirrors the single-use contract of `NWPathMonitor`: once
-/// cancelled it refuses further updates, so a test sending after cancel is exercising the
-/// service's own guard, not the mock's.
+/// A monitor the tests feed by hand. `send` delivers even after `cancel()`, like an update already
+/// queued on a cancelled `NWPathMonitor`, so a test sending after stop exercises the service's own
+/// guard.
 private final class MockPathMonitor: NetworkPathMonitoring {
     var onPathUpdate: ((NetworkPathSnapshot, Date) -> Void)?
     private(set) var started = false
@@ -33,6 +33,7 @@ final class NetworkStateCaptureServiceTests: XCTestCase {
     private var sessionSpan: EmbraceSpan!
     private var service: NetworkStateCaptureService!
     private var monitors: [MockPathMonitor]!
+    private var stateController: StateController!
 
     private let partStart = Date(timeIntervalSince1970: 1_000)
 
@@ -44,16 +45,21 @@ final class NetworkStateCaptureServiceTests: XCTestCase {
             startTime: partStart
         )
         monitors = []
-        service = NetworkStateCaptureService(createMonitor: { [weak self] in
-            let monitor = MockPathMonitor()
-            self?.monitors.append(monitor)
-            return monitor
-        })
+        stateController = StateController()
+        service = NetworkStateCaptureService(
+            createMonitor: { [weak self] in
+                let monitor = MockPathMonitor()
+                self?.monitors.append(monitor)
+                return monitor
+            },
+            stateController: { [weak self] in self?.stateController }
+        )
     }
 
     override func tearDownWithError() throws {
         service = nil
         monitors = nil
+        stateController = nil
         sessionSpan = nil
         mockOTel = nil
     }
@@ -91,6 +97,39 @@ final class NetworkStateCaptureServiceTests: XCTestCase {
         XCTAssertNotNil(service.recorder)
         XCTAssertEqual(monitors.count, 1)
         XCTAssertTrue(monitor.started)
+    }
+
+    func testStartRegistersTheRecorderWithTheStateController() {
+        startedService()
+
+        monitor.send(wifi: true, at: time(1))
+
+        // Reads through the state controller, which only knows the value if `register` ran.
+        XCTAssertEqual(stateController.logAttributes["emb.state.network"]?.description, "wifi")
+    }
+
+    func testStartWithoutAStateControllerBuildsNothing() {
+        stateController = nil
+
+        startedService()
+
+        // Storing a recorder here would be a dead end: it could never be registered, and every
+        // later start would find it and skip registration too.
+        XCTAssertNil(service.recorder)
+        XCTAssertTrue(monitors.isEmpty)
+    }
+
+    func testTheStartAfterAMissedOneBuildsAndRegisters() {
+        stateController = nil
+        startedService()
+        service.stop()
+
+        stateController = StateController()
+        service.start()
+        monitor.send(wifi: true, at: time(1))
+
+        XCTAssertNotNil(service.recorder)
+        XCTAssertEqual(stateController.logAttributes["emb.state.network"]?.description, "wifi")
     }
 
     func testStopCancelsTheMonitor() {
@@ -213,13 +252,14 @@ final class NetworkStateCaptureServiceTests: XCTestCase {
         XCTAssertEqual(event.timestamp, observed)
     }
 
-    func testRepeatedReadingsOfTheSameValueAddNoEventAndAreCounted() throws {
+    func testRepeatedReadingsOfTheSameValueAddNoEventAndAreNotCountedAsDropped() throws {
         startedService()
         let recorder = try XCTUnwrap(service.recorder)
         recorder.onSessionPartStart(sessionSpan: sessionSpan, at: partStart)
         monitor.send(wifi: true, at: time(1))
 
-        // NWPathMonitor re-reports on attribute changes that do not change our mapping.
+        // NWPathMonitor re-reports on attribute changes that do not change our mapping. Those
+        // are not connectivity changes, so they are filtered out rather than counted as dropped.
         monitor.send(wifi: true, at: time(2))
         monitor.send(wifi: true, cellular: true, at: time(3))
 
@@ -227,8 +267,26 @@ final class NetworkStateCaptureServiceTests: XCTestCase {
 
         let span = try XCTUnwrap(stateSpans.first)
         XCTAssertEqual(span.events.count, 0)
-        XCTAssertEqual(span.attributes[SpanSemantics.State.keyDroppedByInstrumentation]?.description, "2")
+        XCTAssertNil(span.attributes[SpanSemantics.State.keyDroppedByInstrumentation])
         XCTAssertEqual(span.attributes[SpanSemantics.State.keyTransitionCount]?.description, "0")
+    }
+
+    func testAFreshMonitorsReadingOfTheSameValueAfterARestartIsStillFiltered() throws {
+        startedService()
+        let recorder = try XCTUnwrap(service.recorder)
+        recorder.onSessionPartStart(sessionSpan: sessionSpan, at: partStart)
+        monitor.send(wifi: true, at: time(1))
+
+        service.stop()
+        service.start()
+        // The new monitor's immediate initial report: the path did not change across the restart.
+        monitor.send(wifi: true, at: time(10))
+
+        recorder.onSessionPartWillEnd(at: time(60))
+
+        let span = try XCTUnwrap(stateSpans.first)
+        XCTAssertEqual(span.events.count, 0)
+        XCTAssertNil(span.attributes[SpanSemantics.State.keyDroppedByInstrumentation])
     }
 
     func testTransitionCountMatchesTheEventCountAtClose() throws {
