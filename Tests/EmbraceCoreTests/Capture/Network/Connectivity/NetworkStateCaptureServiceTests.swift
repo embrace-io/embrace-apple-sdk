@@ -289,6 +289,22 @@ final class NetworkStateCaptureServiceTests: XCTestCase {
         XCTAssertNil(span.attributes[SpanSemantics.State.keyDroppedByInstrumentation])
     }
 
+    func testSameValueReadingsBetweenPartsAreFilteredNotCountedAsNotInSession() throws {
+        startedService()
+        monitor.send(wifi: true, at: time(-5))
+        monitor.send(wifi: true, at: time(-3))
+
+        let recorder = try XCTUnwrap(service.recorder)
+        recorder.onSessionPartStart(sessionSpan: sessionSpan, at: partStart)
+        recorder.onSessionPartWillEnd(at: time(60))
+
+        // The duplicate reading is not a change that happened outside a part — it is not a
+        // change at all, so the next part's span carries no `not_in_session` count for it.
+        let span = try XCTUnwrap(stateSpans.first)
+        XCTAssertEqual(span.attributes[SpanSemantics.State.keyInitialValue]?.description, "wifi")
+        XCTAssertNil(span.attributes[SpanSemantics.State.keyNotInSession])
+    }
+
     func testTransitionCountMatchesTheEventCountAtClose() throws {
         startedService()
         let recorder = try XCTUnwrap(service.recorder)

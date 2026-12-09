@@ -31,7 +31,7 @@ public final class NetworkStateCaptureService: CaptureService {
     private let createMonitor: () -> NetworkPathMonitoring
     private let stateController: () -> StateController?
 
-    /// The recorder, once the first start has built it.
+    /// The recorder, once a start has built it.
     var recorder: StateRecorder<NetworkConnectivity>? {
         mutableState.withLock { $0.recorder }
     }
@@ -67,8 +67,8 @@ public final class NetworkStateCaptureService: CaptureService {
             // registration could never feed the state controller, and no later start would
             // retry, because it would take the `existing` branch above.
             guard let stateController = stateController() else {
-                Embrace.logger.warning(
-                    "Network state capture could not start: the SDK client is not set up yet.")
+                Embrace.logger.error(
+                    "Network state capture could not start: no state controller is available.")
                 return
             }
             recorder = StateRecorder(
@@ -91,8 +91,8 @@ public final class NetworkStateCaptureService: CaptureService {
             }
             // `NWPathMonitor` reports every path change, including ones the mapping ignores
             // (interface details, expense, DNS). A reading equal to the current value is not a
-            // connectivity change, so it must not reach the recorder, where it would count as a
-            // change dropped by instrumentation.
+            // connectivity change, so it must not reach the recorder, where it would inflate
+            // the unrecorded-change counters.
             let value = NetworkConnectivity(snapshot)
             guard value != recorder.currentValue else {
                 return
