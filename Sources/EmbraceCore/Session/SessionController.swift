@@ -43,7 +43,9 @@ class SessionController: SessionControllable {
     private let _sessionPartNumber = EmbraceMutex<EMBInt?>(nil)
     internal var attachmentCount: Int { Int(_attachmentCount.load()) }
 
-    // Lock used for session boundaries. Will be shared at both start/end of session
+    // Serializes session transitions and updates, including publication of the new snapshot.
+    // Take _session only briefly and in this order. Read-only callbacks can access _session
+    // while a transition is in progress, including during synchronous span processing.
     private let lock = UnfairLock()
     weak var storage: EmbraceStorage?
     weak var upload: EmbraceUpload?
@@ -137,15 +139,17 @@ class SessionController: SessionControllable {
     /// (the freshly-rotated user session has a far-future `maxEnd`) and bails.
     func checkUserSessionMaxDurationExpiry(now: Date) {
         queue.async { [weak self] in
-            guard let self = self,
-                let userSession = self.userSessionController?.currentUserSession,
-                now >= userSession.maxEnd,
-                let currentSession = self._session.safeValue.session,
-                currentSession.state == .foreground
-            else {
-                return
+            guard let self else { return }
+            self.lock.locked {
+                guard let userSession = self.userSessionController?.currentUserSession,
+                    now >= userSession.maxEnd,
+                    let current = self._session.safeValue.session,
+                    current.state == .foreground
+                else {
+                    return
+                }
+                self.rollPartNoLock(current, reason: .maxDurationReached, at: now)
             }
-            self.rollPartForUserSessionExpiry(reason: .maxDurationReached, at: now)
         }
     }
 
@@ -157,16 +161,13 @@ class SessionController: SessionControllable {
     ///   - `S2` is then ended so the foreground part the caller is about to create begins a
     ///     fresh user session `S3` rather than joining `S2`.
     ///
-    /// Returns `true` when the split was applied — the caller must skip its own "end previous
-    /// part" step because the prev part is already closed.
-    @discardableResult
-    private func applyBackgroundSplitIfNeeded(
-        prev: EmbraceSession?,
+    /// Called with the lifecycle lock held.
+    private func applyBackgroundSplitIfNeededNoLock(
         newState: SessionState,
         now: Date
-    ) -> Bool {
+    ) {
         guard newState == .foreground,
-            let prev = prev,
+            let prev = _session.safeValue.session,
             prev.state == .background,
             let userSession = userSessionController?.currentUserSession,
             // Only a foreground-origin session is split at its cutoff. A background-only session is
@@ -174,7 +175,7 @@ class SessionController: SessionControllable {
             // which `UserSessionController.attachPart` handles after this returns `false`.
             !userSession.isBackgroundOnly
         else {
-            return false
+            return
         }
 
         let inactivityCutoff = userSession.lastForegroundPartEnd?.addingTimeInterval(userSession.inactivityTimeout)
@@ -182,17 +183,16 @@ class SessionController: SessionControllable {
             now >= cutoff,
             cutoff > prev.startTime
         else {
-            return false
+            return
         }
 
-        endSession(at: cutoff)
-        startSession(state: .background, startTime: cutoff)
-        endSession(at: now)
+        endSessionNoLock(endTime: cutoff)
+        startSessionNoLock(state: .background, startTime: cutoff)
+        endSessionNoLock(endTime: now)
 
         // End the synthetic bg part's user session so the foreground part the caller starts
         // next does not join it — it must open its own user session.
         userSessionController?.endActiveUserSession(reason: .backgroundUserSessionForegrounded, at: now)
-        return true
     }
 
     /// Closes the current part at `now`, ends the user session with the given reason, then
@@ -200,13 +200,16 @@ class SessionController: SessionControllable {
     /// detector and the manual `endUserSession()` API. The order — end-part → end-user-session
     /// → start-part — guarantees that `attachPart` for the new part sees no active user session.
     func rollPartForUserSessionExpiry(reason: TerminationReason, at now: Date) {
-        let info = _session.safeValue
-        let currentState = info.session?.state ?? .unknown
-        guard info.session != nil else { return }
+        lock.locked {
+            guard let current = _session.safeValue.session else { return }
+            rollPartNoLock(current, reason: reason, at: now)
+        }
+    }
 
-        endSession(at: now)
+    private func rollPartNoLock(_ current: EmbraceSession, reason: TerminationReason, at now: Date) {
+        endSessionNoLock(endTime: now)
         userSessionController?.endActiveUserSession(reason: reason, at: now)
-        startSession(state: currentState, startTime: now)
+        startSessionNoLock(state: current.state, startTime: now)
     }
 
     /// Persists the cold-start that `UserSessionController.bootstrap` decided on: closes the
@@ -289,134 +292,115 @@ class SessionController: SessionControllable {
 
     @discardableResult
     func startSession(state: SessionState) -> EmbraceSession? {
-        return startSession(state: state, startTime: Date())
+        lock.locked { transitionToPartNoLock(state: state, startTime: Date()) }
     }
 
     @discardableResult
-    func startSession(state: SessionState, startTime: Date = Date()) -> EmbraceSession? {
-        // we lock after end session to avoid a deadlock
-        let inProgressSessionInfo = _session.safeValue
+    func startSession(state: SessionState, startTime: Date) -> EmbraceSession? {
+        lock.locked { transitionToPartNoLock(state: state, startTime: startTime) }
+    }
 
-        // Background-to-foreground transition that crosses a user-session cutoff during the
-        // bg interval: slice the bg part at the cutoff and insert a synthetic bg part
-        // [cutoff, now] so the tail is attributed to a fresh user session rather than dragging
-        // the old one into the foreground. The synthetic part runs through `attachPart`, which
-        // expires the old user session and creates a new one before the actual fg part starts.
-        let bgSplitFired = applyBackgroundSplitIfNeeded(
-            prev: inProgressSessionInfo.session,
-            newState: state,
-            now: startTime
+    private func transitionToPartNoLock(state: SessionState, startTime: Date) -> EmbraceSession? {
+        applyBackgroundSplitIfNeededNoLock(newState: state, now: startTime)
+
+        // End at the next part's start time so attachPart sees contiguous parts.
+        endSessionNoLock(endTime: startTime)
+        return startSessionNoLock(state: state, startTime: startTime)
+    }
+
+    /// Creates and publishes a part while holding the lifecycle lock, after any previous part ends.
+    @discardableResult
+    private func startSessionNoLock(state: SessionState, startTime: Date) -> EmbraceSession? {
+        guard sdkStateProvider?.isEnabled == true else {
+            return nil
+        }
+
+        guard let storage = storage,
+            let otel = otel
+        else {
+            return nil
+        }
+
+        // detect cold start
+        let isColdStart = firstSession
+
+        // Don't start background session if the config is disabled.
+        //
+        // Note: There's an exception for the cold start session:
+        // We start the session anyways and we drop it when it ends if
+        // it's still considered a background session.
+        // Due to how iOS works we can't know for sure the state when the
+        // app starts, so we need to delay the logic!
+        //
+        // +
+        if isColdStart == false && state == .background && backgroundSessionsEnabled == false {
+            return nil
+        }
+        // -
+
+        // create session span
+        let newId = EmbraceIdentifier.random
+        guard
+            let span = SessionSpanUtils.span(
+                otel: otel,
+                id: newId,
+                startTime: startTime,
+                state: state,
+                coldStart: isColdStart
+            )
+        else {
+            return nil
+        }
+
+        // a session started mid-process has to carry whatever is already tracked
+        SessionSpanUtils.setExperiments(span: span, value: experiments?.encodedExperiments)
+
+        // Resolve which user session this new part belongs to. The user-session controller
+        // decides whether to reuse the active user session or start a new one, and returns
+        // the snapshot we stamp onto the new part record.
+        let userSession = userSessionController?.attachPart(state: state, startTime: startTime)
+
+        // Permanent per-part counter — bumped on every new part record and stamped onto
+        // the part's `sessionNumber` column.
+        let sessionPartNumber = nextSessionPartNumberNoLock(storage: storage)
+
+        let session = storage.addSession(
+            id: newId,
+            processId: ProcessIdentifier.current,
+            state: state,
+            traceId: span.context.traceId,
+            spanId: span.context.spanId,
+            startTime: startTime,
+            coldStart: isColdStart,
+            sessionNumber: sessionPartNumber,
+            userSessionId: userSession?.id,
+            userSessionStartTime: userSession?.startTime,
+            userSessionMaxDuration: userSession?.maxDuration,
+            userSessionInactivityTimeout: userSession?.inactivityTimeout,
+            userSessionLastForegroundEnd: userSession?.lastForegroundPartEnd,
+            userSessionPartIndex: userSession?.partIndex ?? 0
         )
 
-        let sessionInfo: (session: EmbraceSession?, span: EmbraceSpan?) = lock.locked {
+        // start heartbeat
+        heartbeat.start()
 
-            // end current session first (skipped if bg-split already closed the prev part).
-            // The previous part ends exactly at the new part's `startTime` — parts are
-            // contiguous, and using a separate `Date()` here would stamp a
-            // `lastForegroundPartEnd` a few ms *after* `startTime`, which `attachPart` would
-            // then misread as the clock moving backwards (a false `.clockAnomaly`).
-            if !bgSplitFired, inProgressSessionInfo.session != nil {
-                endSessionNoLock(inProgressSessionInfo.session, inProgressSessionInfo.sessionSpan, endTime: startTime)
-            }
+        firstSession = false
+        _attachmentCount.store(0)
 
-            guard sdkStateProvider?.isEnabled == true else {
-                return (nil, nil)
-            }
-
-            guard let storage = storage,
-                let otel = otel
-            else {
-                return (nil, nil)
-            }
-
-            // detect cold start
-            let isColdStart = firstSession
-
-            // Don't start background session if the config is disabled.
-            //
-            // Note: There's an exception for the cold start session:
-            // We start the session anyways and we drop it when it ends if
-            // it's still considered a background session.
-            // Due to how iOS works we can't know for sure the state when the
-            // app starts, so we need to delay the logic!
-            //
-            // +
-            if isColdStart == false && state == .background && backgroundSessionsEnabled == false {
-                return (nil, nil)
-            }
-            // -
-
-            // create session span
-            let newId = EmbraceIdentifier.random
-            guard
-                let span = SessionSpanUtils.span(
-                    otel: otel,
-                    id: newId,
-                    startTime: startTime,
-                    state: state,
-                    coldStart: isColdStart
-                )
-            else {
-                return (nil, nil)
-            }
-
-            // a session started mid-process has to carry whatever is already tracked
-            SessionSpanUtils.setExperiments(span: span, value: experiments?.encodedExperiments)
-
-            // Resolve which user session this new part belongs to. The user-session controller
-            // decides whether to reuse the active user session or start a new one, and returns
-            // the snapshot we stamp onto the new part record.
-            let userSession = userSessionController?.attachPart(state: state, startTime: startTime)
-
-            // Permanent per-part counter — bumped on every new part record and stamped onto
-            // the part's `sessionNumber` column.
-            let sessionPartNumber = nextSessionPartNumberNoLock(storage: storage)
-
-            let session = storage.addSession(
-                id: newId,
-                processId: ProcessIdentifier.current,
-                state: state,
-                traceId: span.context.traceId,
-                spanId: span.context.spanId,
-                startTime: startTime,
-                coldStart: isColdStart,
-                sessionNumber: sessionPartNumber,
-                userSessionId: userSession?.id,
-                userSessionStartTime: userSession?.startTime,
-                userSessionMaxDuration: userSession?.maxDuration,
-                userSessionInactivityTimeout: userSession?.inactivityTimeout,
-                userSessionLastForegroundEnd: userSession?.lastForegroundPartEnd,
-                userSessionPartIndex: userSession?.partIndex ?? 0
-            )
-
-            // start heartbeat
-            heartbeat.start()
-
-            firstSession = false
-            _attachmentCount.store(0)
-
-            return (session: session, span: span)
-        }
-
-        _session.withLock {
-            $0.session = sessionInfo.session
-            $0.sessionSpan = sessionInfo.span
-        }
+        _session.safeValue = SessionInfo(session: session, sessionSpan: span)
 
         // open a state span for every state that has a value. Synchronous so the spans exist for
         // the whole part.
-        if let sessionSpan = sessionInfo.span {
-            stateController?.onSessionPartStart(sessionSpan: sessionSpan, at: sessionSpan.startTime)
-        }
+        stateController?.onSessionPartStart(sessionSpan: span, at: span.startTime)
 
         // post notification
-        if let session = sessionInfo.session {
+        if let session {
             DispatchQueue.main.async {
                 NotificationCenter.default.post(name: .embraceSessionPartDidStart, object: session)
             }
         }
 
-        return sessionInfo.session
+        return session
     }
 
     /// Increments the per-part counter and persists the new value asynchronously.
@@ -445,15 +429,11 @@ class SessionController: SessionControllable {
         return next
     }
 
-    /// Ends the session session taking into account that the lock is held externally
+    /// Ends the current part while holding the lifecycle lock.
     @discardableResult
-    private func endSessionNoLock(
-        _ inProgressSession: EmbraceSession?,
-        _ inProgressSessionSpan: EmbraceSpan?,
-        endTime: Date? = nil
-    ) -> Date {
-
-        guard let inProgressSession else {
+    private func endSessionNoLock(endTime: Date? = nil) -> Date {
+        let info = _session.safeValue
+        guard let inProgressSession = info.session else {
             return endTime ?? Date()
         }
 
@@ -492,7 +472,7 @@ class SessionController: SessionControllable {
         stateController?.onSessionPartWillEnd(at: now)
 
         // end span
-        if let inProgressSessionSpan {
+        if let inProgressSessionSpan = info.sessionSpan {
             // Ending span for otel processors
             // Note: our exporter wont trigger an update on the stored span
             // to prevent race conditions.
@@ -544,10 +524,7 @@ class SessionController: SessionControllable {
     /// - Returns: The `endTime` of the session
     @discardableResult
     func endSession() -> Date {
-        let sessionInfo = _session.safeValue
-        return lock.locked {
-            endSessionNoLock(sessionInfo.session, sessionInfo.sessionSpan)
-        }
+        lock.locked { endSessionNoLock() }
     }
 
     /// Ends the session using the supplied `endTime` rather than `Date()`. Used when splitting
@@ -555,15 +532,12 @@ class SessionController: SessionControllable {
     /// cutoff timestamp so the subsequent (synthetic) bg part can begin from the same instant.
     @discardableResult
     func endSession(at endTime: Date) -> Date {
-        let sessionInfo = _session.safeValue
-        return lock.locked {
-            endSessionNoLock(sessionInfo.session, sessionInfo.sessionSpan, endTime: endTime)
-        }
+        lock.locked { endSessionNoLock(endTime: endTime) }
     }
 
     func update(state: SessionState) {
-        let sessionInfo = _session.safeValue
         lock.locked {
+            let sessionInfo = _session.safeValue
             guard let session = sessionInfo.session else {
                 return
             }
@@ -580,8 +554,8 @@ class SessionController: SessionControllable {
     }
 
     func update(appTerminated: Bool) {
-        let sessionInfo = _session.safeValue
         lock.locked {
+            let sessionInfo = _session.safeValue
             guard let session = sessionInfo.session else {
                 return
             }
@@ -602,8 +576,8 @@ class SessionController: SessionControllable {
     /// Only the live span is touched here. The session payload reads the value from storage when it is
     /// built, since that session may belong to an earlier process.
     func update(experiments: String?) {
-        let sessionInfo = _session.safeValue
         lock.locked {
+            let sessionInfo = _session.safeValue
             guard sessionInfo.session != nil,
                 let span = sessionInfo.sessionSpan
             else {
@@ -615,8 +589,8 @@ class SessionController: SessionControllable {
     }
 
     func update(heartbeat: Date) {
-        let sessionInfo = _session.safeValue
         lock.locked {
+            let sessionInfo = _session.safeValue
             guard let session = sessionInfo.session else {
                 return
             }
@@ -678,8 +652,7 @@ class SessionController: SessionControllable {
 
 extension SessionController {
     private func delete() {
-        let info = _session.safeValue
-        lock.locked { deleteNoLock(info.session) }
+        lock.locked { deleteNoLock(_session.safeValue.session) }
     }
 
     private func deleteNoLock(_ session: EmbraceSession?, at time: Date = Date()) {
