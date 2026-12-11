@@ -2,15 +2,12 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCaptureService
+import EmbraceCommonInternal
+import EmbraceConfiguration
+import EmbraceObjCUtilsInternal
+import EmbraceSemantics
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCaptureService
-    import EmbraceCommonInternal
-    import EmbraceObjCUtilsInternal
-    import EmbraceConfiguration
-    import EmbraceSemantics
-#endif
 
 typealias URLSessionCompletion = (Data?, URLResponse?, Error?) -> Void
 typealias DownloadTaskCompletion = (URL?, URLResponse?, Error?) -> Void

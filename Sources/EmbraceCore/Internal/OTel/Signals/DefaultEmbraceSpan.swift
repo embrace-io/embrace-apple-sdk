@@ -2,12 +2,9 @@
 //  Copyright © 2025 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceSemantics
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceSemantics
-    import EmbraceCommonInternal
-#endif
 
 /// Internal implementation of the `EmbraceSpan`.
 /// Users of the SDK are expected to create these through the public interface and hold them.

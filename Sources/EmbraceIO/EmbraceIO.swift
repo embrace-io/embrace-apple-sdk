@@ -2,17 +2,14 @@
 //  Copyright © 2025 Embrace Mobile, Inc. All rights reserved.
 //
 
+@_exported import EmbraceCaptureService
+import EmbraceCommonInternal
+@_exported import EmbraceConfiguration
+@_exported import EmbraceCore
+import EmbraceOTelBridge
+@_exported import EmbraceSemantics
 import Foundation
 import OpenTelemetryApi
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    @_exported import EmbraceCaptureService
-    @_exported import EmbraceConfiguration
-    @_exported import EmbraceCore
-    import EmbraceCommonInternal
-    import EmbraceOTelBridge
-    @_exported import EmbraceSemantics
-#endif
 
 /// Main class used to interact with the Embrace SDK.
 ///

@@ -2,12 +2,9 @@
 //  Copyright © 2026 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceSemantics
 import Foundation
 import OpenTelemetryApi
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceSemantics
-#endif
 
 extension EmbraceAttributeValue {
     var otelAttributeValue: AttributeValue {

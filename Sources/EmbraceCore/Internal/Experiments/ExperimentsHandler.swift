@@ -2,6 +2,10 @@
 //  Copyright © 2026 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceConfiguration
+import EmbraceSemantics
+import EmbraceStorageInternal
 import Foundation
 
 #if canImport(UIKit) && !os(watchOS)
@@ -9,12 +13,6 @@ import Foundation
 #endif
 #if os(watchOS)
     import WatchKit
-#endif
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-    import EmbraceConfiguration
-    import EmbraceSemantics
-    import EmbraceStorageInternal
 #endif
 
 extension Notification.Name {

@@ -10,9 +10,7 @@
     import XCTest
     import os
 
-    #if !EMBRACE_COCOAPOD_BUILDING_SDK
-        import EmbraceCommonInternal
-    #endif
+    import EmbraceCommonInternal
 
     @testable import EmbraceCore
     @testable import EmbraceIO

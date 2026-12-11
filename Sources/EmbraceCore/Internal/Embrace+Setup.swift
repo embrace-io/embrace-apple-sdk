@@ -2,17 +2,14 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceConfigInternal
+import EmbraceConfiguration
+import EmbraceObjCUtilsInternal
+import EmbraceSemantics
+import EmbraceStorageInternal
+import EmbraceUploadInternal
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-    import EmbraceConfigInternal
-    import EmbraceSemantics
-    import EmbraceStorageInternal
-    import EmbraceUploadInternal
-    import EmbraceConfiguration
-    import EmbraceObjCUtilsInternal
-#endif
 
 extension Embrace {
     static func createStorage(options: Embrace.Options, configuration: EmbraceConfigurable) throws -> EmbraceStorage {

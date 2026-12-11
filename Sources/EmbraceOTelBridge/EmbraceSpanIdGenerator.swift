@@ -2,13 +2,10 @@
 //  Copyright © 2026 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
 import Foundation
 import OpenTelemetryApi
 import OpenTelemetrySdk
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-#endif
 
 /// Custom OTel `IdGenerator` that lets the bridge pre-reserve the span ID the SDK is about to
 /// assign, so the bridge can recognize its own spans in `SpanProcessor.onStart` — which the SDK

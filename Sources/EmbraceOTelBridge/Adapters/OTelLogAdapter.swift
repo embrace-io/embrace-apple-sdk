@@ -2,14 +2,11 @@
 //  Copyright © 2026 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceSemantics
 import Foundation
 import OpenTelemetryApi
 import OpenTelemetrySdk
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceSemantics
-    import EmbraceCommonInternal
-#endif
 
 /// Read-only adapter that wraps an OTel `ReadableLogRecord` and exposes it as an `EmbraceLog`.
 /// Used by `EmbraceLogProcessor` to forward external OTel logs into `EmbraceCore`.
