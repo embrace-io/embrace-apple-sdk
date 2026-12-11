@@ -3,14 +3,11 @@
 //
 
 import Darwin
+import EmbraceCaptureService
+import EmbraceCommonInternal
+import EmbraceConfiguration
+import EmbraceSemantics
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCaptureService
-    import EmbraceCommonInternal
-    import EmbraceSemantics
-    import EmbraceConfiguration
-#endif
 
 // CADisplayLink is unavailable on watchOS, and on macOS it can only be
 // obtained via NSView/NSWindow/NSScreen.displayLink(target:selector:)

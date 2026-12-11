@@ -3,11 +3,8 @@
 //
 
 import CoreData
+import EmbraceSemantics
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceSemantics
-#endif
 
 @objc(LogRecord)
 public class LogRecord: NSManagedObject {

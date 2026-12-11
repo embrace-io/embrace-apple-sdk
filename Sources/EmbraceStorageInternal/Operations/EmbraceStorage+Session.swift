@@ -3,12 +3,9 @@
 //
 
 import CoreData
+import EmbraceCommonInternal
+import EmbraceSemantics
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-    import EmbraceSemantics
-#endif
 
 extension EmbraceStorage {
 

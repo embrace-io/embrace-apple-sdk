@@ -2,17 +2,14 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCaptureService
+import EmbraceCommonInternal
+import EmbraceConfigInternal
+import EmbraceObjCUtilsInternal
+import EmbraceSemantics
+import EmbraceStorageInternal
+import EmbraceUploadInternal
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceSemantics
-    import EmbraceCommonInternal
-    import EmbraceCaptureService
-    import EmbraceConfigInternal
-    import EmbraceStorageInternal
-    import EmbraceUploadInternal
-    import EmbraceObjCUtilsInternal
-#endif
 
 /// Internal class used to implement the Embrace SDK.
 ///

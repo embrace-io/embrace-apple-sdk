@@ -3,11 +3,9 @@
 //
 #if canImport(UIKit) && !os(watchOS)
     import UIKit
-    #if !EMBRACE_COCOAPOD_BUILDING_SDK
-        import EmbraceCaptureService
-        import EmbraceCommonInternal
-        import EmbraceSemantics
-    #endif
+    import EmbraceCaptureService
+    import EmbraceCommonInternal
+    import EmbraceSemantics
 
     /// Service that generates OpenTelemetry span events for taps on the screen.
     /// Note that any taps done on a keyboard view will be automatically ignored.

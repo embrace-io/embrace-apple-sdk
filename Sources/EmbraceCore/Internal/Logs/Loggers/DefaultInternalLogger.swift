@@ -3,16 +3,13 @@
 //
 
 import Darwin
+import EmbraceCommonInternal
+import EmbraceConfigInternal
+import EmbraceConfiguration
+import EmbraceSemantics
+import EmbraceStorageInternal
 import Foundation
 import OSLog
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-    import EmbraceStorageInternal
-    import EmbraceConfigInternal
-    import EmbraceConfiguration
-    import EmbraceSemantics
-#endif
 
 /// Internal logger that writes `.startup` and `.critical` lines straight to disk so a
 /// previous run's critical context can be uploaded on the next launch.

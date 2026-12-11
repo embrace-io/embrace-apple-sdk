@@ -2,13 +2,10 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceSemantics
+import EmbraceStorageInternal
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceSemantics
-    import EmbraceCommonInternal
-    import EmbraceStorageInternal
-#endif
 
 /// Protocol for managing sessions.
 /// See ``SessionController`` for main conformance

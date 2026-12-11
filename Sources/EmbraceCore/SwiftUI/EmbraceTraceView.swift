@@ -3,11 +3,8 @@
 //  Copyright © 2025 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceSemantics
 import SwiftUI
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceSemantics
-#endif
 
 /// A SwiftUI wrapper view that instruments performance tracing for any content.
 ///

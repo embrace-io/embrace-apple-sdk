@@ -2,10 +2,8 @@
 //  Copyright © 2025 Embrace Mobile, Inc. All rights reserved.
 //
 
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceConfiguration
-    import EmbraceCommonInternal
-#endif
+import EmbraceCommonInternal
+import EmbraceConfiguration
 
 /// Limits applied to the signals generated during a session, for each signal source.
 /// Signals from `.sdk` have no limits.

@@ -3,14 +3,11 @@
 //
 
 import CoreData
+import EmbraceCommonInternal
+import EmbraceCoreDataInternal
+import EmbraceSemantics
+import EmbraceStorageInternal
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceSemantics
-    import EmbraceCommonInternal
-    import EmbraceStorageInternal
-    import EmbraceCoreDataInternal
-#endif
 
 /// Defines how long a piece of metadata persists.
 public enum MetadataLifespan: Int {

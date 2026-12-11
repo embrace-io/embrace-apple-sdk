@@ -2,13 +2,10 @@
 //  Copyright © 2025 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceConfiguration
+import EmbraceSemantics
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceSemantics
-    import EmbraceConfiguration
-    import EmbraceCommonInternal
-#endif
 
 class DefaultOtelSignalsLimiter: OTelSignalsLimiter {
 

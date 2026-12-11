@@ -3,9 +3,7 @@
 //
 
 #if canImport(WebKit)
-    #if !EMBRACE_COCOAPOD_BUILDING_SDK
-        import EmbraceObjCUtilsInternal
-    #endif
+    import EmbraceObjCUtilsInternal
     import Foundation
     import WebKit
 

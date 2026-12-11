@@ -2,15 +2,12 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceConfigInternal
+import EmbraceSemantics
+import EmbraceStorageInternal
+import EmbraceUploadInternal
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceSemantics
-    import EmbraceCommonInternal
-    import EmbraceConfigInternal
-    import EmbraceStorageInternal
-    import EmbraceUploadInternal
-#endif
 
 extension Notification.Name {
     /// Posted just after a session part starts. The `object` is the newly-created `EmbraceSession`

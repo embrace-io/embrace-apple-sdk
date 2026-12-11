@@ -2,18 +2,15 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceConfigInternal
+import EmbraceConfiguration
+import EmbraceObjCUtilsInternal
+import EmbraceSemantics
+import EmbraceStorageInternal
+import EmbraceUploadInternal
 import Foundation
 import os
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceStorageInternal
-    import EmbraceUploadInternal
-    import EmbraceCommonInternal
-    import EmbraceSemantics
-    import EmbraceConfigInternal
-    import EmbraceConfiguration
-    import EmbraceObjCUtilsInternal
-#endif
 
 class LogController: LogBatcherDelegate {
     weak var storage: Storage?

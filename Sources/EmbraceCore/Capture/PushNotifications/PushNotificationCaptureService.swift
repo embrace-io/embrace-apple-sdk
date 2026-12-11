@@ -2,13 +2,10 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCaptureService
+import EmbraceCommonInternal
 import Foundation
 import UserNotifications
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-    import EmbraceCaptureService
-#endif
 
 /// Service that generates OpenTelemetry span events when notifications are received through the `UNUserNotificationCenter`.
 public final class PushNotificationCaptureService: CaptureService {

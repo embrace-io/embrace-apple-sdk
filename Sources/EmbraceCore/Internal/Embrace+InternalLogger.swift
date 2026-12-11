@@ -2,9 +2,7 @@
 //  Copyright © 2025 Embrace Mobile, Inc. All rights reserved.
 //
 
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceSemantics
-#endif
+import EmbraceSemantics
 
 extension Embrace {
     package static func setLogLevel(_ logLevel: EmbraceLogLevel) {

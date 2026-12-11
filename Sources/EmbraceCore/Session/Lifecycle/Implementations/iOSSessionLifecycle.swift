@@ -4,9 +4,7 @@
 
 #if os(iOS) || os(tvOS) || os(watchOS)
     import Foundation
-    #if !EMBRACE_COCOAPOD_BUILDING_SDK
-        import EmbraceCommonInternal
-    #endif
+    import EmbraceCommonInternal
     #if os(watchOS)
         import WatchKit
     #else
