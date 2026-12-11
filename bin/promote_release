@@ -30,8 +30,7 @@ bash "$(dirname "$(realpath "$0")")/version_bump" $RC_VERSION || exit 1
 # Get current branch, tag, commit & push
 CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD)
 
-git add EmbraceIO.podspec \
-  Sources/EmbraceCommonInternal/EmbraceMeta.swift
+git add Sources/EmbraceCommonInternal/EmbraceMeta.swift
 
 git commit -m "Bumps version to '$RC_VERSION'"
 
