@@ -5,12 +5,7 @@
 import EmbraceCommonInternal
 import EmbraceSemantics
 import Foundation
-
-#if canImport(KSCrashRecording)
-    import KSCrashRecording
-#elseif canImport(KSCrash)
-    import KSCrash
-#endif
+import KSCrashRecording
 
 package final class KSCrashReporter: CrashReporter {
 

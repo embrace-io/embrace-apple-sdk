@@ -4,13 +4,8 @@
 
 import EmbraceCommonInternal
 import Foundation
-
-#if canImport(KSCrash)
-    import KSCrash
-#else
-    import KSCrashRecording
-    @_exported import KSCrashDemangleFilter
-#endif
+@_exported import KSCrashDemangleFilter
+import KSCrashRecording
 
 package struct SymbolicatedFrame {
     package let returnAddress: UInt
