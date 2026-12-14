@@ -2,12 +2,9 @@
 //  Copyright © 2025 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceSemantics
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-    import EmbraceSemantics
-#endif
 
 protocol MetricKitCrashPayloadListener: AnyObject {
     /// - Parameter session: The session part the payload was linked to, if any. The whole record is

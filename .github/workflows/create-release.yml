@@ -148,8 +148,7 @@ jobs:
           git config --global user.name "embrace-ci"
           git config --global user.email "embrace-ci@users.noreply.github.com"
 
-          git add EmbraceIO.podspec \
-              Sources/EmbraceCommonInternal/EmbraceMeta.swift
+          git add Sources/EmbraceCommonInternal/EmbraceMeta.swift
 
           git diff --cached
 
@@ -304,53 +303,11 @@ jobs:
             gh release create $RC_VERSION embrace_$RC_VERSION.zip --title "$RC_VERSION" $PRERELEASE_FLAG $LATEST_FLAG --repo embrace-io/embrace-apple-sdk --verify-tag --notes "$RELEASE_NOTES"
           fi
 
-  push_podspec:
-    name: Push Podspec to Cocoapods
-    runs-on: macos-26
-    timeout-minutes: 30
-    needs:
-      - extractor
-      - create_github_release
-    env:
-      COCOAPODS_TRUNK_TOKEN: ${{ secrets.COCOAPODS_TRUNK_TOKEN }}
-      RC_VERSION: ${{ needs.extractor.outputs.rc_version }}
-      IS_PRODUCTION_READY: ${{ needs.extractor.outputs.is_production_ready }}
-    steps:
-      - name: Checkout Repo
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.extractor.outputs.rc_version }}
-          fetch-depth: 0
-          path: embrace-apple-sdk
-          persist-credentials: true
-
-      - name: Be sure Podspec has bumped version
-        run: |
-          cd embrace-apple-sdk
-          bin/version_bump $RC_VERSION --cocoapods
-
-      - name: Push EmbraceIO Podspec
-        run: |
-          # Use only the CDN trunk source; a git-cloned master repo triggers GitHub API calls that can time out
-          pod repo remove master || true
-          pod repo add-cdn trunk https://cdn.cocoapods.org/ || true
-
-          for attempt in 1 2 3; do
-            if pod trunk info EmbraceIO 2>&1 | grep -F " - $RC_VERSION (" > /dev/null; then
-              echo "::warning::Version '$RC_VERSION' already exists in CocoaPods. Skipping and continuing"
-              exit 0
-            fi
-            pod trunk push embrace-apple-sdk/EmbraceIO.podspec --allow-warnings && exit 0
-            echo "Push attempt $attempt failed, retrying in 60s..."
-            sleep 60
-          done
-          exit 1
   create_internal_release:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     needs:
       - create_github_release
-      - push_podspec
       - extractor
     env:
       RC_VERSION: ${{ needs.extractor.outputs.rc_version }}

@@ -2,12 +2,9 @@
 //  Copyright © 2025 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceSemantics
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceSemantics
-    import EmbraceCommonInternal
-#endif
 
 protocol OTelSignalsSanitizer {
     func sanitizeSpanName(_ name: String, source: EmbraceOTelSignalSource) -> String

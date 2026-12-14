@@ -2,13 +2,10 @@
 //  Copyright © 2025 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceSemantics
+import EmbraceStorageInternal
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceSemantics
-    import EmbraceCommonInternal
-    import EmbraceStorageInternal
-#endif
 
 /// Class used to generate OTel signals and add them to the Embrace sessions.
 /// These signals will also be exported on the Embrace Tracer if the SDK is initialized with

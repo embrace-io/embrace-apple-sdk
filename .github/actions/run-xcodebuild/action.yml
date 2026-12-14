@@ -101,11 +101,11 @@ runs:
         # device — or even a populated runtime — so it targets the generic
         # simulator destination, which is immune to runner-image device/runtime
         # churn (e.g. an image that ships "iPhone 16e" but not "iPhone 16", or an
-        # `-downloadPlatform` runtime with no devices created against it — both
-        # of which broke cocoapod-lint on 2026-06-24). A `test` must run on a
-        # real device, so it resolves the caller's `device` against the
-        # runtime. Device names differ between Xcode majors (27 has no plain
-        # "Apple TV"), so the caller picks one that exists on its runner image.
+        # `-downloadPlatform` runtime with no devices created against it). A
+        # `test` must run on a real device, so it resolves the caller's `device`
+        # against the runtime. Device names differ between Xcode majors (27 has
+        # no plain "Apple TV"), so the caller picks one that exists on its
+        # runner image.
         if [[ -n "${SIM_PLATFORM:-}" ]]; then
           if [[ "$XCODE_ACTION" == "build" ]]; then
             DESTINATION="generic/platform=${SIM_PLATFORM}"

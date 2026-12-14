@@ -3,12 +3,9 @@
 //
 
 import CoreData
+import EmbraceCommonInternal
+import EmbraceSemantics
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceSemantics
-    import EmbraceCommonInternal
-#endif
 
 /// Represents a session in the storage
 @objc(SessionRecord)
