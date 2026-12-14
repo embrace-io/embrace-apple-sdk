@@ -2,12 +2,9 @@
 //  Copyright © 2025 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceSemantics
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-    import EmbraceSemantics
-#endif
 
 /// Reconciles screen lifecycle callbacks into a single timeline of *distinct* screens, with load
 /// times attributed to when the user started navigating rather than when we heard about it, and

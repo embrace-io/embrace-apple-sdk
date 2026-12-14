@@ -2,13 +2,10 @@
 //  Copyright © 2026 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceSemantics
 import Foundation
 import OpenTelemetrySdk
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceSemantics
-    import EmbraceCommonInternal
-#endif
 
 /// Implemented by `EmbraceOTelBridge` to give `EmbraceSpanProcessor` a way to:
 /// 1. Ask whether a span was created internally (outbound) so it can be skipped.

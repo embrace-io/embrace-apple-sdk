@@ -3,13 +3,10 @@
 //  Copyright © 2025 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceConfiguration
+import EmbraceSemantics
 import SwiftUI
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-    import EmbraceConfiguration
-    import EmbraceSemantics
-#endif
 
 /// The environment key for injecting `EmbraceTraceViewLogger` into SwiftUI's `EnvironmentValues`.
 private struct EmbraceTraceViewLoggerEnvironmentKey: EnvironmentKey {

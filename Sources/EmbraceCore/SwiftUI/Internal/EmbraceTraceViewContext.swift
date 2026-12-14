@@ -3,11 +3,8 @@
 //  Copyright © 2025 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceSemantics
 import SwiftUI
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceSemantics
-#endif
 
 /// The environment key used to store a single `EmbraceTraceViewContext` instance
 /// throughout the SwiftUI view hierarchy.
