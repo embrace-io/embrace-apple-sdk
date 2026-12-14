@@ -6,12 +6,11 @@
 // suspend-window path these tests exercise only exists elsewhere.
 #if !os(watchOS) && !os(macOS)
 
+    import EmbraceCommonInternal
     import Foundation
     import ObjectiveC
     import TestSupport
     import XCTest
-
-    import EmbraceCommonInternal
 
     @testable import EmbraceCore
 

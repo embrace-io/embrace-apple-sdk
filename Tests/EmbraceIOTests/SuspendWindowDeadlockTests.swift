@@ -4,14 +4,13 @@
 
 #if !os(watchOS) && !os(macOS)
 
+    import EmbraceCommonInternal
+    import EmbraceKSCrashBacktraceSupport
     import Foundation
     import ObjectiveC
     import TestSupport
     import XCTest
     import os
-
-    import EmbraceCommonInternal
-    import EmbraceKSCrashBacktraceSupport
 
     @testable import EmbraceCore
     @testable import EmbraceIO

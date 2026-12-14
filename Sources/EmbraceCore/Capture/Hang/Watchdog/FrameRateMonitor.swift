@@ -4,10 +4,9 @@
 
 #if !os(watchOS) && !os(macOS)
 
+    import EmbraceCommonInternal
     import Foundation
     import QuartzCore
-
-    import EmbraceCommonInternal
 
     /// Monitors frame rendering timing to detect main-thread hangs.
     ///
