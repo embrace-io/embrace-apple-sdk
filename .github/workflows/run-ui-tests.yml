@@ -17,8 +17,8 @@ jobs:
     name: UI tests (${{ matrix.test_group.name }}, Xcode ${{ matrix.toolchain.xcode }})
     timeout-minutes: 30
     runs-on: ${{ matrix.toolchain.runner }}
-    # The `experimental` toolchain (the next Xcode major, on a preview runner
-    # image) reports failures without failing the workflow run.
+    # The `experimental` toolchain (the next Xcode major, until it has proven
+    # stable here) reports failures without failing the workflow run.
     continue-on-error: ${{ matrix.toolchain.experimental == true }}
     strategy:
       fail-fast: false
