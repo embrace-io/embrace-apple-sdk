@@ -3,8 +3,8 @@
 //
 
 #if os(iOS) || os(tvOS) || os(watchOS)
-    import Foundation
     import EmbraceCommonInternal
+    import Foundation
     #if os(watchOS)
         import WatchKit
     #else

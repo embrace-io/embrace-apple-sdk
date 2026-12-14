@@ -3,10 +3,10 @@
 //
 
 #if canImport(UIKit) && !os(watchOS)
-    import Foundation
-    import UIKit
     import EmbraceCommonInternal
     import EmbraceSemantics
+    import Foundation
+    import UIKit
 
     extension CaptureServices {
 

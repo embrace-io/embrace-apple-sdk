@@ -4,10 +4,10 @@
 
 #if canImport(UIKit) && !os(watchOS)
 
-    import Foundation
-    import UIKit
     import EmbraceCommonInternal
     import EmbraceSemantics
+    import Foundation
+    import UIKit
 
     /// Conform a `UIViewController` to this protocol to add custom child spans and attributes to its view-instrumentation trace.
     public protocol InstrumentableViewController: UIViewController {

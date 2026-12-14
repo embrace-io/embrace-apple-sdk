@@ -2,10 +2,10 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 #if canImport(UIKit) && !os(watchOS)
-    import UIKit
     import EmbraceCaptureService
     import EmbraceCommonInternal
     import EmbraceSemantics
+    import UIKit
 
     /// Service that generates OpenTelemetry span events for taps on the screen.
     /// Note that any taps done on a keyboard view will be automatically ignored.

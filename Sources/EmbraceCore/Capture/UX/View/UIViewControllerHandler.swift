@@ -3,10 +3,10 @@
 //
 
 #if canImport(UIKit) && !os(watchOS)
-    import UIKit
     import EmbraceCaptureService
     import EmbraceCommonInternal
     import EmbraceSemantics
+    import UIKit
 
     protocol UIViewControllerHandlerDataSource: AnyObject {
         var serviceState: CaptureServiceState { get }
