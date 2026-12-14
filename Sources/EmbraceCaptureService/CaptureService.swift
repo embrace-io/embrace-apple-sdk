@@ -2,14 +2,11 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceConfiguration
+import EmbraceOTelInternal
 import Foundation
 import OpenTelemetryApi
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-    import EmbraceOTelInternal
-    import EmbraceConfiguration
-#endif
 
 /// Base class for all capture services (this class should never be used directly)
 /// In order to make your own `CaptureService` you should create a subclass and override

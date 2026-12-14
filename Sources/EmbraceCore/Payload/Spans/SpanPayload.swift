@@ -2,15 +2,12 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceOTelInternal
+import EmbraceSemantics
 import Foundation
 import OpenTelemetryApi
 import OpenTelemetrySdk
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceOTelInternal
-    import EmbraceSemantics
-    import EmbraceCommonInternal
-#endif
 
 struct SpanPayload: Encodable {
     let traceId: String

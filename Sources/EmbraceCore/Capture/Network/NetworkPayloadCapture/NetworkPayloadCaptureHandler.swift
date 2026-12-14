@@ -2,16 +2,13 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceConfigInternal
+import EmbraceConfiguration
+import EmbraceOTelInternal
+import EmbraceSemantics
+import EmbraceStorageInternal
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceConfigInternal
-    import EmbraceCommonInternal
-    import EmbraceOTelInternal
-    import EmbraceStorageInternal
-    import EmbraceSemantics
-    import EmbraceConfiguration
-#endif
 
 protocol NetworkPayloadCaptureHandler {
     func isEnabled() -> Bool

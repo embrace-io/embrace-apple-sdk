@@ -2,9 +2,7 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-#endif
+import EmbraceCommonInternal
 
 extension LogType {
     public static let networkCapture = LogType(system: "network_capture")

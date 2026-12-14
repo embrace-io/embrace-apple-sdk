@@ -3,13 +3,8 @@
 //
 
 import Combine
+import EmbraceCore
 import SwiftUI
-
-#if COCOAPODS
-    import EmbraceIO
-#else
-    import EmbraceCore
-#endif
 
 struct UserInfo: View {
 

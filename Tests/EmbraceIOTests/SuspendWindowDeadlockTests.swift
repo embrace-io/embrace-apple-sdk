@@ -10,10 +10,8 @@
     import XCTest
     import os
 
-    #if !EMBRACE_COCOAPOD_BUILDING_SDK
-        import EmbraceCommonInternal
-        import EmbraceKSCrashBacktraceSupport
-    #endif
+    import EmbraceCommonInternal
+    import EmbraceKSCrashBacktraceSupport
 
     @testable import EmbraceCore
     @testable import EmbraceIO

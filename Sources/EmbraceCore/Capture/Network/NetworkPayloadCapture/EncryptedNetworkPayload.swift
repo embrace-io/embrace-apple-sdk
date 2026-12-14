@@ -4,12 +4,9 @@
 
 import CommonCrypto
 import CryptoKit
+import EmbraceCommonInternal
 import Foundation
 import Security
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-#endif
 
 struct EncryptedNetworkPayload: Encodable {
 

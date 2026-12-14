@@ -2,18 +2,10 @@
 //  Copyright © 2025 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-#endif
-
-#if canImport(KSCrash)
-    import KSCrash
-#else
-    import KSCrashRecording
-    @_exported import KSCrashDemangleFilter
-#endif
+@_exported import KSCrashDemangleFilter
+import KSCrashRecording
 
 public class KSCrashBacktracing: Backtracer, Symbolicator {
 

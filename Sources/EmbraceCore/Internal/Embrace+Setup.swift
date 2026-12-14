@@ -2,18 +2,15 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceConfigInternal
+import EmbraceConfiguration
+import EmbraceOTelInternal
+import EmbraceObjCUtilsInternal
+import EmbraceStorageInternal
+import EmbraceUploadInternal
 import Foundation
 import OpenTelemetryApi
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-    import EmbraceConfigInternal
-    import EmbraceOTelInternal
-    import EmbraceStorageInternal
-    import EmbraceUploadInternal
-    import EmbraceConfiguration
-    import EmbraceObjCUtilsInternal
-#endif
 
 extension Embrace {
     static func createStorage(options: Embrace.Options, configuration: EmbraceConfigurable) throws -> EmbraceStorage {

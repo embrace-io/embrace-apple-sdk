@@ -2,12 +2,9 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceOTelInternal
 import Foundation
 import OpenTelemetryApi
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceOTelInternal
-#endif
 
 extension NSObject {
     private struct AssociatedKeys {

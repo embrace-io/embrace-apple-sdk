@@ -2,16 +2,13 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceConfigInternal
+import EmbraceOTelInternal
+import EmbraceStorageInternal
+import EmbraceUploadInternal
 import Foundation
 import OpenTelemetryApi
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-    import EmbraceConfigInternal
-    import EmbraceStorageInternal
-    import EmbraceUploadInternal
-    import EmbraceOTelInternal
-#endif
 
 extension Notification.Name {
     public static let embraceSessionDidStart = Notification.Name("embrace.session.did_start")

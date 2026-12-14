@@ -4,13 +4,11 @@
 
 #if canImport(UIKit) && !os(watchOS)
 
+    import EmbraceCommonInternal
+    import EmbraceSemantics
     import Foundation
-    import UIKit
-    #if !EMBRACE_COCOAPOD_BUILDING_SDK
-        import EmbraceCommonInternal
-        import EmbraceSemantics
-    #endif
     import OpenTelemetryApi
+    import UIKit
 
     public protocol InstrumentableViewController: UIViewController {
 

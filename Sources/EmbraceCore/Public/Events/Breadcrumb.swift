@@ -2,14 +2,11 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceOTelInternal
+import EmbraceSemantics
 import Foundation
 import OpenTelemetryApi
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceOTelInternal
-    import EmbraceCommonInternal
-    import EmbraceSemantics
-#endif
 
 /// A lightweight breadcrumb event.
 ///

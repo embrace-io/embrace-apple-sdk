@@ -2,17 +2,14 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceConfiguration
+import EmbraceOTelInternal
+import EmbraceSemantics
+import EmbraceStorageInternal
 import Foundation
 import OpenTelemetryApi
 import OpenTelemetrySdk
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-    import EmbraceOTelInternal
-    import EmbraceStorageInternal
-    import EmbraceSemantics
-    import EmbraceConfiguration
-#endif
 
 class StorageEmbraceLogExporter: LogRecordExporter {
 

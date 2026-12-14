@@ -3,13 +3,10 @@
 //
 
 import CoreData
+import EmbraceCommonInternal
+import EmbraceCoreDataInternal
+import EmbraceStorageInternal
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-    import EmbraceStorageInternal
-    import EmbraceCoreDataInternal
-#endif
 
 @objc public enum MetadataLifespan: Int {
     /// The resource will be removed when the session ends.

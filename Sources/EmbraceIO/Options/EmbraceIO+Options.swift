@@ -2,16 +2,13 @@
 //  Copyright © 2025 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceConfiguration
+import EmbraceCore
+import EmbraceCrash
+import EmbraceKSCrashBacktraceSupport
 import Foundation
 import OpenTelemetrySdk
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCore
-    import EmbraceCommonInternal
-    import EmbraceConfiguration
-    import EmbraceCrash
-    import EmbraceKSCrashBacktraceSupport
-#endif
 
 extension EmbraceIO {
 

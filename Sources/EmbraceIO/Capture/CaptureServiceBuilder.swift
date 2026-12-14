@@ -2,11 +2,8 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCaptureService
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCaptureService
-#endif
 
 /// Class used to build the list of `CaptureServices` to be used by the `Embrace` instance.
 @objc(EMBCaptureServiceBuilder)

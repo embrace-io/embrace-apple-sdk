@@ -2,15 +2,12 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceOTelInternal
+import EmbraceSemantics
 import Foundation
 import OpenTelemetryApi
 import UserNotifications
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceOTelInternal
-    import EmbraceCommonInternal
-    import EmbraceSemantics
-#endif
 
 /// Class used to represent a Push Notification as a SpanEvent.
 /// Usage example:

@@ -2,6 +2,7 @@
 //  Copyright © 2025 Embrace Mobile, Inc. All rights reserved.
 //
 import CoreData
+import EmbraceCommonInternal
 import Foundation
 
 #if canImport(UIKit)
@@ -9,9 +10,6 @@ import Foundation
 #endif
 #if os(watchOS)
     import WatchKit
-#endif
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
 #endif
 
 // The work tracker is meant to track core data work through a ref count.

@@ -11,9 +11,7 @@
     import TestSupport
     import XCTest
 
-    #if !EMBRACE_COCOAPOD_BUILDING_SDK
-        import EmbraceCommonInternal
-    #endif
+    import EmbraceCommonInternal
 
     @testable import EmbraceCore
 
