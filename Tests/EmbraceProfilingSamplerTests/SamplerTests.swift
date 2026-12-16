@@ -497,14 +497,24 @@
         }
 
         /// A record larger than the ring fails the write, which faults the sampler. The largest record the
-        /// sampler writes is 1024 frames (8208 bytes), so this needs a page smaller than that: 4 KB pages
-        /// (x86_64). The sampled thread is a 700-deep test thread, so its record is about 5.6 KB.
+        /// sampler writes is 1024 frames (8208 bytes), which fits any real ring on a 16 KB-page device, so
+        /// the ring's recorded capacity is shrunk to 1 KB through the test-support accessor to make the
+        /// record too large on every page size. The sampled thread is a 700-deep test thread, so its
+        /// record is about 5.6 KB.
         func test_ringWriteFailure_faultsWithWriteFailedReason() throws {
             let page = Int(getpagesize())
-            try XCTSkipIf(page >= 16 + 8 * Int(EMB_MAX_STACK_FRAMES),
-                          "a \(EMB_MAX_STACK_FRAMES)-frame record fits a \(page)-byte ring, so no write can be too large")
             let buf = emb_ring_buffer_create(page, nil)!
             defer { emb_ring_buffer_destroy(buf) }
+
+            // Shrink the recorded capacity, and put it back before the buffer is destroyed (destroy
+            // unmaps 2 × capacity). This defer runs after the sampler is stopped, below.
+            let realCapacity = emb_ring_buffer_capacity(buf)
+            let shrunk = emb_ring_buffer_set_capacity_for_testing(buf, 1024)
+            defer {
+                if shrunk { XCTAssertTrue(emb_ring_buffer_set_capacity_for_testing(buf, realCapacity)) }
+            }
+            XCTAssertTrue(shrunk, "the test-support mirror of the ring layout no longer matches")
+            guard shrunk else { return }
 
             let thread = try XCTUnwrap(emb_test_thread_create(700))
             defer { emb_test_thread_destroy(thread) }
@@ -521,6 +531,10 @@
             XCTAssertEqual(emb_sampler_get_fault_reason().map { String(cString: $0) },
                            "ring buffer write failed (buffer corrupt or misconfigured)")
             XCTAssertEqual(emb_sampler_get_fault_kern_return(), KERN_SUCCESS, "no Mach call failed")
+
+            // The worker has exited on its fault; make sure of it before the capacity is restored.
+            emb_sampler_stop()
+            XCTAssertTrue(waitForSamplerToStop())
         }
 
         func test_faulted_thenReset_thenStart_succeeds() {
@@ -621,27 +635,32 @@
             let buf = makeBuffer()
             defer { emb_ring_buffer_destroy(buf) }
 
-            // 10 Hz sampling → expect ~10 samples in 1 second.
+            // 10 Hz sampling: one record every 100 ms. The rate is read from the records' own
+            // timestamps, not from a count after a wall-clock sleep, so a slow runner that fits fewer
+            // samples into a second does not fail it.
+            let intervalNs: UInt64 = 100_000_000
             let config = emb_sampler_config_t(
                 sampling_interval_ms: 100, min_sampling_interval_ms: 10,
                 max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false)
 
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
-
-            // timed-wait: the rate is the subject; a fixed second bounds the count from both sides.
-            Thread.sleep(forTimeInterval: 1.0)
-
+            XCTAssertTrue(waitForRecords(buf, atLeast: 6), "Expected six samples within the timeout")
             emb_sampler_stop()
             _ = waitForSamplerToStop()
 
-            // Read all samples from the ring buffer.
-            let records = testReadRange(buf, 0, UInt64.max)
+            let timestamps = testReadRange(buf, 0, UInt64.max).map { $0.timestamp_ns }
+            guard timestamps.count >= 6 else {
+                return XCTFail("Expected at least 6 samples, got \(timestamps.count)")
+            }
+            let gaps = zip(timestamps.dropFirst(), timestamps).map { $0.0 - $0.1 }.sorted()
+            let median = gaps[gaps.count / 2]
 
-            // Expect ~10 samples, allow ±5 tolerance for CI robustness.
-            XCTAssertGreaterThanOrEqual(records.count, 5,
-                "Expected at least 5 samples at 10 Hz over 1s, got \(records.count)")
-            XCTAssertLessThanOrEqual(records.count, 15,
-                "Expected at most 15 samples at 10 Hz over 1s, got \(records.count)")
+            // The worker sleeps to a deadline one interval after the last, so the median gap is the
+            // interval; a loaded runner only lengthens it, hence the wide upper bound.
+            XCTAssertGreaterThanOrEqual(median, intervalNs * 8 / 10,
+                "Median gap \(median) ns is well below the 100 ms interval")
+            XCTAssertLessThanOrEqual(median, intervalNs * 3,
+                "Median gap \(median) ns is far above the 100 ms interval")
         }
 
         // MARK: - Stress / edge cases
@@ -900,9 +919,9 @@
             XCTAssertTrue(waitForRecords(buf, atLeast: 2))
 
             XCTAssertTrue(emb_sampler_pause())
-            // timed-wait: one sampling interval, so a sample that raced the pause lands before the baseline.
-            Thread.sleep(forTimeInterval: 0.1)
-            let baseline = testReadRange(buf, 0, UInt64.max).count
+            guard let baseline = settledRecordCount(buf) else {
+                return XCTFail("the record count never settled after pause")
+            }
             XCTAssertGreaterThan(baseline, 0)
 
             // timed-wait: a window in which no record may be written.

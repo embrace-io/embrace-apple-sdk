@@ -9,11 +9,11 @@
     import EmbraceProfilingTestSupport
     import XCTest
 
-    /// File-private state for mock fallback walkers.
-    /// Written by the sampler worker thread, read by the test thread after stop.
-    /// No concurrent access: the test thread reads only after the worker exits
-    /// (ensured by waitForSamplerToStop, which joins the worker via is_active polling).
-    private var gFallbackCallCount: Int = 0
+    /// The mock fallback walkers count their calls with the test-support target's C atomic counter
+    /// (`emb_test_counter_*`). The sampler's worker calls a walker while the target thread is suspended,
+    /// so it must not take a lock or allocate, and the test thread reads the count while the worker is
+    /// still running; a plain Swift global is not atomic for either.
+    private var gFallbackCallCount: Int { Int(emb_test_counter_get()) }
     private let gFallbackSentinel: UInt = 0xFADE_FADE
 
     /// Tests verifying the fallback stack walker path in the C sampler.
@@ -25,7 +25,7 @@
 
         override func setUp() {
             super.setUp()
-            gFallbackCallCount = 0
+            emb_test_counter_reset()
             emb_sampler_reset_for_testing()
         }
 
@@ -52,7 +52,7 @@
                 max_frames: 1024,
                 min_frames: 1024,
                 fallback_walker: { _, framesOut, maxFrames, _ in
-                    gFallbackCallCount += 1
+                    emb_test_counter_increment()
                     guard let framesOut = framesOut, maxFrames > 0 else { return 0 }
                     framesOut[0] = gFallbackSentinel
                     return 1
@@ -91,16 +91,16 @@
                 max_frames: 1024,
                 min_frames: 1024,  // Always above the FP walk, as in the first test.
                 fallback_walker: { _, _, _, _ in
-                    gFallbackCallCount += 1
+                    emb_test_counter_increment()
                     return 0  // Zero frames → sampler skips the write.
                 },
                 start_paused: false
             )
 
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
-            // timed-wait: several sampling intervals in which no record may be written. The call count
-            // is the worker's, read only after it is joined, so it cannot be polled instead.
-            Thread.sleep(forTimeInterval: 0.2)
+            // Several attempted samples, each of which the walker answered with no frames.
+            XCTAssertTrue(waitUntil { gFallbackCallCount >= 3 },
+                "Fallback should have been invoked on several samples")
             emb_sampler_stop()
             XCTAssertTrue(waitForSamplerToStop())
 
@@ -123,16 +123,16 @@
                 max_frames: 1024,
                 min_frames: 1024,  // Always above the FP walk, as in the first test.
                 fallback_walker: { _, _, _, _ in
-                    gFallbackCallCount += 1
+                    emb_test_counter_increment()
                     return -1
                 },
                 start_paused: false
             )
 
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
-            // timed-wait: several sampling intervals in which no record may be written. The call count
-            // is the worker's, read only after it is joined, so it cannot be polled instead.
-            Thread.sleep(forTimeInterval: 0.2)
+            // Several attempted samples, each of which the walker answered with no frames.
+            XCTAssertTrue(waitUntil { gFallbackCallCount >= 3 },
+                "Fallback should have been invoked on several samples")
             emb_sampler_stop()
             XCTAssertTrue(waitForSamplerToStop())
 
@@ -156,7 +156,7 @@
                 max_frames: 128,
                 min_frames: 1,
                 fallback_walker: { _, _, _, _ in
-                    gFallbackCallCount += 1
+                    emb_test_counter_increment()
                     return 0
                 },
                 start_paused: false

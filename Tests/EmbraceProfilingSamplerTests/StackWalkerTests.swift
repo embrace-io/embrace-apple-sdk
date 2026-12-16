@@ -312,6 +312,17 @@
                 return
             }
             let bounds = stackBounds(for: pth)
+
+            // Hold a send right of our own on the port across the join. The name the thread's port had
+            // would otherwise be free for the kernel to hand to a new port once the thread is gone, and
+            // the walk below would then act on an unrelated port. With our right held, the name turns
+            // into a dead name that stays ours until we deallocate it.
+            let heldRight = mach_port_mod_refs(mach_task_self_, port, MACH_PORT_RIGHT_SEND, 1)
+            defer {
+                if heldRight == KERN_SUCCESS {
+                    mach_port_deallocate(mach_task_self_, port)
+                }
+            }
             emb_test_thread_destroy(t)
 
             var frames = [UInt](repeating: 0, count: 64)

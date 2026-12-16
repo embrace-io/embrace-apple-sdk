@@ -105,4 +105,28 @@
         waitUntil(timeout: timeout) { testReadRange(buf, 0, UInt64.max).count >= count }
     }
 
+    /// After `emb_sampler_pause()`, the record count once it has stopped moving: two reads `gap` seconds
+    /// apart (default two 50 ms sampling intervals) agree. The worker checks the pause flag once per tick,
+    /// so a record that raced the pause lands within one interval; waiting until the count is provably
+    /// still replaces a fixed settle sleep that assumed the worker was scheduled in time. Returns nil if
+    /// the count never settled within `timeout`.
+    func settledRecordCount(
+        _ buf: OpaquePointer, gap: TimeInterval = 0.1, timeout: TimeInterval = 5
+    ) -> Int? {
+        var previous = testReadRange(buf, 0, UInt64.max).count
+        var settled: Int?
+        _ = waitUntil(timeout: timeout) {
+            // timed-wait: the gap between two reads; the loop ends once two reads agree.
+            Thread.sleep(forTimeInterval: gap)
+            let now = testReadRange(buf, 0, UInt64.max).count
+            defer { previous = now }
+            if now == previous {
+                settled = now
+                return true
+            }
+            return false
+        }
+        return settled
+    }
+
 #endif
