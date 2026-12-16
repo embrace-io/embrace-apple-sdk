@@ -168,12 +168,18 @@ why `isActive` is the signal to poll after `stop()`.
   statically asserted, and the on-disk data region uses exactly the same layout
   ([PROFILING-DISK-FORMAT.md](../EmbraceProfilingSampler/PROFILING-DISK-FORMAT.md) section 4).
   64-bit only, also statically asserted.
+- `emb_ring_buffer_t` is opaque in the public headers: callers use the functions in `emb_ring_buffer.h`
+  (`create`, `destroy`, `reset`, `capacity`, `write`, `read_range`). The layout, `emb_ring_control_t` and
+  `emb_ring_buffer_attach` are private to the module (`source/emb_profiling_internal.h`), and Swift holds
+  the buffer as an `OpaquePointer`.
 - Positions live in a separate control block, `emb_ring_control_t` (`write_pos`, `oldest_pos`,
-  `next_seq`, and a reserved `status_flags`). The ring buffer holds a pointer to it, so the block can
-  be a small heap allocation (in-memory) or a page of the mapped file (file-backed).
+  `next_seq`, and a reserved `status_flags`; 32 bytes, with every offset pinned by `_Static_assert`).
+  The ring buffer holds a pointer to it, so the block can be a small heap allocation (in-memory) or a
+  page of the mapped file (file-backed).
 - `owns_resources` says who frees what. `emb_ring_buffer_create` produces a buffer that owns its VM
   region and control block. `emb_ring_buffer_attach` wraps memory someone else owns (the store) with
-  `owns_resources = false`, so `emb_ring_buffer_destroy` frees only the wrapper.
+  `owns_resources = false`, so `emb_ring_buffer_destroy` frees only the wrapper. A store's buffer is
+  therefore destroyed by `emb_profile_store_destroy`, never directly.
 - Eviction is writer-driven: before a write, the writer advances `oldest_pos` past whole records
   until the new record fits. If a record header it is about to skip over claims a size larger than
   the capacity, it treats that as corruption, evicts everything, and returns
@@ -183,6 +189,14 @@ why `isActive` is the signal to poll after `stop()`.
   `seq_cst`: the reader's increment of `active_readers` and its load of `resetting`, and the reset's store
   of `resetting`, its load of `active_readers` and the store that clears the flag. The reader's decrement
   on exit is `memory_order_release`. Reset returns `false` if a reader is active.
+- `read_range` snapshots `write_pos` first and `oldest_pos` second (both acquire), because the writer
+  publishes an eviction before the `write_pos` that follows it. In that order a healthy buffer never
+  shows more than `capacity` bytes between the two, so a larger span is real corruption of the control
+  block and the read returns `EMB_RING_READ_CORRUPT` with nothing. The other statuses are `OK`, `EMPTY`,
+  `RESETTING` (a reset is in progress), `TRUNCATED` (the output buffer was too small) and `BAD_ARGS`.
+  The result also carries `stopped_early`: the read returned fewer records than the range held because
+  it met a header it could not trust (odd `seq`, or a size that overruns the committed data) or the
+  writer evicted the whole range mid-read. What it returns is valid either way.
 - `frame_count` is stored in 16 bits. The generic buffer accepts a 0-frame record; the sampler never
   writes one (it skips the write when the walk found nothing), and recovery treats `frame_count == 0`
   as the end of valid data.
@@ -235,7 +249,10 @@ Per tick, while the state is `RUNNING`:
 
 If `thread_suspend` or `thread_resume` fails, or the ring write returns anything but OK, the sampler
 faults (section 7). `max_frames` above 1024 (`EMB_MAX_STACK_FRAMES`) is clamped in
-`emb_sampler_start`. `start` does not check that `max_frames` fits the buffer; through the Swift
+`emb_sampler_start`, which then checks the whole config with `emb_sampler_config_validate` (interval of
+at least 10 ms, `0 < min_sampling_interval_ms < sampling_interval_ms / 2`, `1 <= max_frames <= 1024`,
+`min_frames <= max_frames`). `ProfilingConfiguration` enforces the same rules, so through the Swift API
+a start never fails them. `start` does not check that `max_frames` fits the buffer; through the Swift
 API this cannot occur, because the smallest accepted buffer (just over 128 KB) dwarfs the largest
 record (16 bytes of header plus 1024 frames).
 
@@ -314,6 +331,12 @@ section covers only how the engine and the store drive it.
 - The file is `<directory>/<sessionId.hexString>.embprof` (32 lowercase hex digits), opened `O_CREAT | O_TRUNC |
   O_NOFOLLOW`, mode 0600, and pre-sized once with `ftruncate` to `data_capacity + footer_bytes`. It is
   never appended to.
+- On data-protection platforms (everything but macOS) the file is put in protection class B
+  (`F_SETPROTECTIONCLASS`), so an open file keeps accepting writes while the device is locked. On a
+  device the create fails with stage `protection` if the class cannot be set (other than `ENOTSUP` or
+  `EINVAL`, which mean the volume has no data protection), or if the file then reads back as class A,
+  since a write into a class A mapping would fault the sampler once the device locks. On the simulator
+  the set stays best-effort.
 - One anonymous `PROT_NONE` reservation of `2 x data_capacity + guard + footer` bytes is carved up with
   `MAP_FIXED` file mappings, in this order: the data region (file offset 0), a second mapping of the same
   file range (the alias that gives the ring its double-mapped layout over a single region of the file), a
@@ -322,7 +345,11 @@ section covers only how the engine and the store drive it.
   create).
 - The control page holds an `emb_ring_control_t` (positions, in place and live). The metadata page holds
   the descriptor, the v1 trailer and the frozen 16-byte identity; the identity's `format_version` is
-  written last.
+  written last, and the page is then made read-only (best-effort).
+- `emb_profile_store_create` reports the step that failed beside `errno`, as an
+  `emb_profile_store_stage_t`: invalid arguments, open, protection, ftruncate, reserve, map or alloc.
+  Every failure after the open removes the file it created. The session id is required: 16 bytes,
+  never NULL.
 - `emb_ring_buffer_attach` wraps the data region and control page in an `emb_ring_buffer_t` with
   `owns_resources = false`. The store owns the file descriptor, the reservation and the footer
   pointers; `emb_profile_store_destroy` frees the wrapper, unmaps the reservation and closes the
@@ -401,7 +428,11 @@ tombstone rules and torn-tail rules are specified in
 - **Recover** (`emb_profile_recover`) validates the file, then maps the data region twice (read-only) and
   walks records from `oldest_pos` to `write_pos`, calling back once per record. The Swift side collects
   those into a flat frames array exactly like `retrieveSamples`. A file with equal positions returns OK
-  with no records.
+  with no records. The C statuses map to Swift as: `OK` to `.recovered`, `FINALIZED` to `.finalized`,
+  and `NOT_OURS`, `CORRUPT` (trailer or control-block validation failed), `IO_ERROR` and `UNSUPPORTED`
+  (a newer format version, or a file written under another page size or pointer size, which is not
+  damaged) to `.unreadable` as `.notOurs`, `.corrupt`, `.ioError(errno:)` and `.unsupportedVersion`. A
+  status this build does not know also maps to `.unsupportedVersion`, so the file is kept.
 - `recover(_:)` never writes, tombstones or deletes. Retention is the caller's.
 
 ### 6.2 The finalize tombstone
@@ -477,7 +508,8 @@ caller wins a `start` and exactly one wins the reap.
   the sampler faults instead, since the thread can then never be joined. The Swift engine maps every
   such failure to `.samplerStartFailed` (or `.faulted`), tears down a backing it created for
   this call (removing the session file of a file-backed one), and returns.
-- **Stop.** `stop()` CASes `RUNNING` or `STARTING` to `STOPPING` and returns at once. The worker sees
+- **Stop.** `stop()` CASes `RUNNING` or `STARTING` to `STOPPING` and returns at once (it retries if the
+  worker's own `STARTING -> RUNNING` step lands between its two attempts). The worker sees
   the new state at the top of its loop (within one interval), and moves `STOPPING -> ZOMBIE`.
   `STARTING` exists so that a `stop` racing a `start` is visible: the worker finds `STOPPING`
   instead of `STARTING`, skips straight to `ZOMBIE` and never samples.
@@ -500,6 +532,8 @@ caller wins a `start` and exactly one wins the reap.
 | Situation | What happens |
 |---|---|
 | Sampler already active | Backing left untouched (the worker may be writing), and a `storage` passed now is ignored. Running: `.alreadyActive(ActiveSession)` for the same configuration and `paused`, `.configMismatch(active:)` otherwise. Starting (an earlier `start`'s worker has not reached `RUNNING`): `.alreadyActive`, whatever the arguments. Stopping, not yet reaped, or being reaped by another thread: `.previousSessionStopping`, checked before the backing is touched. |
+| Sampler faulted | `.faulted(reason:)`, returned before the gate is taken. |
+| Gate held by another call past 10 ms | `.busy`; nothing changed. |
 | Not active, `.file` storage given | Tear down any prior backing, create a **new file**, attach it. |
 | Not active, in-memory, same capacity as before | Reuse the buffer and **reset it**: earlier samples are gone. |
 | Not active, in-memory, first start or different capacity | Allocate a new buffer. |
@@ -586,12 +620,19 @@ log, call libc that can block, or call into Swift or Objective-C. Stack bounds a
 resolved beforehand, the frame buffer is pre-allocated, and the ring write runs after the resume (and
 is itself async-safe).
 
+**State-machine ordering.** Every successful state CAS is `acq_rel`, and a failed one is `acquire`. Each
+transition hands the sampler's plain globals (the worker handle, the frame buffer, the buffer pointer
+and config) from one owner to the next, so a start that wins `STOPPED -> STARTING` must see the reaper's
+writes, and the reaper must see the worker's and starter's. The worker is created suspended and resumed
+only after its handle is stored, so no thread can reap it before the handle is visible.
+
 **ARM64 ordering.** In `emb_ring_buffer_write`, a `seq_cst` fence sits between the `oldest_pos`
 release-store (eviction) and the data copy. Without it, ARM64's weak ordering could make the new data
 visible before the advanced `oldest_pos`, and a reader checking `oldest_pos` could see a stale
 position over overwritten data. On the read side, an acquire fence precedes each re-check of
 `oldest_pos`, so the plain header reads and the copy before it cannot be performed after the
-re-check. The seqlock (`seq` odd means "being written") is advisory defense-in-depth; primary read
+re-check. The reader also loads `write_pos` before `oldest_pos` (section 4.1), the reverse of the order
+the writer publishes them. The seqlock (`seq` odd means "being written") is advisory defense-in-depth; primary read
 correctness comes from the `oldest_pos` protocol and the fences.
 
 ---
@@ -628,7 +669,8 @@ anyway).
 
 - `Package.swift` declares `EmbraceProfilingSampler` (public headers under `include`) and
   `EmbraceProfiling` (depends on the sampler and `EmbraceAtomicsShim`), plus the test targets and the
-  two test-support C targets. The `NoFP` support target adds `-fomit-frame-pointer`.
+  two test-support C targets. The `NoFP` support target adds `-fomit-frame-pointer`. Both Markdown format
+  docs are listed in the sampler target's `exclude`, so SwiftPM does not treat them as resources.
 - The package platforms are iOS 15, tvOS 15, macOS 13 and watchOS 9, with the profiling code compiled
   out on watchOS. No iOS 15 specific API is relied on.
 - `EmbraceProfiling` is not listed under `products`, and `EmbraceIO` and `EmbraceCore` do not depend on

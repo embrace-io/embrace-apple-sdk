@@ -149,12 +149,12 @@ on for at most 10 ms). With `.inMemory` storage it does no filesystem I/O.
 | `.started` | This call began a fresh session. The worker reaches `RUNNING` asynchronously, so `isCapturing` can be `false` for a moment; `pause()` and `resume()` already work. | Nothing. |
 | `.alreadyActive(ActiveSession)` | A session is already running with the same configuration and `paused` argument, or a previous `start`'s session is still coming up (neither is compared then). Nothing changed: `storage` and `bufferCapacityBytes` were **ignored**. The associated `ActiveSession` is the running session's `configuration`, `storage` and `paused`. Never returned while the previous session is stopping. | Treat as success, checking `storage` if you need your own file. |
 | `.busy` | Another thread held the internal gate (a concurrent `start`, `retrieveSamples`, `flush`, `finalizeStorage` or `recoverableSessions`/`delete`) for more than 10 ms, or an in-memory restart with the same capacity could not reset the buffer because a reader was inside it. Nothing changed. | Retry shortly. |
-| `.previousSessionStopping` | The previous session is still being stopped and reaped (`STOPPING` or later, including another thread mid-reap). Nothing was started, no backing was set up for this call, and the previous session's samples are untouched. | `waitUntilInactive`, then retry once. |
+| `.previousSessionStopping` | The previous session is still being stopped and reaped (`STOPPING` or later, including another thread mid-reap). Nothing was started, no backing was set up for this call, and the previous session's samples are untouched. Also returned when the previous worker exited during the call itself: a fresh session then came up on the old backing, and the engine stopped it at once rather than report it as yours (it can have written about one sample). | `waitUntilInactive`, then retry once. |
 | `.configMismatch(active:)` | The sampler is running with a different configuration or `paused` argument; `active` is the running session. | `stop()`, `waitUntilInactive`, start again. |
 | `.resourceAllocationFailed(_)` | `.ringBuffer(kernReturn:)`: the in-memory ring could not be mapped. `.readBuffer(byteCount:errno:)`: the read buffer (the ring's size, either mode) could not be allocated. The engine is left with **no backing**. | Treat as memory pressure; try a smaller `bufferCapacityBytes` later, not in a loop. |
-| `.storageSetupFailed(_)` | File-backed only. `.createDirectory(description:code:)`: the directory could not be created. `.createStore(stage:errno:)`: the session file could not be created, opened, protected, sized or mapped, `stage` says which. `.storeBufferUnavailable`: an internal inconsistency. The engine is left with **no backing** and no file. | Fix the cause (disk full, bad path) before retrying. Do not loop. |
-| `.samplerStartFailed(_)` | The C sampler refused. `.noMainThread`: the main thread's Mach port is not known (section 8). `.noMemory`: its frame buffer could not be allocated. `.threadCreateFailed(errno:)`: the worker thread could not be created. `.invalidArguments`: an engine bug. | Log it. Do not loop. |
-| `.faulted(reason:)` | The sampler is permanently faulted (section 9). | Stop trying for this process. |
+| `.storageSetupFailed(_)` | File-backed only. `.createDirectory(description:code:)`: the directory could not be created. `.createStore(stage:errno:)`: the session file could not be created, opened, protected, sized or mapped, `stage` (`.invalidArguments`, `.open`, `.protection`, `.ftruncate`, `.reserve`, `.map`, `.alloc` or `.unknown(rawValue:)`) says which, and `errno` is the failing call's (0 when the file read back as protection class A). `.storeBufferUnavailable`: an internal inconsistency. The engine is left with **no backing** and no file. | Fix the cause (disk full, bad path) before retrying. Do not loop. |
+| `.samplerStartFailed(_)` | The C sampler refused. `.noMainThread`: the main thread's Mach port is not known (section 8). `.noMemory`: its frame buffer could not be allocated. `.threadCreateFailed(errno:)`: the worker thread could not be created. `.invalidArguments`: an engine bug. A file this call created is removed. | Log it. Do not loop. |
+| `.faulted(reason:)` | The sampler is permanently faulted (section 9), or this call faulted it: a new worker that could not be resumed leaves it faulted for good. | Stop trying for this process. |
 | `.notSupported` | watchOS. | Nothing to do. |
 
 ### Stopping and restarting
@@ -357,6 +357,9 @@ DispatchQueue.global(qos: .utility).async {                  // never on the mai
   path policy of its own. The session file is `<sessionId.hexString>.embprof` (32 lowercase hex digits),
   created with mode `0600` and, on data-protection platforms, protection class B
   (`NSFileProtectionCompleteUnlessOpen`) so an open file keeps accepting writes while the device is locked.
+  On a device the start fails with `.storageSetupFailed(.createStore(stage: .protection, ...))` if the
+  class cannot be set or the file ends up in class A (`NSFileProtectionComplete`), which would fault the
+  sampler once the device locks.
   Its size is the page-aligned capacity plus two pages.
 - **`sessionId`** is a `ProfilingSessionID`, a wrapper around a `UUID`, so the id the host already keeps
   for its session (an `EmbraceIdentifier` is built from one) maps to it directly. It must be **unique per
@@ -473,14 +476,16 @@ file, so call it off the main thread.
 
 | `SessionRecoveryResult` | Meaning | Action |
 |---|---|---|
-| `.recovered(ProfilingResult, isComplete:)` | Samples parsed, oldest first. May be empty. `isComplete` is `false` if the walk stopped at a torn or corrupt record and dropped the rest. | Hand them off, then `delete`. |
+| `.recovered(ProfilingResult, isComplete:)` | Samples parsed, oldest first. May be empty. `isComplete` is `false` if the walk stopped at a torn, zeroed, garbage or out-of-time-order record and dropped the rest. | Hand them off, then `delete`. |
 | `.finalized` | Cleanly finalized. | `delete`. |
 | `.unreadable(.notOurs)` | Magic mismatch. | `delete`. |
 | `.unreadable(.corrupt)` | Ours, failed validation. | `delete`. |
 | `.unreadable(.unsupportedVersion)` | Written by a newer build, under another page or pointer size, or a status this build does not know. | Keep it for a build that can read it, subject to your retention. |
 | `.unreadable(.ioError(errno:))` | A syscall failed; often transient. `errno` is `nil` when none was set. | Leave it and retry next launch. |
 
-A torn, zeroed or garbage record inside the committed data stops the walk at that record. Everything before
+A torn, zeroed, garbage or out-of-time-order record inside the committed data stops the walk at that record
+(a timestamp lower than the record before it, or than the file's creation time, is what exposes the stale
+bytes of an unflushed page after the ring has wrapped). Everything before
 it is returned as `.recovered`, with `isComplete == false` to say the rest was dropped. A walk that read
 every committed record, including an empty file, reports `true`. Don't read `false` as "the app crashed":
 the writer seals each record before advancing the committed end, so the record a crash interrupts is past
@@ -581,6 +586,8 @@ What you see:
 | `start` | `.faulted(reason:)` |
 | `retrieveSamples` | `.faulted(reason:)` for **every** range, including samples captured before the fault |
 | `isActive`, `isCapturing` | `false` |
+| `waitUntilInactive` | `true` at once (not active) |
+| `flush` | `.flushed`, if the file-backed store is still mapped |
 | `stop`, `pause`, `resume` | no-ops; `pause`/`resume` return `false` |
 | `finalizeStorage` | `.faulted`: the file is left recoverable |
 
