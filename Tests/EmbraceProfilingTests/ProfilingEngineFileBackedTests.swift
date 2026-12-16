@@ -401,6 +401,109 @@
             XCTAssertTrue(isComplete)
         }
 
+        // MARK: Live session guards
+
+        /// The live session's file is never handed out: the listing leaves it out, and a delete of a handle
+        /// for it (built here, since the listing will not produce one) is refused and leaves the file.
+        func test_liveSession_isNotListed_andDeleteRefusesIt() throws {
+            let engine = ProfilingEngine.shared
+            let sid = sessionID(0x2A)
+            XCTAssertEqual(engine.start(storage: .file(directory: dir, sessionId: sid), paused: true), .started)
+            XCTAssertTrue(engine.writeSampleForTesting(timestamp: nowNs(), frames: [0xAA], threadState: 1))
+
+            XCTAssertTrue(try engine.recoverableSessions(in: dir).isEmpty, "the live session's file is not listed")
+
+            let live = RecoverableSession(sessionId: sid, lastModified: Date(), byteSize: 0, status: .recoverable,
+                                          url: URL(fileURLWithPath: path(of: sid)))
+            XCTAssertEqual(engine.delete(live), .isActiveSession)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: path(of: sid)))
+
+            engine.stop()
+            XCTAssertTrue(engine.waitUntilInactive(timeout: 5))
+        }
+
+        /// While another caller holds the engine's gate, every call that needs it gives up with `.busy`
+        /// and changes nothing: no listing, no delete, no new session file, no read, and no tombstone.
+        func test_gateHeld_everyGatedCallReturnsBusy_andChangesNothing() throws {
+            let engine = ProfilingEngine.shared
+            let live = sessionID(0x2B)
+            let crashed = sessionID(0x2C)
+            let refused = sessionID(0x2D)
+
+            XCTAssertEqual(engine.start(storage: .file(directory: dir, sessionId: live), paused: true), .started)
+            XCTAssertTrue(engine.writeSampleForTesting(timestamp: nowNs(), frames: [0xAA], threadState: 1))
+            engine.stop()
+            XCTAssertTrue(engine.waitUntilInactive(timeout: 5))
+            makeCrashedSessionFile(id: crashed, frames: [0x1], ts: 1)
+            let handle = try XCTUnwrap(engine.recoverableSessions(in: dir).first)
+            XCTAssertEqual(handle.sessionId, crashed)
+
+            XCTAssertTrue(engine.acquireBackingGate())
+            var gateHeld = true
+            defer { if gateHeld { engine.releaseBackingGate() } }
+
+            XCTAssertThrowsError(try engine.recoverableSessions(in: dir)) { error in
+                XCTAssertEqual(error as? RecoveryListError, .busy)
+            }
+            XCTAssertEqual(engine.delete(handle), .busy)
+            XCTAssertEqual(engine.start(storage: .file(directory: dir, sessionId: refused), paused: true), .busy)
+            XCTAssertEqual(engine.retrieveSamples(from: 0, through: .max), .busy)
+            XCTAssertEqual(engine.finalizeStorage(), .busy)
+            XCTAssertEqual(engine.flush(), .busy)
+
+            engine.releaseBackingGate()
+            gateHeld = false
+
+            XCTAssertTrue(FileManager.default.fileExists(atPath: handle.url.path), "the refused delete kept the file")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: path(of: refused)), "the refused start made no file")
+            XCTAssertEqual(path(of: live).withCString { emb_profile_peek($0) }, EMB_PROFILE_PEEK_RECOVERABLE,
+                           "the refused finalize left the live session recoverable")
+            guard case let .success(result, _) = engine.retrieveSamples(from: 0, through: .max) else {
+                return XCTFail("the session should be readable once the gate is free")
+            }
+            XCTAssertEqual(result.samples.count, 1)
+        }
+
+        // MARK: Finalize and flush
+
+        /// A clean stop then finalize tombstones the file: the identity reads FINALIZED, and after the
+        /// store is gone the listing shows the session as finalized and recovery returns nothing.
+        func test_finalizeStorage_afterCleanStop_tombstonesTheFile() throws {
+            let engine = ProfilingEngine.shared
+            let sid = sessionID(0xF0)
+            XCTAssertEqual(engine.start(storage: .file(directory: dir, sessionId: sid), paused: true), .started)
+            XCTAssertTrue(engine.writeSampleForTesting(timestamp: nowNs(), frames: [0xAA], threadState: 1))
+            engine.stop()
+            XCTAssertTrue(engine.waitUntilInactive(timeout: 5))
+
+            XCTAssertEqual(engine.finalizeStorage(), .finalized)
+            XCTAssertEqual(path(of: sid).withCString { emb_profile_peek($0) }, EMB_PROFILE_PEEK_FINALIZED)
+
+            engine.resetForTesting()  // unmaps the store; the file stays
+
+            let handle = try XCTUnwrap(engine.recoverableSessions(in: dir).first)
+            XCTAssertEqual(handle.sessionId, sid)
+            XCTAssertEqual(handle.status, .finalized)
+            XCTAssertEqual(engine.recover(handle), .finalized)
+        }
+
+        /// flush returns `.flushed` for a file-backed session whether the worker is writing or has exited.
+        func test_flush_fileBacked_whileSamplingAndAfterStop_returnsFlushed() throws {
+            let engine = ProfilingEngine.shared
+            let config = try ProfilingConfiguration(samplingIntervalMs: 10, minSamplingIntervalMs: 1)
+            XCTAssertEqual(engine.start(configuration: config, storage: .file(directory: dir, sessionId: sessionID(0xF5))),
+                           .started)
+            XCTAssertTrue(waitUntil { emb_sampler_get_state() == EMB_SAMPLER_RUNNING })
+
+            for _ in 0..<20 {
+                XCTAssertEqual(engine.flush(), .flushed)
+            }
+
+            engine.stop()
+            XCTAssertTrue(engine.waitUntilInactive(timeout: 5))
+            XCTAssertEqual(engine.flush(), .flushed)
+        }
+
         /// Forces `emb_sampler_start` to fail after the engine has created the session file: with the
         /// cached main-thread port cleared, a start from a background thread cannot resolve the main
         /// thread, so the C layer reverts to STOPPED and returns NO_MAIN_THREAD (`.samplerStartFailed(.noMainThread)`).
