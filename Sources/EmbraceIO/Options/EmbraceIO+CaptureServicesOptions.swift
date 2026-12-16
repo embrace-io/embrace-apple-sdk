@@ -2,12 +2,9 @@
 //  Copyright © 2025 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCaptureService
+import EmbraceCore
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCore
-    import EmbraceCaptureService
-#endif
 
 extension EmbraceIO {
 
@@ -30,6 +27,8 @@ extension EmbraceIO {
         let hang: Bool
         let customServices: [CaptureService]
 
+        /// Returns a `CaptureServicesOptions` instance configured with the default set of `CaptureServices`.
+        /// - Note: The default services are `.urlSession`, `.tap`, `.view`, `.webView`, `.lowMemoryWarning` and `.lowPowerMode`.
         public class func `default`() -> EmbraceIO.CaptureServicesOptions {
             return CaptureServicesOptions()
         }

@@ -2,11 +2,9 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCaptureService
-#endif
+import EmbraceCaptureService
 
-public enum CaptureServiceFactory {}
+package enum CaptureServiceFactory {}
 
 extension CaptureServiceFactory {
 

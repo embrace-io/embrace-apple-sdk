@@ -2,15 +2,14 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceSemantics
 import UserNotifications
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceOTelInternal
-#endif
 
 class UNUserNotificationCenterDelegateProxy: NSObject {
     weak var originalDelegate: UNUserNotificationCenterDelegate?
     let captureData: Bool
+    var otel: EmbraceOTelSignalsHandler?
 
     init(captureData: Bool) {
         self.captureData = captureData
@@ -47,26 +46,18 @@ extension UNUserNotificationCenterDelegateProxy: UNUserNotificationCenterDelegat
     ) {
 
         // generate span event
-        if let event = try? PushNotificationEvent(notification: notification, captureData: captureData) {
-            Embrace.client?.add(event: event)
-        }
+        otel?.addInternalPushNotificationEvent(
+            notification: notification,
+            captureData: captureData
+        )
 
         // call original
-        if #available(iOS 14.0, tvOS 14.0, watchOS 7.0, *) {
-            originalDelegate?.userNotificationCenter?(
-                center,
-                willPresent: notification,
-                withCompletionHandler: completionHandler
-            )
-                ?? completionHandler(.list)
-        } else {
-            originalDelegate?.userNotificationCenter?(
-                center,
-                willPresent: notification,
-                withCompletionHandler: completionHandler
-            )
-                ?? completionHandler(.alert)
-        }
+        originalDelegate?.userNotificationCenter?(
+            center,
+            willPresent: notification,
+            withCompletionHandler: completionHandler
+        )
+            ?? completionHandler(.list)
     }
     #if !os(tvOS)
         func userNotificationCenter(
@@ -76,9 +67,10 @@ extension UNUserNotificationCenterDelegateProxy: UNUserNotificationCenterDelegat
         ) {
 
             // generate span event
-            if let event = try? PushNotificationEvent(notification: response.notification, captureData: captureData) {
-                Embrace.client?.add(event: event)
-            }
+            otel?.addInternalPushNotificationEvent(
+                notification: response.notification,
+                captureData: captureData
+            )
 
             // call original
             originalDelegate?.userNotificationCenter?(

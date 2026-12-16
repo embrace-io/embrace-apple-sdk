@@ -23,15 +23,17 @@ public class MockEmbraceConfigurable: EmbraceConfigurable {
         metricKitCrashSignals: [String] = [],
         isMetricKitHangCaptureEnabled: Bool = false,
         isMetricKitInternalMetricsCaptureEnabled: Bool = false,
-        spanEventsLimits: SpanEventsLimits = SpanEventsLimits(),
-        logsLimits: LogsLimits = LogsLimits(),
+        spanEventTypeLimits: SpanEventTypeLimits = SpanEventTypeLimits(),
+        logSeverityLimits: LogSeverityLimits = LogSeverityLimits(),
         internalLogLimits: InternalLogLimits = InternalLogLimits(),
         networkPayloadCaptureRules: [NetworkPayloadCaptureRule] = [],
         updateCompletionParamDidUpdate: Bool = false,
         updateCompletionParamError: Error? = nil,
         hangLimits: HangLimits = HangLimits(),
-        useLegacyUrlSessionProxy: Bool = false,
-        useNewStorageForSpanEvents: Bool = false
+        experimentsLimits: ExperimentsLimits = ExperimentsLimits(),
+        useNewStorageForSpanEvents: Bool = false,
+        userSessionMaxDuration: TimeInterval = 12 * 3600,
+        userSessionInactivityTimeout: TimeInterval = 30 * 60
     ) {
         self._isSDKEnabled = isSDKEnabled
         self._isBackgroundSessionEnabled = isBackgroundSessionEnabled
@@ -46,22 +48,24 @@ public class MockEmbraceConfigurable: EmbraceConfigurable {
         self._metricKitCrashSignals = metricKitCrashSignals
         self._isMetricKitHangCaptureEnabled = isMetricKitHangCaptureEnabled
         self._isMetricKitInternalMetricsCaptureEnabled = isMetricKitInternalMetricsCaptureEnabled
-        self._spanEventsLimits = spanEventsLimits
-        self._logsLimits = logsLimits
+        self._spanEventTypeLimits = spanEventTypeLimits
+        self._logSeverityLimits = logSeverityLimits
         self._internalLogLimits = internalLogLimits
         self._hangLimits = hangLimits
+        self._experimentsLimits = experimentsLimits
         self._networkPayloadCaptureRules = networkPayloadCaptureRules
-        self._useLegacyUrlSessionProxy = useLegacyUrlSessionProxy
         self._useNewStorageForSpanEvents = useNewStorageForSpanEvents
+        self._userSessionMaxDuration = userSessionMaxDuration
+        self._userSessionInactivityTimeout = userSessionInactivityTimeout
         self.updateCompletionParamDidUpdate = updateCompletionParamDidUpdate
         self.updateCompletionParamError = updateCompletionParamError
     }
 
     private var _isSDKEnabled: Bool
-    public let isSDKEnabledExpectation = XCTestExpectation(description: "isSDKEnabled called")
+    public private(set) var isSDKEnabledCallCount = 0
     public var isSDKEnabled: Bool {
         get {
-            isSDKEnabledExpectation.fulfill()
+            isSDKEnabledCallCount += 1
             return _isSDKEnabled
         }
         set {
@@ -70,12 +74,10 @@ public class MockEmbraceConfigurable: EmbraceConfigurable {
     }
 
     private var _isBackgroundSessionEnabled: Bool
-    public let isBackgroundSessionEnabledExpectation = XCTestExpectation(
-        description: "isBackgroundSessionEnabled called"
-    )
+    public private(set) var isBackgroundSessionEnabledCallCount = 0
     public var isBackgroundSessionEnabled: Bool {
         get {
-            isBackgroundSessionEnabledExpectation.fulfill()
+            isBackgroundSessionEnabledCallCount += 1
             return _isBackgroundSessionEnabled
         }
         set {
@@ -97,11 +99,10 @@ public class MockEmbraceConfigurable: EmbraceConfigurable {
     }
 
     private var _isNetworkSpansForwardingEnabled: Bool
-    public let isNetworkSpansForwardingEnabledExpectation = XCTestExpectation(
-        description: "isNetworkSpansForwardingEnabled called")
+    public private(set) var isNetworkSpansForwardingEnabledCallCount = 0
     public var isNetworkSpansForwardingEnabled: Bool {
         get {
-            isNetworkSpansForwardingEnabledExpectation.fulfill()
+            isNetworkSpansForwardingEnabledCallCount += 1
             return _isNetworkSpansForwardingEnabled
         }
         set {
@@ -223,35 +224,35 @@ public class MockEmbraceConfigurable: EmbraceConfigurable {
         }
     }
 
-    private var _spanEventsLimits: SpanEventsLimits
-    public let spanEventsLimitsExpectation = XCTestExpectation(description: "spanEventsLimits called")
-    public var spanEventsLimits: SpanEventsLimits {
+    private var _spanEventTypeLimits: SpanEventTypeLimits
+    public let spanEventTypeLimitsExpectation = XCTestExpectation(description: "spanEventTypeLimits called")
+    public var spanEventTypeLimits: SpanEventTypeLimits {
         get {
-            spanEventsLimitsExpectation.fulfill()
-            return _spanEventsLimits
+            spanEventTypeLimitsExpectation.fulfill()
+            return _spanEventTypeLimits
         }
         set {
-            _spanEventsLimits = newValue
+            _spanEventTypeLimits = newValue
         }
     }
 
-    private var _logsLimits: LogsLimits
-    public let logsLimitsExpectation = XCTestExpectation(description: "logsLimits called")
-    public var logsLimits: LogsLimits {
+    private var _logSeverityLimits: LogSeverityLimits
+    public let logSeverityLimitsExpectation = XCTestExpectation(description: "logSeverityLimits called")
+    public var logSeverityLimits: LogSeverityLimits {
         get {
-            logsLimitsExpectation.fulfill()
-            return _logsLimits
+            logSeverityLimitsExpectation.fulfill()
+            return _logSeverityLimits
         }
         set {
-            _logsLimits = newValue
+            _logSeverityLimits = newValue
         }
     }
 
     private var _internalLogLimits: InternalLogLimits
-    public let internalLogLimitsExpectation = XCTestExpectation(description: "internalLogLimits called")
+    public private(set) var internalLogLimitsCallCount = 0
     public var internalLogLimits: InternalLogLimits {
         get {
-            internalLogLimitsExpectation.fulfill()
+            internalLogLimitsCallCount += 1
             return _internalLogLimits
         }
         set {
@@ -271,30 +272,27 @@ public class MockEmbraceConfigurable: EmbraceConfigurable {
         }
     }
 
+    private var _experimentsLimits: ExperimentsLimits
+    public let experimentsLimitsExpectation = XCTestExpectation(description: "experimentsLimits called")
+    public var experimentsLimits: ExperimentsLimits {
+        get {
+            experimentsLimitsExpectation.fulfill()
+            return _experimentsLimits
+        }
+        set {
+            _experimentsLimits = newValue
+        }
+    }
+
     private var _networkPayloadCaptureRules: [NetworkPayloadCaptureRule]
-    public let networkPayloadCaptureRulesExpectation = XCTestExpectation(
-        description: "networkPayloadCaptureRules called"
-    )
+    public private(set) var networkPayloadCaptureRulesCallCount = 0
     public var networkPayloadCaptureRules: [NetworkPayloadCaptureRule] {
         get {
-            networkPayloadCaptureRulesExpectation.fulfill()
+            networkPayloadCaptureRulesCallCount += 1
             return _networkPayloadCaptureRules
         }
         set {
             _networkPayloadCaptureRules = newValue
-        }
-    }
-
-    private var _useLegacyUrlSessionProxy: Bool
-    public let useLegacyUrlSessionProxyExpectation = XCTestExpectation(
-        description: "useLegacyUrlSessionProxy called")
-    public var useLegacyUrlSessionProxy: Bool {
-        get {
-            useLegacyUrlSessionProxyExpectation.fulfill()
-            return _useLegacyUrlSessionProxy
-        }
-        set {
-            _useLegacyUrlSessionProxy = newValue
         }
     }
 
@@ -311,13 +309,45 @@ public class MockEmbraceConfigurable: EmbraceConfigurable {
         }
     }
 
+    private var _userSessionMaxDuration: TimeInterval
+    public let userSessionMaxDurationExpectation = XCTestExpectation(
+        description: "userSessionMaxDuration called")
+    public var userSessionMaxDuration: TimeInterval {
+        get {
+            userSessionMaxDurationExpectation.fulfill()
+            return _userSessionMaxDuration
+        }
+        set {
+            _userSessionMaxDuration = newValue
+        }
+    }
+
+    private var _userSessionInactivityTimeout: TimeInterval
+    public let userSessionInactivityTimeoutExpectation = XCTestExpectation(
+        description: "userSessionInactivityTimeout called")
+    public var userSessionInactivityTimeout: TimeInterval {
+        get {
+            userSessionInactivityTimeoutExpectation.fulfill()
+            return _userSessionInactivityTimeout
+        }
+        set {
+            _userSessionInactivityTimeout = newValue
+        }
+    }
+
     public var traceparentInjectionEnabled: Bool = false
+
+    public var networkSpanParentProviderSlowThreshold: TimeInterval = 0.005
 
     public var updateCallCount = 0
     public var updateCompletionParamDidUpdate: Bool
     public var updateCompletionParamError: Error?
-    public func update(completion: @escaping (Bool, (any Error)?) -> Void) {
+    public func update(completion: @escaping (Result<Bool, Error>) -> Void) {
         updateCallCount += 1
-        completion(updateCompletionParamDidUpdate, updateCompletionParamError)
+        if let error = updateCompletionParamError {
+            completion(.failure(error))
+        } else {
+            completion(.success(updateCompletionParamDidUpdate))
+        }
     }
 }

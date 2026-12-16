@@ -2,32 +2,33 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceObjCUtilsInternal
+import EmbraceSemantics
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-    import OpenTelemetryApi
-    import EmbraceObjCUtilsInternal
-#endif
 
 class AppInfoCaptureService: ResourceCaptureService {
 
-    override func onStart() {
-
-        let isPreWarm = ProcessInfo.processInfo.environment["ActivePrewarm"] == "1" ? "true" : "false"
-
-        //
-        // Critical Resources
-        //
-        var criticalResourcesMap: [String: String] = [
+    /// App resources the backend requires on every payload.
+    /// These are not captured by `onStart()`, they are persisted by the SDK during `Embrace.init`
+    /// so they are guaranteed to be stored before any other telemetry is.
+    static var criticalResources: [String: String] {
+        var map: [String: String] = [
             // sdk version
             AppResourceKey.sdkVersion.rawValue: EmbraceMeta.sdkVersion
         ]
 
         // app version
         if let appVersion = EMBDevice.appVersion {
-            criticalResourcesMap[AppResourceKey.appVersion.rawValue] = appVersion
+            map[AppResourceKey.appVersion.rawValue] = appVersion
         }
+
+        return map
+    }
+
+    override func onStart() {
+
+        let isPreWarm = ProcessInfo.processInfo.environment["ActivePrewarm"] == "1" ? "true" : "false"
 
         //
         // Required Resources
@@ -43,7 +44,7 @@ class AppInfoCaptureService: ResourceCaptureService {
             AppResourceKey.detailedEnvironment.rawValue: EMBDevice.environmentDetail,
 
             // framework
-            AppResourceKey.framework.rawValue: String(Embrace.client?.options.platform.frameworkId ?? -1),
+            AppResourceKey.framework.rawValue: String(Embrace.client?.options.platform.rawValue ?? -1),
 
             // process id
             AppResourceKey.processIdentifier.rawValue: ProcessIdentifier.current.stringValue,
@@ -63,7 +64,6 @@ class AppInfoCaptureService: ResourceCaptureService {
                 processStartTime.nanosecondsSince1970Truncated)
         }
 
-        addCriticalResources(criticalResourcesMap)
         addRequiredResources(resourcesMap)
     }
 }

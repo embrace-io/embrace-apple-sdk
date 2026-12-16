@@ -3,7 +3,8 @@
 //
 
 import EmbraceCaptureService
-import EmbraceOTelInternal
+import EmbraceCommonInternal
+import EmbraceSemantics
 import Foundation
 import OpenTelemetryApi
 
@@ -11,16 +12,23 @@ import OpenTelemetryApi
 
 class MockURLSessionTaskHandlerDataSource: URLSessionTaskHandlerDataSource {
     var serviceState: CaptureServiceState = .uninstalled
-    var otel: EmbraceOpenTelemetry?
+    var otel: EmbraceOTelSignalsHandler?
 
     var stubbedShouldInjectHeader = false
     var isNSFEligible = false
     var requestsDataSource: URLSessionRequestsDataSource?
+    var networkSpanParent: NetworkSpanParentProvider?
+    var spanParentSlowCallThreshold: TimeInterval = 0.005
+    private(set) var recordedSlowSpanParentCalls: [TimeInterval] = []
     var ignoredURLs: [String] = []
 
     var ignoredTaskTypes: [AnyClass] = []
 
     func shouldInjectHeader(for request: URLRequest) -> Bool {
         stubbedShouldInjectHeader
+    }
+
+    func recordSlowSpanParentCall(duration: TimeInterval) {
+        recordedSlowSpanParentCalls.append(duration)
     }
 }

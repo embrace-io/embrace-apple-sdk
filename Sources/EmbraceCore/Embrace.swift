@@ -2,80 +2,68 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCaptureService
+import EmbraceCommonInternal
+import EmbraceConfigInternal
+import EmbraceObjCUtilsInternal
+import EmbraceSemantics
+import EmbraceStorageInternal
+import EmbraceUploadInternal
 import Foundation
-import OpenTelemetrySdk
 
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-    import EmbraceConfigInternal
-    import EmbraceOTelInternal
-    import EmbraceStorageInternal
-    import EmbraceUploadInternal
-    import EmbraceObjCUtilsInternal
-#endif
+/// Internal class used to implement the Embrace SDK.
+///
+/// Not part of the public API. Use `EmbraceIO` as the entry point to interact with the SDK.
+package class Embrace {
 
-/// Main class used to interact with the Embrace SDK.
-///
-/// To start the SDK you first need to configure it using an `Embrace.Options` instance passed in the `setup` static method.
-/// Once the SDK is setup, you can start it by calling the `start` instance method.
-///
-/// **Please note that even if you setup the SDK, an Embrace session will not begin until `start` is called. This means data may not be correctly attached to that session.**
-///
-/// Example:
-/// ```swift
-/// import EmbraceIO
-///
-/// let options = Embrace.Options(appId: "appId", platform: .iOS)
-/// try Embrace.setup(options: options)
-/// try Embrace.client?.start()
-/// ```
-@objc public class Embrace: NSObject {
-
-    /**
-     Returns the current `Embrace` client.
-    
-     This will be `nil` until the `setup` method is called, or if the setup process fails.
-     */
-    @objc public internal(set) static var client: Embrace?
+    /// Returns the current `Embrace` client. Nil until `setup` is called, or if setup fails.
+    package internal(set) static var client: Embrace?
 
     /// The `Embrace.Options` that were used to configure the SDK.
-    @objc public private(set) var options: Embrace.Options
+    package private(set) var options: Embrace.Options
 
     /// Returns the current state of the SDK.
-    @objc public private(set) var state: EmbraceSDKState = .notInitialized
-
-    /// Returns whether the SDK was started.
-    @available(*, deprecated, message: "Use `state` instead.")
-    @objc public var started: Bool {
-        return state == .started
-    }
+    package private(set) var state: EmbraceSDKStateInternal = .notInitialized
 
     /// Returns the `DeviceIdentifier` used by Embrace for the current device.
-    public private(set) var deviceId: DeviceIdentifier
+    package private(set) var deviceId: EmbraceIdentifier
 
     /// Used to control the verbosity level of the Embrace SDK console logs.
-    @objc public var logLevel: LogLevel = .error {
+    package var logLevel: EmbraceLogLevel = .error {
         didSet {
             Embrace.logger.level = logLevel
         }
     }
 
     /// Returns true if the SDK is started and was not disabled through remote configurations.
-    @objc public var isSDKEnabled: Bool {
+    package var isSDKEnabled: Bool {
         let remoteConfigEnabled = config.isSDKEnabled
         return state == .started && remoteConfigEnabled
     }
 
+    // periphery:ignore
     /// Returns the version of the Embrace SDK.
-    @objc public class var sdkVersion: String {
+    package class var sdkVersion: String {
         return EmbraceMeta.sdkVersion
     }
 
+    /// Returns the current `EmbraceOTelSignalsHandler` used to generate spans and logs.
+    package let otel: DefaultOTelSignalsHandler
+
     /// Returns the current `MetadataHandler` used to store resources and session properties.
-    @objc public let metadata: MetadataHandler
+    package let metadata: MetadataHandler
 
     /// Returns the current `StartupInstrumentation` used to instrument the app startup process.
-    @objc public let startupInstrumentation: StartupInstrumentation
+    package let startupInstrumentation: StartupInstrumentation
+
+    /// Holds the span that new network spans are parented to.
+    package let networkSpanParentController: NetworkSpanParentController
+
+    /// Counts slow calls to app callbacks on the session part's span.
+    let slowCallbacks: SlowCallbackRecorder
+
+    /// Holds the experiments and feature flags tracked during this process.
+    package let experiments: ExperimentsHandler
 
     let metricKit: MetricKitHandler
 
@@ -83,16 +71,24 @@ import OpenTelemetrySdk
     let storage: EmbraceStorage
     let upload: EmbraceUpload?
     let captureServices: CaptureServices
-    let captureServicesGroup: DispatchGroup
 
-    let logController: LogControllable
+    /// Entered on init and left exactly once, when `start()` resolves (either by starting the
+    /// SDK or by finding it disabled). OTel child span and log forwarding waits on this group, so
+    /// it must never stay entered once `start()` has run, or forwarding would block forever.
+    package let captureServicesGroup: DispatchGroup
+
+    /// Tracks whether `captureServicesGroup` was already left. Guarded by `_syncLock`.
+    private var captureServicesGroupReleased = false
+
+    let logController: LogController
 
     let sessionController: SessionController
+    let userSessionController: UserSessionController
     let sessionLifecycle: SessionLifecycle
 
-    let spanEventsLimiter: SpanEventsLimiter
+    let stateController = StateController()
 
-    let otelResources: Resource?
+    let otelResources: EmbraceAttributes?
 
     let processingQueue = DispatchQueue(
         label: "com.embrace.processing",
@@ -113,17 +109,16 @@ import OpenTelemetrySdk
     /// - Parameter options: `Embrace.Options` to be used by the SDK.
     /// - Throws: `EmbraceSetupError.invalidThread` if not called from the main thread.
     /// - Throws: `EmbraceSetupError.invalidAppId` if the provided `appId` is invalid.
-    /// - Throws: `EmbraceSetupError.invalidAppGroupId` if the provided `appGroupId` is invalid.
     /// - Throws: `EmbraceSetupError.invalidOptions` when providing more than one `CrashReporter`.
     /// - Note: This method won't do anything if the Embrace SDK was already setup.
     /// - Returns: The `Embrace` client instance.
     @discardableResult
-    @objc public static func setup(options: Embrace.Options) throws -> Embrace {
+    package static func setup(options: Embrace.Options) throws -> Embrace {
         return try setup(options: options, otelResources: nil)
     }
 
     @discardableResult
-    package static func setup(options: Embrace.Options, otelResources: Resource?) throws -> Embrace {
+    package static func setup(options: Embrace.Options, otelResources: EmbraceAttributes?) throws -> Embrace {
 
         if !Thread.isMainThread {
             throw EmbraceSetupError.invalidThread("Embrace must be setup on the main thread")
@@ -161,19 +156,14 @@ import OpenTelemetrySdk
         }
     }
 
-    private override init() {
-        fatalError("Use init(options:) instead")
-    }
-
     deinit {
         Embrace.notificationCenter.removeObserver(self)
     }
 
     init(
         options: Embrace.Options,
-        logControllable: LogControllable? = nil,
         embraceStorage: EmbraceStorage? = nil,
-        otelResources: Resource? = nil
+        otelResources: EmbraceAttributes? = nil
     ) throws {
 
         self.options = options
@@ -181,7 +171,7 @@ import OpenTelemetrySdk
         self.otelResources = otelResources
 
         // retrieve device identifier
-        self.deviceId = EmbraceIdentifier.retrieveDeviceId(fileURL: EmbraceFileSystem.deviceIdURL)
+        self.deviceId = DeviceIdentifierProvider.retrieve(fileURL: EmbraceFileSystem.deviceIdURL)
 
         // initialize remote configuration
         self.config = Embrace.createConfig(options: options, deviceId: deviceId)
@@ -199,6 +189,51 @@ import OpenTelemetrySdk
         // initialize storage module
         self.storage = try embraceStorage ?? Embrace.createStorage(options: options, configuration: config.configurable)
 
+        // Persist the critical resources before anything else touches the storage.
+        // The backend drops payloads without them, and since the storage context is serial,
+        // enqueuing them first guarantees every later read sees them without blocking this thread.
+        let criticalResources = AppInfoCaptureService.criticalResources.merging(DeviceInfoCaptureService.criticalResources) { current, _ in current }
+        storage.addCriticalResources(
+            criticalResources,
+            processId: ProcessIdentifier.current
+        )
+
+        // initialize session controller
+        self.sessionController = SessionController(storage: storage, upload: upload, config: config)
+
+        // initialize user-session controller. Bootstrap is deferred to `start()` so it runs
+        // only when the SDK actually starts and so the prior-session fetch can be shared
+        // with other consumers (metric-kit) that need the same row.
+        self.userSessionController = UserSessionController(
+            storage: storage,
+            config: config.configurable
+        )
+        self.userSessionController.sessionController = sessionController
+        self.sessionController.userSessionController = userSessionController
+
+        self.sessionLifecycle = Embrace.createSessionLifecycle(controller: sessionController)
+
+        // initialize log controller
+        self.logController = LogController(
+            storage: storage,
+            upload: upload,
+            sessionController: sessionController,
+            queue: processingQueue
+        )
+
+        // initialize otel handler
+        self.otel = DefaultOTelSignalsHandler(
+            storage: storage,
+            sessionController: sessionController,
+            logController: self.logController,
+            limiter: DefaultOtelSignalsLimiter(
+                spanEventTypeLimits: config.spanEventTypeLimits,
+                logSeverityLimits: config.logSeverityLimits,
+                configNotificationCenter: Embrace.notificationCenter
+            ),
+            bridge: options.bridge ?? DefaultOTelSignalBridge()
+        )
+
         // Create a group for the services, this group leaves once the services are started.
         self.captureServicesGroup = DispatchGroup()
         self.captureServicesGroup.enter()
@@ -208,88 +243,61 @@ import OpenTelemetrySdk
             options: options,
             config: config.configurable,
             storage: storage,
-            upload: upload
-        )
-
-        // initialize session controller
-        self.sessionController = SessionController(storage: storage, upload: upload, config: config)
-        self.sessionLifecycle = Embrace.createSessionLifecycle(controller: sessionController)
-
-        // initialize span events limiter
-        self.spanEventsLimiter = SpanEventsLimiter(
-            spanEventsLimits: config.spanEventsLimits,
-            configNotificationCenter: Embrace.notificationCenter
+            upload: upload,
+            otel: self.otel
         )
 
         // initialize metadata handler
         self.metadata = MetadataHandler(storage: storage, sessionController: sessionController)
         self.metricKit = MetricKitHandler()
 
+        // initialize experiments handler
+        self.experiments = ExperimentsHandler(
+            storage: storage,
+            experimentsLimits: config.experimentsLimits,
+            configNotificationCenter: Embrace.notificationCenter
+        )
+
         // initialize startup instrumentation
         self.startupInstrumentation = StartupInstrumentation()
 
-        // initialize log controller
-        var logController: LogController?
-        if let logControllable = logControllable {
-            self.logController = logControllable
-        } else {
-            let controller = LogController(
-                storage: storage,
-                upload: upload,
-                controller: sessionController
-            )
-            logController = controller
-            self.logController = controller
+        // initialize network span parent
+        self.networkSpanParentController = NetworkSpanParentController(logger: Embrace.logger) { [weak sessionController] in
+            sessionController?.currentUserSession?.id
         }
+        self.networkSpanParentController.otel = self.otel
+        self.otel.networkSpanParentController = self.networkSpanParentController
 
-        super.init()
+        self.slowCallbacks = SlowCallbackRecorder { [weak sessionController] in
+            sessionController?.currentSessionSpan
+        }
+        self.sessionController.slowCallbacks = self.slowCallbacks
 
+        // metrick kit
         captureServices.addMetricKitServices(
             payloadProvider: metricKit,
             metadataFetcher: storage,
             stateProvider: self
         )
 
+        // set providers
         sessionController.sdkStateProvider = self
-        logController?.sdkStateProvider = self
+        sessionController.otel = self.otel
+        sessionController.stateController = stateController
+        logController.sdkStateProvider = self
+        logController.stateController = stateController
+        logController.privateLogger = self
+        Embrace.logger.otel = self.otel
 
-        // setup otel
-        EmbraceOTel.setup(
-            spanProcessors: buildProcessors(
-                for: storage,
-                sessionController: sessionController,
-                customExporter: options.export,
-                customProcessors: options.processors?.compactMap { $0.processor },
-                sdkStateProvider: self,
-                useNewStorageForSpanEvents: config.useNewStorageForSpanEvents,
-                resource: otelResources
-            ),
-            resource: otelResources
-        )
+        // the session span and every log report the experiments tracked so far
+        sessionController.experiments = experiments
+        logController.experiments = experiments
 
-        let logBatcher = DefaultLogBatcher(
-            repository: storage,
-            logLimits: .init(),
-            delegate: self.logController
-        )
-
-        sessionController.setLogBatcher(logBatcher)
-
-        let logSharedState = DefaultEmbraceLogSharedState.create(
-            storage: self.storage,
-            batcher: logBatcher,
-            processors: options.processors?.compactMap { $0.logProcessor } ?? [],
-            exporter: options.export?.logExporter,
-            sdkStateProvider: self,
-            resource: otelResources
-        )
-
-        EmbraceOTel.setup(logSharedState: logSharedState)
+        // fetch app state
         sessionLifecycle.setup()
-        Embrace.logger.otel = self
 
         // startup tracking
-        startupInstrumentation.otel = self
+        startupInstrumentation.otel = self.otel
 
         // config update event
         Embrace.notificationCenter.addObserver(
@@ -309,7 +317,7 @@ import OpenTelemetrySdk
     /// - Note: This method won't do anything if the Embrace SDK was already started or if it was disabled via the remote configurations.
     /// - Returns: The `Embrace` client instance.
     @discardableResult
-    @objc public func start() throws -> Embrace {
+    package func start() throws -> Embrace {
         guard Thread.isMainThread else {
             throw EmbraceSetupError.invalidThread("Embrace must be started on the main thread")
         }
@@ -335,65 +343,77 @@ import OpenTelemetrySdk
 
             guard config.isSDKEnabled else {
                 Embrace.logger.warning("Embrace can't start when disabled!")
+
+                // Nothing else will release the group, and OTel child span and log forwarding waits on it.
+                releaseCaptureServicesGroup()
                 return self
             }
 
-            let processStartSpan = createProcessStartSpan()
-            defer { processStartSpan.end() }
+            // The process start spans are only created once the session has started (see below), but
+            // `emb-sdk-start-process` still has to measure from here.
+            let sdkStartProcessTime = Date()
 
-            recordSpan(
-                name: "emb-sdk-start-process",
-                parent: processStartSpan,
-                type: .performance
-            ) { _ in
+            // set sdk state
+            state = .started
 
-                state = .started
+            // Fetch the prior process's last session ONCE and share it. Must happen before
+            // `sessionLifecycle.startSession()` creates a new record. Consumed by both
+            // `userSessionController.bootstrap` (to reconstruct user-session state) and
+            // metric-kit (to attribute incoming MetricKit payloads to the prior session).
+            let priorSession = storage.fetchLatestSession()
+            userSessionController.bootstrap(priorSession: priorSession)
+            metricKit.lastSession = priorSession
+            metricKit.install()
 
-                startupInstrumentation.buildMainSpans()
-                sessionLifecycle.startSession()
-                captureServices.install()
+            // Start the session before the startup and process start spans. A span is stamped with the
+            // identity of the session that is active when it is created, so building them first would
+            // leave them without session ids.
+            sessionLifecycle.startSession()
+            startupInstrumentation.buildMainSpans()
 
-                // save latest session in memory before its sent and deleted
-                // this will be used to link metric kit payloads to the session
-                storage.fetchLatestSession { [self] session in
-                    metricKit.lastSession = session
-                    metricKit.install()
+            let spans = createProcessStartSpans(sdkStartProcessTime: sdkStartProcessTime)
+            defer {
+                for span in spans {
+                    span.end()
                 }
+            }
 
-                // WARNING: This is dangerous as it calls out to external code.
-                self.captureServices.start()
+            captureServices.install()
 
-                // now that services are started, and critical pieces are in place,
-                // notify anyone who cares.
-                self.captureServicesGroup.leave()
+            // WARNING: This is dangerous as it calls out to external code.
+            self.captureServices.start()
 
-                self.processingQueue.async { [weak self] in
-                    // fetch crash reports and link them to sessions
-                    // then upload them
-                    UnsentDataHandler.sendUnsentData(
-                        storage: self?.storage,
-                        upload: self?.upload,
-                        otel: self,
-                        logController: self?.logController,
-                        currentSessionId: self?.sessionController.currentSession?.id,
-                        crashReporter: self?.captureServices.crashReporter
-                    )
+            // now that services are started, and critical pieces are in place,
+            // notify anyone who cares.
+            releaseCaptureServicesGroup()
 
-                    // remove old versions data
-                    self?.cleanUpOldVersionsData()
+            self.processingQueue.async { [weak self] in
+                // fetch crash reports and link them to sessions
+                // then upload them
+                UnsentDataHandler.sendUnsentData(
+                    storage: self?.storage,
+                    upload: self?.upload,
+                    otel: self?.otel,
+                    logController: self?.logController,
+                    currentSessionId: self?.sessionController.currentSession?.id,
+                    currentUserSessionId: self?.userSessionController.currentUserSessionId,
+                    crashReporter: self?.captureServices.crashReporter
+                )
 
-                    // add otel resources as metadata
-                    self?.addOtelResources()
-                }
+                // remove old versions data
+                self?.cleanUpOldVersionsData()
 
-                // retry any remaining cached upload data
-                self.upload?.retryCachedData()
+                // add otel resources as metadata
+                self?.addOtelResources()
+            }
 
-                if let appId = options.appId {
-                    Embrace.logger.startup("Embrace SDK started successfully with key: \(appId)")
-                } else {
-                    Embrace.logger.startup("Embrace SDK started successfully!")
-                }
+            // retry any remaining cached upload data
+            self.upload?.retryCachedData()
+
+            if let appId = options.appId {
+                Embrace.logger.startup("Embrace SDK started successfully with key: \(appId)")
+            } else {
+                Embrace.logger.startup("Embrace SDK started successfully!")
             }
 
             EMBStartupTracker.shared().sdkStartEndTime = Date()
@@ -405,10 +425,10 @@ import OpenTelemetrySdk
     /// Method used to stop the Embrace SDK from capturing and generating data.
     /// - Throws: `EmbraceSetupError.invalidThread` if not called from the main thread.
     /// - Note: This method won't do anything if the Embrace SDK was already stopped.
-    /// - Note: The SDK can't be started again once stopped.
+    /// - Note: Once stopped, the SDK can't be started again in the same process.
     /// - Returns: The `Embrace` client instance.
     @discardableResult
-    @objc public func stop() throws -> Embrace {
+    package func stop() throws -> Embrace {
         guard Thread.isMainThread else {
             throw EmbraceSetupError.invalidThread("Embrace must be stopped on the main thread")
         }
@@ -437,54 +457,125 @@ import OpenTelemetrySdk
         }
     }
 
+    /// Adds a capture service after the SDK was setup.
+    /// If the SDK was already started, the capture service is installed and started right away,
+    /// and it's notified of the current session if there's one active.
+    /// - Note: Capture services added after the SDK has started must not swizzle.
+    /// - Note: The capture service callbacks run while the SDK's lock is held, so they must not start, stop or add capture services to the SDK.
+    /// - Note: This method has no effect if the SDK was stopped, or if a capture service of the same type was already added.
+    package func add(captureService: CaptureService) {
+        // Everything happens under the same lock `start()` and `stop()` hold, so the capture service is
+        // installed and started either by `start()` or by this method, and `stop()` always sees it.
+        Embrace._syncLock.lockedForWriting {
+            guard state != .stopped else {
+                Embrace.logger.warning("Capture services can't be added after the SDK was stopped!")
+                return
+            }
+
+            // If the SDK hasn't started yet, the capture service is installed and started with the rest.
+            guard state == .started else {
+                if captureServices.add(captureService) {
+                    captureService.onConfigUpdated(config.configurable)
+                }
+                return
+            }
+
+            guard !captureServices.containsService(ofSameTypeAs: captureService) else {
+                Embrace.logger.warning("A capture service of type \(type(of: captureService)) was already added!")
+                return
+            }
+
+            captureServices.wire(captureService)
+            captureService.onConfigUpdated(config.configurable)
+            captureService.install(otel: otel, logger: Embrace.logger)
+
+            let isEnabled = config.isSDKEnabled
+            if isEnabled {
+                captureService.start()
+            }
+
+            captureServices.addInstalled(captureService) { [weak self] in
+                Embrace._syncLock.lockedForReading {
+                    guard let self, isEnabled, self.state == .started else {
+                        return nil
+                    }
+                    return self.sessionController.currentSession
+                }
+            }
+        }
+    }
+
     /// Returns the current session identifier, if any.
-    @objc public func currentSessionId() -> String? {
+    package func currentSessionId() -> String? {
         guard isSDKEnabled else {
             return nil
         }
 
-        return sessionController.currentSession?.idRaw
+        return sessionController.currentSession?.id.stringValue
+    }
+
+    /// Returns the current user session identifier, if any.
+    package func currentUserSessionId() -> String? {
+        guard isSDKEnabled else {
+            return nil
+        }
+
+        return userSessionController.currentUserSessionId?.stringValue
     }
 
     /// Returns the current device identifier.
-    @objc public func currentDeviceId() -> String? {
+    package func currentDeviceId() -> String? {
         return deviceId.stringValue
     }
 
-    /// Forces the Embrace SDK to start a new session.
-    /// - Note: If there was a session running, it will be ended before starting a new one.
-    /// - Note: This method won't do anything if the SDK is stopped.
-    @objc public func startNewSession() {
+    /// Ends the active user session. The current part is closed and a new part of the same
+    /// state is started under a fresh user session. Rate-limited to one call per 5 seconds —
+    /// subsequent calls inside that window are ignored silently.
+    /// - Note: This method has no effect if the SDK is stopped.
+    package func endUserSession() {
         guard isSDKEnabled else {
             return
         }
 
-        processingQueue.async {
-            self.sessionLifecycle.startSession()
+        // Dispatch onto the session-controller's serial queue so the manual roll cannot
+        // interleave with the heartbeat-driven max-duration roll, which uses the same queue.
+        sessionController.queue.async { [weak self] in
+            guard let self = self else { return }
+            let now = Date()
+            guard self.userSessionController.canManuallyEnd(now: now) else { return }
+            self.sessionController.rollPartForUserSessionExpiry(reason: .manual, at: now)
         }
     }
 
-    /// Forces the Embrace SDK to stop the current session, if any.
-    /// - Note: This method won't do anything if the SDK is stopped.
-    @objc public func endCurrentSession() {
-        guard isSDKEnabled else {
-            return
-        }
+    /// Waits synchronously for all queued SDK work to drain.
+    ///
+    /// Drains the internal processing queue and the OTel bridge's span and log pipelines so the
+    /// SDK is idle before the caller continues. Intended for benchmarks and tests — exposed
+    /// publicly via `@_spi(Private)` on `EmbraceIO`.
+    package func waitForAllWork() {
+        // Don't use `asyncAndWait(::)` — it crashes on iOS 16.4 sim. Radar: FB21077492.
+        let group = DispatchGroup()
 
-        processingQueue.async {
-            self.sessionLifecycle.endSession()
-        }
-    }
+        processingQueue.async(group: group, flags: .assignCurrentContext) {}
+        group.wait()
 
-    /// Call this if you want the Embrace SDK to clear the upload cache data on the next launch.
-    @objc public func resetUploadCache() {
-        Embrace.resetUploadCache = true
+        otel.bridge.waitForAllWork()
     }
 
     /// Called every time the remote config changes
+    /// Leaves `captureServicesGroup` the first time it is called and does nothing afterwards,
+    /// since leaving a `DispatchGroup` more times than it was entered crashes.
+    /// Must be called while holding `_syncLock` for writing.
+    private func releaseCaptureServicesGroup() {
+        guard !captureServicesGroupReleased else {
+            return
+        }
+        captureServicesGroupReleased = true
+        captureServicesGroup.leave()
+    }
+
     @objc private func onConfigUpdated() {
         Embrace.logger.limits = config.internalLogLimits
-        Embrace.client?.logController.limits = config.logsLimits
 
         if !config.isSDKEnabled {
             Embrace.logger.debug("SDK was disabled")

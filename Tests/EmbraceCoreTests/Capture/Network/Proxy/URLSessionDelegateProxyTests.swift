@@ -11,7 +11,7 @@ import XCTest
 
 class URLSessionDelegateProxyTests: XCTestCase {
     private var originalDelegate: FullyImplementedURLSessionDelegate!
-    private var sut: EMBURLSessionDelegateProxy!
+    private var sut: EMBURLSessionDelegateProxyType!
     private var handler: MockURLSessionTaskHandler!
 
     func test_onSessionInvalidated_shouldNilOutOriginalDelegateAndHandler() throws {
@@ -49,7 +49,7 @@ class URLSessionDelegateProxyTests: XCTestCase {
         // This is a non-implemented method in the proxy
         try whenInvokingDidReceiveChallenge(withExpectation: expectation)
         thenOriginalDelegateShouldHaveInvokedDidReceiveChallenge()
-        wait(for: [expectation])
+        wait(for: [expectation], timeout: .defaultTimeout)
     }
 }
 

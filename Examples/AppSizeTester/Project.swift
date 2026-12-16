@@ -8,7 +8,7 @@ let project = Project(
             destinations: .iOS,
             product: .app,
             bundleId: "com.embraceio.AppSizeTester",
-            deploymentTargets: .iOS("13.0"),
+            deploymentTargets: .iOS("15.0"),
             infoPlist: .extendingDefault(
                 with: [
                     "UILaunchScreen": [
@@ -33,7 +33,7 @@ let project = Project(
             destinations: .iOS,
             product: .app,
             bundleId: "com.embraceio.AppSizeTesterWithSDK",
-            deploymentTargets: .iOS("13.0"),
+            deploymentTargets: .iOS("15.0"),
             infoPlist: .extendingDefault(
                 with: [
                     "UILaunchScreen": [
@@ -47,11 +47,11 @@ let project = Project(
             dependencies: [
                 .external(name: "EmbraceIO"),
                 .external(name: "EmbraceCore"),
-                .external(name: "EmbraceSemantics"),
-                .external(name: "EmbraceCrash")
+                .external(name: "EmbraceSemantics")
             ],
             settings: .settings(
-                base: .init().automaticCodeSigning(devTeam: "L5RVT7J8CV"),
+                base: ["OTHER_LDFLAGS": "$(inherited) -ObjC -all_load"]
+                    .automaticCodeSigning(devTeam: "L5RVT7J8CV"),
                 configurations: [
                     .debug(name: "DebugWithSDK"),
                     .release(name: "ReleaseWithSDK")

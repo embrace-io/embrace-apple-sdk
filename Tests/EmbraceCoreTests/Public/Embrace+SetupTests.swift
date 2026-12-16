@@ -2,6 +2,7 @@
 //  Copyright © 2025 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceSemantics
 import XCTest
 
 @testable import EmbraceCore
@@ -30,6 +31,6 @@ class EmbraceSetupTests: XCTestCase {
                 expectation.fulfill()
             }
         }
-        wait(for: [expectation])
+        wait(for: [expectation], timeout: .defaultTimeout)
     }
 }

@@ -2,11 +2,8 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-#endif
 
 public protocol EmbraceLogUploader: AnyObject {
     func uploadLog(id: String, data: Data, payloadTypes: String, completion: ((Result<(), Error>) -> Void)?)
@@ -38,7 +35,7 @@ public class EmbraceUpload: EmbraceLogUploader {
         .spans: [], .log: [], .attachment: []
     ]
 
-    private let urlSession: URLSession
+    private let transport: EmbraceUploadTransport
     let cache: EmbraceUploadCache
     private var reachabilityMonitor: EmbraceReachabilityMonitor?
 
@@ -59,7 +56,7 @@ public class EmbraceUpload: EmbraceLogUploader {
 
         cache = try EmbraceUploadCache(options: options.cache, logger: logger)
 
-        urlSession = URLSession(configuration: options.urlSessionConfiguration)
+        transport = options.transport ?? URLSession(configuration: options.urlSessionConfiguration)
 
         // Serial queues for ordered types
         spansQueue = OperationQueue()
@@ -122,7 +119,12 @@ public class EmbraceUpload: EmbraceLogUploader {
     ///   - completion: Completion block called when the data is successfully cached, or when an `Error` occurs
     public func uploadSpans(id: String, data: Data, completion: ((Result<(), Error>) -> Void)?) {
         queue.async { [weak self] in
-            self?.uploadData(
+            guard let self = self else {
+                completion?(.failure(EmbraceUploadError.internalError(.uploaderUnavailable)))
+                return
+            }
+
+            self.uploadData(
                 id: id,
                 data: data,
                 type: .spans,
@@ -139,7 +141,12 @@ public class EmbraceUpload: EmbraceLogUploader {
     ///   - completion: Completion block called when the data is successfully cached, or when an `Error` occurs
     public func uploadLog(id: String, data: Data, payloadTypes: String = "", completion: ((Result<(), Error>) -> Void)?) {
         queue.async { [weak self] in
-            self?.uploadData(
+            guard let self = self else {
+                completion?(.failure(EmbraceUploadError.internalError(.uploaderUnavailable)))
+                return
+            }
+
+            self.uploadData(
                 id: id,
                 data: data,
                 type: .log,
@@ -156,12 +163,34 @@ public class EmbraceUpload: EmbraceLogUploader {
     ///   - completion: Completion block called when the data is successfully cached, or when an `Error` occurs
     public func uploadAttachment(id: String, data: Data, completion: ((Result<(), Error>) -> Void)?) {
         queue.async { [weak self] in
-            self?.uploadData(
+            guard let self = self else {
+                completion?(.failure(EmbraceUploadError.internalError(.uploaderUnavailable)))
+                return
+            }
+
+            self.uploadData(
                 id: id,
                 data: data,
                 type: .attachment,
                 completion: completion
             )
+        }
+    }
+
+    /// Blocks until no upload is queued or in flight, including the operations the coordination
+    /// queue creates when it refills after an upload finishes. Tests use it to synchronize with
+    /// uploads before asserting.
+    ///
+    /// An operation that keeps retrying never finishes, so this does not return while one is
+    /// retrying. Must not be called on the coordination queue.
+    func waitForAllWork() {
+        // An operation calls its completion, which enqueues `handleOperationFinished` on the
+        // coordination queue, before it finishes. So once the operation queues are idle, the next
+        // `queue.sync` runs after every completion and any refill it triggered.
+        while !queue.sync(execute: { inFlightIDs.values.allSatisfy(\.isEmpty) }) {
+            spansQueue.waitUntilAllOperationsAreFinished()
+            logsQueue.waitUntilAllOperationsAreFinished()
+            attachmentsQueue.waitUntilAllOperationsAreFinished()
         }
     }
 
@@ -258,7 +287,7 @@ public class EmbraceUpload: EmbraceLogUploader {
 
         if type == .attachment {
             return EmbraceAttachmentUploadOperation(
-                urlSession: urlSession,
+                transport: transport,
                 queue: operationQueue.underlyingQueue ?? .global(qos: .utility),
                 metadataOptions: options.metadata,
                 endpoint: endpoint(for: type),
@@ -274,7 +303,7 @@ public class EmbraceUpload: EmbraceLogUploader {
         }
 
         return EmbraceUploadOperation(
-            urlSession: urlSession,
+            transport: transport,
             queue: operationQueue.underlyingQueue ?? .global(qos: .utility),
             metadataOptions: options.metadata,
             endpoint: endpoint(for: type),

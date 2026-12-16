@@ -2,20 +2,18 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceConfiguration
+import EmbraceSemantics
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceConfiguration
-    import EmbraceCommonInternal
-#endif
-
-// swiftlint:disable nesting
 
 public struct RemoteConfigPayload: Decodable, Equatable {
     var sdkEnabledThreshold: Float
     var backgroundSessionThreshold: Float
     var nsfThreshold: Float?
     var traceparentInjectionThreshold: Float?
+    var stateCaptureThreshold: Float?
+    var screenTrackingThreshold: Float?
     var walModeThreshold: Float
 
     var uiLoadInstrumentationEnabled: Bool
@@ -44,13 +42,21 @@ public struct RemoteConfigPayload: Decodable, Equatable {
 
     var hangLimitsHangThreshold: TimeInterval
     var hangLimitsHangPerSession: UInt
-    var hangLimitsReportsWatchdogEvents: Bool
+    var hangLimitsSampleTriggerThreshold: TimeInterval
+    var hangLimitsSamplePollInterval: TimeInterval
 
     var networkPayloadCaptureRules: [NetworkPayloadCaptureRule]
 
-    var useLegacyUrlSessionProxy: Bool
-
     var useNewStorageForSpanEvents: Bool
+
+    var maxExperimentCount: Int
+    var maxExperimentIdLength: Int
+    var maxExperimentVariantLength: Int
+
+    var userSessionMaxDurationSeconds: TimeInterval
+    var userSessionInactivityTimeoutSeconds: TimeInterval
+
+    var networkSpanParentProviderSlowThreshold: TimeInterval
 
     enum CodingKeys: String, CodingKey {
         case sdkEnabledThreshold = "threshold"
@@ -62,6 +68,9 @@ public struct RemoteConfigPayload: Decodable, Equatable {
 
         case nsfThreshold = "nsf_pct_enabled"
         case traceparentInjectionThreshold = "traceparent_injection_pct_enabled"
+
+        case stateCaptureThreshold = "pct_state_enabled_v2"
+        case screenTrackingThreshold = "pct_screen_tracking_enabled"
 
         case walModeThreshold = "core_data_wal_mode_pct_enabled"
         case uiLoadInstrumentationEnabled = "ui_load_instrumentation_enabled_v2"
@@ -100,12 +109,27 @@ public struct RemoteConfigPayload: Decodable, Equatable {
         enum HangLimitsCodingKeys: String, CodingKey {
             case hangThreshold = "hang_threshold"
             case hangPerSession = "hang_per_session"
-            case reportsWatchdogEvents = "reports_watchdog_events"
+            case sampleTriggerThreshold = "sample_trigger_threshold"
+            case samplePollInterval = "sample_poll_interval"
         }
 
+        case maxExperimentCount = "experiment_max_count"
+        case maxExperimentIdLength = "experiment_id_max_length"
+        case maxExperimentVariantLength = "experiment_variant_max_length"
+
         case networkPayLoadCapture = "network_capture"
-        case useLegacyUrlSessionProxy = "use_legacy_urlsession_proxy"
         case useNewStorageForSpanEvents = "use_new_storage_for_span_events"
+
+        case userSession = "user_session"
+        enum UserSessionCodingKeys: String, CodingKey {
+            case maxDurationSeconds = "max_duration_seconds"
+            case inactivityTimeoutSeconds = "inactivity_timeout_seconds"
+        }
+
+        case data
+        enum DataCodingKeys: String, CodingKey {
+            case networkSpanParentProviderSlowMs = "network_span_parent_provider_slow_ms"
+        }
     }
 
     public init(from decoder: Decoder) throws {
@@ -137,6 +161,9 @@ public struct RemoteConfigPayload: Decodable, Equatable {
         // network span forwarding (new flat keys — old SDKs keep reading legacy nested key)
         nsfThreshold = try? rootContainer.decodeIfPresent(Float.self, forKey: .nsfThreshold)
         traceparentInjectionThreshold = try? rootContainer.decodeIfPresent(Float.self, forKey: .traceparentInjectionThreshold)
+
+        stateCaptureThreshold = try? rootContainer.decodeIfPresent(Float.self, forKey: .stateCaptureThreshold)
+        screenTrackingThreshold = try? rootContainer.decodeIfPresent(Float.self, forKey: .screenTrackingThreshold)
 
         // is wal mode enabled config
         walModeThreshold =
@@ -249,15 +276,22 @@ public struct RemoteConfigPayload: Decodable, Equatable {
                     forKey: CodingKeys.HangLimitsCodingKeys.hangPerSession
                 ) ?? defaultPayload.hangLimitsHangPerSession
 
-            hangLimitsReportsWatchdogEvents =
+            hangLimitsSampleTriggerThreshold =
                 try hangLimitsContainer.decodeIfPresent(
-                    Bool.self,
-                    forKey: CodingKeys.HangLimitsCodingKeys.reportsWatchdogEvents
-                ) ?? defaultPayload.hangLimitsReportsWatchdogEvents
+                    TimeInterval.self,
+                    forKey: CodingKeys.HangLimitsCodingKeys.sampleTriggerThreshold
+                ) ?? defaultPayload.hangLimitsSampleTriggerThreshold
+
+            hangLimitsSamplePollInterval =
+                try hangLimitsContainer.decodeIfPresent(
+                    TimeInterval.self,
+                    forKey: CodingKeys.HangLimitsCodingKeys.samplePollInterval
+                ) ?? defaultPayload.hangLimitsSamplePollInterval
         } else {
             hangLimitsHangThreshold = defaultPayload.hangLimitsHangThreshold
             hangLimitsHangPerSession = defaultPayload.hangLimitsHangPerSession
-            hangLimitsReportsWatchdogEvents = defaultPayload.hangLimitsReportsWatchdogEvents
+            hangLimitsSampleTriggerThreshold = defaultPayload.hangLimitsSampleTriggerThreshold
+            hangLimitsSamplePollInterval = defaultPayload.hangLimitsSamplePollInterval
         }
 
         // internal logs limit
@@ -345,19 +379,94 @@ public struct RemoteConfigPayload: Decodable, Equatable {
             metricKitCrashSignals = defaultPayload.metricKitCrashSignals
         }
 
-        // use old url session proxy
-        useLegacyUrlSessionProxy =
-            try rootContainer.decodeIfPresent(
-                Bool.self,
-                forKey: .useLegacyUrlSessionProxy
-            ) ?? defaultPayload.useLegacyUrlSessionProxy
-
         // use new storage for span events
         useNewStorageForSpanEvents =
             try rootContainer.decodeIfPresent(
                 Bool.self,
                 forKey: .useNewStorageForSpanEvents
             ) ?? defaultPayload.useNewStorageForSpanEvents
+
+        // experiments limits
+        maxExperimentCount =
+            try rootContainer.decodeIfPresent(
+                Int.self,
+                forKey: .maxExperimentCount
+            ) ?? defaultPayload.maxExperimentCount
+
+        maxExperimentIdLength =
+            try rootContainer.decodeIfPresent(
+                Int.self,
+                forKey: .maxExperimentIdLength
+            ) ?? defaultPayload.maxExperimentIdLength
+
+        maxExperimentVariantLength =
+            try rootContainer.decodeIfPresent(
+                Int.self,
+                forKey: .maxExperimentVariantLength
+            ) ?? defaultPayload.maxExperimentVariantLength
+
+        // user session
+        if rootContainer.contains(.userSession) {
+            let userSessionContainer = try rootContainer.nestedContainer(
+                keyedBy: CodingKeys.UserSessionCodingKeys.self,
+                forKey: .userSession
+            )
+
+            let rawMax =
+                (try? userSessionContainer.decodeIfPresent(
+                    TimeInterval.self,
+                    forKey: CodingKeys.UserSessionCodingKeys.maxDurationSeconds
+                )) ?? defaultPayload.userSessionMaxDurationSeconds
+
+            let rawInactivity =
+                (try? userSessionContainer.decodeIfPresent(
+                    TimeInterval.self,
+                    forKey: CodingKeys.UserSessionCodingKeys.inactivityTimeoutSeconds
+                )) ?? defaultPayload.userSessionInactivityTimeoutSeconds
+
+            let validated = Self.validateUserSession(max: rawMax, inactivity: rawInactivity)
+            userSessionMaxDurationSeconds = validated.max
+            userSessionInactivityTimeoutSeconds = validated.inactivity
+        } else {
+            userSessionMaxDurationSeconds = defaultPayload.userSessionMaxDurationSeconds
+            userSessionInactivityTimeoutSeconds = defaultPayload.userSessionInactivityTimeoutSeconds
+        }
+
+        // data
+        let dataContainer = try? rootContainer.nestedContainer(keyedBy: CodingKeys.DataCodingKeys.self, forKey: .data)
+        let slowMs = try? dataContainer?.decodeIfPresent(Double.self, forKey: .networkSpanParentProviderSlowMs)
+        if let slowMs, slowMs.isFinite, slowMs > 0 {
+            networkSpanParentProviderSlowThreshold = slowMs / 1000
+        } else {
+            networkSpanParentProviderSlowThreshold = defaultPayload.networkSpanParentProviderSlowThreshold
+        }
+    }
+
+    /// Validates the user-session config values.
+    /// 1. Per-field range check: out-of-range falls back to the default for that field.
+    /// 2. Cross-field check: if `inactivity > max` after step 1, force `inactivity` to its default.
+    static func validateUserSession(
+        max: TimeInterval,
+        inactivity: TimeInterval
+    ) -> (max: TimeInterval, inactivity: TimeInterval) {
+        // valid ranges
+        let maxRange: ClosedRange<TimeInterval> = 3600...86400  // 1h–24h
+        let inactivityRange: ClosedRange<TimeInterval> = 30...86400  // 30s–24h
+
+        // defaults
+        let defaultMax = UserSessionSemantics.defaultMaxDurationSeconds
+        let defaultInactivity = UserSessionSemantics.defaultInactivityTimeoutSeconds
+
+        let validatedMax = maxRange.contains(max) ? max : defaultMax
+        var validatedInactivity = inactivityRange.contains(inactivity) ? inactivity : defaultInactivity
+
+        // cross-field: inactivity must be <= max; if not, force the default inactivity (30 min).
+        // Safe because the smallest allowed `max` (1h) is always >= 30 min.
+        if validatedInactivity > validatedMax {
+            validatedInactivity = defaultInactivity
+        }
+
+        return (validatedMax, validatedInactivity)
     }
 
     // defaults
@@ -366,6 +475,8 @@ public struct RemoteConfigPayload: Decodable, Equatable {
         backgroundSessionThreshold = 0.0
         nsfThreshold = nil
         traceparentInjectionThreshold = nil
+        stateCaptureThreshold = nil
+        screenTrackingThreshold = nil
         walModeThreshold = 100.0
 
         uiLoadInstrumentationEnabled = true
@@ -392,14 +503,21 @@ public struct RemoteConfigPayload: Decodable, Equatable {
         internalLogsWarningLimit = 0
         internalLogsErrorLimit = 3
 
-        hangLimitsHangThreshold = 0.249
-        hangLimitsHangPerSession = 20
-        hangLimitsReportsWatchdogEvents = false
+        hangLimitsHangThreshold = HangLimits.defaultHangThreshold
+        hangLimitsHangPerSession = HangLimits.defaultHangPerSession
+        hangLimitsSampleTriggerThreshold = HangLimits.defaultSampleTriggerThreshold
+        hangLimitsSamplePollInterval = HangLimits.defaultSamplePollInterval
 
         networkPayloadCaptureRules = []
-        useLegacyUrlSessionProxy = false
         useNewStorageForSpanEvents = false
+
+        maxExperimentCount = ExperimentsLimits.defaultMaxCount
+        maxExperimentIdLength = ExperimentsLimits.defaultMaxIdLength
+        maxExperimentVariantLength = ExperimentsLimits.defaultMaxVariantLength
+
+        userSessionMaxDurationSeconds = UserSessionSemantics.defaultMaxDurationSeconds
+        userSessionInactivityTimeoutSeconds = UserSessionSemantics.defaultInactivityTimeoutSeconds
+
+        networkSpanParentProviderSlowThreshold = SlowCallbackSemantics.defaultNetworkSpanParentProviderThreshold
     }
 }
-
-// swiftlint:enable nesting

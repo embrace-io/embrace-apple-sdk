@@ -3,10 +3,13 @@
 //
 
 import EmbraceConfiguration
+import Foundation
 
 public class EditableConfig: EmbraceConfigurable {
 
     public var hangLimits: HangLimits = HangLimits()
+
+    public var experimentsLimits: ExperimentsLimits = ExperimentsLimits()
 
     public var isSDKEnabled: Bool = true
 
@@ -24,6 +27,13 @@ public class EditableConfig: EmbraceConfigurable {
 
     public var isSwiftUiViewInstrumentationEnabled: Bool = false
 
+    // Declared here rather than inherited from the protocol's default implementations, which return
+    // `false` and cannot be overridden by assignment — leaving these two silently unsettable in a
+    // type whose entire purpose is letting tests set config values.
+    public var isStateCaptureEnabled: Bool = false
+
+    public var isScreenTrackingEnabled: Bool = false
+
     public var isMetricKitEnabled: Bool = true
 
     public var isMetricKitCrashCaptureEnabled: Bool = false
@@ -34,22 +44,26 @@ public class EditableConfig: EmbraceConfigurable {
 
     public var isMetricKitInternalMetricsCaptureEnabled: Bool = false
 
-    public var spanEventsLimits = SpanEventsLimits()
+    public var spanEventTypeLimits = SpanEventTypeLimits()
 
-    public var logsLimits = LogsLimits()
+    public var logSeverityLimits = LogSeverityLimits()
 
     public var internalLogLimits = InternalLogLimits()
 
     public var networkPayloadCaptureRules = [NetworkPayloadCaptureRule]()
 
-    public var useLegacyUrlSessionProxy: Bool = false
-
     public var useNewStorageForSpanEvents: Bool = false
+
+    public var userSessionMaxDuration: TimeInterval = 12 * 3600
+
+    public var userSessionInactivityTimeout: TimeInterval = 30 * 60
 
     public var traceparentInjectionEnabled: Bool = false
 
-    public func update(completion: (Bool, (any Error)?) -> Void) {
-        completion(false, nil)
+    public var networkSpanParentProviderSlowThreshold: TimeInterval = 0.005
+
+    public func update(completion: (Result<Bool, Error>) -> Void) {
+        completion(.success(false))
     }
 
     public init(
@@ -66,8 +80,10 @@ public class EditableConfig: EmbraceConfigurable {
         internalLogLimits: InternalLogLimits = InternalLogLimits(),
         networkPayloadCaptureRules: [NetworkPayloadCaptureRule] = [],
         hangLimits: HangLimits = HangLimits(),
-        useLegacyUrlSessionProxy: Bool = false,
-        useNewStorageForSpanEvents: Bool = false
+        experimentsLimits: ExperimentsLimits = ExperimentsLimits(),
+        useNewStorageForSpanEvents: Bool = false,
+        userSessionMaxDuration: TimeInterval = 12 * 3600,
+        userSessionInactivityTimeout: TimeInterval = 30 * 60
     ) {
         self.isSDKEnabled = isSdkEnabled
         self.isBackgroundSessionEnabled = isBackgroundSessionEnabled
@@ -82,8 +98,10 @@ public class EditableConfig: EmbraceConfigurable {
         self.internalLogLimits = internalLogLimits
         self.networkPayloadCaptureRules = networkPayloadCaptureRules
         self.hangLimits = hangLimits
-        self.useLegacyUrlSessionProxy = useLegacyUrlSessionProxy
+        self.experimentsLimits = experimentsLimits
         self.useNewStorageForSpanEvents = useNewStorageForSpanEvents
+        self.userSessionMaxDuration = userSessionMaxDuration
+        self.userSessionInactivityTimeout = userSessionInactivityTimeout
     }
 }
 

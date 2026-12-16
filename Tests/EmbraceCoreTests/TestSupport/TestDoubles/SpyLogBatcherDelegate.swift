@@ -4,14 +4,15 @@
 
 import EmbraceCommonInternal
 import EmbraceConfiguration
+import EmbraceSemantics
 
 @testable import EmbraceCore
 
 class SpyLogBatcherDelegate: LogBatcherDelegate {
     var didCallBatchFinished: Bool = false
-    func batchFinished(withLogs logs: [EmbraceLog], sessionId: EmbraceIdentifier?) {
+    var batchFinishedReceivedSession: EmbraceSession?
+    func batchFinished(withLogs logs: [EmbraceLog], session: EmbraceSession?) {
         didCallBatchFinished = true
+        batchFinishedReceivedSession = session
     }
-
-    var limits = LogsLimits()
 }

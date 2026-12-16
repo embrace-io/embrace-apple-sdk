@@ -7,23 +7,30 @@
     import Foundation
     import XCTest
     @testable import EmbraceCore
-    import OpenTelemetryApi
-    import EmbraceOTelInternal
     import TestSupport
     import EmbraceCommonInternal
+    import EmbraceSemantics
 
     class UIViewControllerHandlerTests: XCTestCase {
 
         var dataSource: MockUIViewControllerHandlerDataSource!
-        var otel: MockEmbraceOpenTelemetry {
-            dataSource.otel as! MockEmbraceOpenTelemetry
+        var otel: MockOTelSignalsHandler {
+            dataSource.otel as! MockOTelSignalsHandler
         }
         var handler: UIViewControllerHandler!
 
         override func setUpWithError() throws {
             dataSource = MockUIViewControllerHandlerDataSource()
-            handler = UIViewControllerHandler(queue: DispatchQueue.main)
+            // runs the handler's work inline so every call has finished by the time it returns
+            handler = UIViewControllerHandler(queue: MockQueue())
             handler.dataSource = dataSource
+        }
+
+        override func tearDownWithError() throws {
+            // releasing the handler removes its `Embrace.notificationCenter` observer, so a later
+            // test's session-end notification doesn't run this handler's work on the posting thread
+            handler = nil
+            dataSource = nil
         }
 
         func test_parentSpan_validId() {
@@ -71,9 +78,7 @@
             handler.foregroundSessionDidEnd()
 
             // then the cache is cleared
-            wait {
-                return self.cacheIsEmpty(true)
-            }
+            XCTAssertTrue(cacheIsEmpty(true))
         }
 
         func test_foregroundSessionDidEnd_endsSpans() {
@@ -105,8 +110,46 @@
             handler.foregroundSessionDidEnd()
 
             // then all spans are ended
-            wait {
-                return self.otel.spanProcessor.endedSpans.count == 7
+            XCTAssertEqual(otel.endedSpans.count, 7)
+        }
+
+        func test_onViewDidDisappear_endsSpansOutsideOfLock() {
+            // given a handler with cached spans
+            let id = "test"
+            handler.data.safeValue.parentSpans[id] = createTTFRSpan()
+            handler.data.safeValue.viewDidLoadSpans[id] = createViewDidLoadSpan()
+            handler.data.safeValue.viewWillAppearSpans[id] = createViewWillAppearSpan()
+            handler.data.safeValue.viewIsAppearingSpans[id] = createViewIsAppearingSpan()
+            handler.data.safeValue.viewDidAppearSpans[id] = createViewDidAppearSpan()
+            handler.data.safeValue.uiReadySpans[id] = createUiReadySpan()
+            handler.data.safeValue.alreadyFinishedUiReadyIds.insert(id)
+
+            // and a span processor that checks if the handler's lock is free when a span ends
+            let lockWasFree = EmbraceMutex<[Bool]>([])
+            otel.onSpanEndedCallback = { [handler] _ in
+                let isFree = handler!.data.isLockFree
+                lockWasFree.withLock { $0.append(isFree) }
+            }
+            defer { otel.onSpanEndedCallback = nil }
+
+            // when the view controller disappears
+            let vc = MockViewController()
+            vc.emb_instrumentation_state = .init(identifier: id)
+            handler.onViewDidDisappear(vc)
+
+            // then all spans are ended without holding the lock
+            wait(timeout: .longTimeout) {
+                lockWasFree.safeValue.count == 6
+            }
+            XCTAssertEqual(lockWasFree.safeValue, Array(repeating: true, count: 6))
+            XCTAssertTrue(cacheIsEmpty())
+
+            // and all of them are ended as abandoned
+            let endedSpans = otel.endedSpans
+            XCTAssertEqual(endedSpans.count, 6)
+            for span in endedSpans {
+                XCTAssertEqual(span.status, .error, "\(span.name) should have an error status")
+                XCTAssertEqual(span.attributes[SpanSemantics.keyErrorCode] as? String, "user_abandon", span.name)
             }
         }
 
@@ -119,9 +162,7 @@
             handler.onViewDidLoadStart(vc)
 
             // then no spans are created
-            wait {
-                return self.otel.spanProcessor.startedSpans.count == 0
-            }
+            XCTAssertEqual(otel.startedSpans.count, 0)
         }
 
         func test_onViewDidLoad_instrumentationDisabled() {
@@ -133,9 +174,7 @@
             handler.onViewDidLoadStart(vc)
 
             // then no spans are created
-            wait {
-                return self.otel.spanProcessor.startedSpans.count == 0
-            }
+            XCTAssertEqual(otel.startedSpans.count, 0)
         }
 
         func test_onViewDidLoad_captureDisabled() {
@@ -146,9 +185,7 @@
             handler.onViewDidLoadStart(vc)
 
             // then no spans are created
-            wait {
-                return self.otel.spanProcessor.startedSpans.count == 0
-            }
+            XCTAssertEqual(otel.startedSpans.count, 0)
         }
 
         func test_onViewDidLoad_vcBlocked_byType() {
@@ -160,9 +197,7 @@
             handler.onViewDidLoadStart(vc)
 
             // then no spans are created
-            wait {
-                return self.otel.spanProcessor.startedSpans.count == 0
-            }
+            XCTAssertEqual(otel.startedSpans.count, 0)
         }
 
         func test_onViewDidLoad_vcBlocked_byName() {
@@ -174,9 +209,7 @@
             handler.onViewDidLoadStart(vc)
 
             // then no spans are created
-            wait {
-                return self.otel.spanProcessor.startedSpans.count == 0
-            }
+            XCTAssertEqual(otel.startedSpans.count, 0)
         }
 
         func test_onViewDidLoad_vcBlocked_hostingController() {
@@ -188,9 +221,7 @@
             handler.onViewDidLoadStart(vc)
 
             // then no spans are created
-            wait {
-                return self.otel.spanProcessor.startedSpans.count == 0
-            }
+            XCTAssertEqual(otel.startedSpans.count, 0)
         }
 
         func test_onViewDidLoad_vcBlocked_hostingControllerChild() {
@@ -204,9 +235,7 @@
             handler.onViewDidLoadStart(vc)
 
             // then no spans are created
-            wait {
-                return self.otel.spanProcessor.startedSpans.count == 0
-            }
+            XCTAssertEqual(otel.startedSpans.count, 0)
         }
 
         func test_onViewDidAppear_instrumentationDisabled() {
@@ -218,63 +247,57 @@
             handler.onViewDidAppearEnd(vc)
 
             // then no spans are created
-            wait {
-                return self.otel.spanProcessor.startedSpans.count == 0
-            }
+            XCTAssertEqual(otel.startedSpans.count, 0)
         }
 
-        func test_timeToFirstRenderFlow() {
+        func test_timeToFirstRenderFlow() throws {
             // given a handler
             let vc = MockViewController()
 
             // when a view controller is loaded and shown
             let parentName = "time-to-first-render"
-            validateViewDidLoadSpans(vc: vc, parentName: parentName)
-            validateViewWillAppearSpans(vc: vc, parentName: parentName)
-            validateViewIsAppearingSpans(vc: vc, parentName: parentName)
-            validateViewDidAppearSpans(vc: vc, parentName: parentName)
+            try validateViewDidLoadSpans(vc: vc, parentName: parentName)
+            try validateViewWillAppearSpans(vc: vc, parentName: parentName)
+            try validateViewIsAppearingSpans(vc: vc, parentName: parentName)
+            try validateViewDidAppearSpans(vc: vc, parentName: parentName)
 
             // then all the spans are created and ended at the right times
-            wait(timeout: .longTimeout) {
-                let parent = self.otel.spanProcessor.endedSpans.first(where: { $0.name.contains(parentName) })
-                return parent != nil && self.cacheIsEmpty()
-            }
+            XCTAssertNotNil(otel.endedSpans.first(where: { $0.name.contains(parentName) }))
+            XCTAssertTrue(cacheIsEmpty())
         }
 
-        func test_timeToFirstRenderFlow_interrupted() {
+        func test_timeToFirstRenderFlow_interrupted() throws {
             // given a handler
             let vc = MockViewController()
 
             // when a view controller is loaded but somehow disappears
             // before appearing, then the active spans are ended
             let parentName = "time-to-first-render"
-            validateViewDidLoadSpans(vc: vc, parentName: parentName)
-            validateViewWillAppearSpans(vc: vc, parentName: parentName)
+            try validateViewDidLoadSpans(vc: vc, parentName: parentName)
+            try validateViewWillAppearSpans(vc: vc, parentName: parentName)
 
             handler.onViewDidDisappear(vc)
 
-            wait(timeout: .longTimeout) {
-                let parent = self.otel.spanProcessor.endedSpans.first(where: { $0.name.contains(parentName) })
-                return parent != nil && parent!.status.isError == true && self.cacheIsEmpty()
-            }
+            let parent = try XCTUnwrap(otel.endedSpans.first(where: { $0.name.contains(parentName) }))
+            XCTAssertEqual(parent.status, .error)
+            XCTAssertTrue(cacheIsEmpty())
         }
 
-        func test_timeToFirstRenderFlow_interrupted_background() {
+        func test_timeToFirstRenderFlow_interrupted_background() throws {
             // given a handler
             let vc = MockViewController()
 
             // when a view controller is loaded but somehow disappears
             // before appearing, then the active spans are ended
             let parentName = "time-to-first-render"
-            validateViewDidLoadSpans(vc: vc, parentName: parentName)
-            validateViewWillAppearSpans(vc: vc, parentName: parentName)
+            try validateViewDidLoadSpans(vc: vc, parentName: parentName)
+            try validateViewWillAppearSpans(vc: vc, parentName: parentName)
 
             handler.foregroundSessionDidEnd()
 
-            wait(timeout: .longTimeout) {
-                let parent = self.otel.spanProcessor.endedSpans.first(where: { $0.name.contains(parentName) })
-                return parent != nil && parent!.status.isError == true && self.cacheIsEmpty()
-            }
+            let parent = try XCTUnwrap(otel.endedSpans.first(where: { $0.name.contains(parentName) }))
+            XCTAssertEqual(parent.status, .error)
+            XCTAssertTrue(cacheIsEmpty())
         }
 
         func test_timeToInteractiveFlow() throws {
@@ -284,30 +307,25 @@
             // when a view controller is loaded and shown
             // then all the spans are created and ended at the right times
             let parentName = "time-to-interactive"
-            validateViewDidLoadSpans(vc: vc, parentName: parentName)
-            validateViewWillAppearSpans(vc: vc, parentName: parentName)
-            validateViewIsAppearingSpans(vc: vc, parentName: parentName)
-            validateViewDidAppearSpans(vc: vc, parentName: parentName)
+            try validateViewDidLoadSpans(vc: vc, parentName: parentName)
+            try validateViewWillAppearSpans(vc: vc, parentName: parentName)
+            try validateViewIsAppearingSpans(vc: vc, parentName: parentName)
+            try validateViewDidAppearSpans(vc: vc, parentName: parentName)
 
             // when view did appear ends
             // then the ui ready span should start
-            wait {
-                let parent = self.otel.spanProcessor.startedSpans.first(where: { $0.name.contains(parentName) })
-                let child = self.otel.spanProcessor.startedSpans.first(where: { $0.name == "ui-ready" })
-
-                return child != nil && child!.parentSpanId == parent!.spanId
-            }
+            let parent = try XCTUnwrap(otel.startedSpans.first(where: { $0.name.contains(parentName) }))
+            let child = try XCTUnwrap(otel.startedSpans.first(where: { $0.name == "ui-ready" }))
+            XCTAssertEqual(child.parentSpanId, parent.context.spanId)
 
             // when the view controller becomes interactable
             handler.onViewBecameInteractive(vc)
 
             // then the spans are ended
-            wait(timeout: .longTimeout) {
-                let parent = self.otel.spanProcessor.endedSpans.first(where: { $0.name.contains(parentName) })
-                let uiReady = self.otel.spanProcessor.endedSpans.first(where: { $0.name == "ui-ready" })
-
-                return parent != nil && uiReady != nil && parent!.endTime == uiReady!.endTime && self.cacheIsEmpty()
-            }
+            let endedParent = try XCTUnwrap(otel.endedSpans.first(where: { $0.name.contains(parentName) }))
+            let uiReady = try XCTUnwrap(otel.endedSpans.first(where: { $0.name == "ui-ready" }))
+            XCTAssertEqual(endedParent.endTime, uiReady.endTime)
+            XCTAssertTrue(cacheIsEmpty())
         }
 
         func test_timeToInteractiveFlow_earlyInteraction() throws {
@@ -318,19 +336,17 @@
             // before it appears, then all spans are created correctly
             // and the parent span and ui-ready span are ended as soon as viewDidAppear ends
             let parentName = "time-to-interactive"
-            validateViewDidLoadSpans(vc: vc, parentName: parentName)
+            try validateViewDidLoadSpans(vc: vc, parentName: parentName)
             handler.onViewBecameInteractive(vc)
-            validateViewWillAppearSpans(vc: vc, parentName: parentName)
-            validateViewIsAppearingSpans(vc: vc, parentName: parentName)
-            validateViewDidAppearSpans(vc: vc, parentName: parentName)
+            try validateViewWillAppearSpans(vc: vc, parentName: parentName)
+            try validateViewIsAppearingSpans(vc: vc, parentName: parentName)
+            try validateViewDidAppearSpans(vc: vc, parentName: parentName)
 
             // then the spans are ended
-            wait(timeout: .longTimeout) {
-                let parent = self.otel.spanProcessor.endedSpans.first(where: { $0.name.contains(parentName) })
-                let uiReady = self.otel.spanProcessor.endedSpans.first(where: { $0.name == "ui-ready" })
-
-                return parent != nil && uiReady != nil && parent!.endTime == uiReady!.endTime && self.cacheIsEmpty()
-            }
+            let parent = try XCTUnwrap(otel.endedSpans.first(where: { $0.name.contains(parentName) }))
+            let uiReady = try XCTUnwrap(otel.endedSpans.first(where: { $0.name == "ui-ready" }))
+            XCTAssertEqual(parent.endTime, uiReady.endTime)
+            XCTAssertTrue(cacheIsEmpty())
         }
 
         func test_timeToInteractiveFlow_interrupted() throws {
@@ -340,15 +356,14 @@
             // when a view controller is loaded but somehow disappears
             // before appearing, then the active spans are ended
             let parentName = "time-to-interactive"
-            validateViewDidLoadSpans(vc: vc, parentName: parentName)
-            validateViewWillAppearSpans(vc: vc, parentName: parentName)
+            try validateViewDidLoadSpans(vc: vc, parentName: parentName)
+            try validateViewWillAppearSpans(vc: vc, parentName: parentName)
             handler.onViewDidDisappear(vc)
 
             // then the spans are ended
-            wait(timeout: .longTimeout) {
-                let parent = self.otel.spanProcessor.endedSpans.first(where: { $0.name.contains(parentName) })
-                return parent != nil && parent!.status.isError == true && self.cacheIsEmpty()
-            }
+            let parent = try XCTUnwrap(otel.endedSpans.first(where: { $0.name.contains(parentName) }))
+            XCTAssertEqual(parent.status, .error)
+            XCTAssertTrue(cacheIsEmpty())
         }
 
         func test_timeToInteractiveFlow_interrupted_background() throws {
@@ -358,107 +373,90 @@
             // when a view controller is loaded but somehow disappears
             // before appearing, then the active spans are ended
             let parentName = "time-to-interactive"
-            validateViewDidLoadSpans(vc: vc, parentName: parentName)
-            validateViewWillAppearSpans(vc: vc, parentName: parentName)
+            try validateViewDidLoadSpans(vc: vc, parentName: parentName)
+            try validateViewWillAppearSpans(vc: vc, parentName: parentName)
 
             handler.foregroundSessionDidEnd()
 
             // then the spans are ended
-            wait(timeout: .longTimeout) {
-                let parent = self.otel.spanProcessor.endedSpans.first(where: { $0.name.contains(parentName) })
-                return parent != nil && parent!.status.isError == true && self.cacheIsEmpty()
-            }
+            let parent = try XCTUnwrap(otel.endedSpans.first(where: { $0.name.contains(parentName) }))
+            XCTAssertEqual(parent.status, .error)
+            XCTAssertTrue(cacheIsEmpty())
         }
 
-        func validateViewDidLoadSpans(vc: UIViewController, parentName: String) {
+        func validateViewDidLoadSpans(vc: UIViewController, parentName: String) throws {
             // when view did load starts
             handler.onViewDidLoadStart(vc)
 
             // then spans are created
-            wait(timeout: .longTimeout) {
-                let parent = self.otel.spanProcessor.startedSpans.first(where: { $0.name.contains(parentName) })
-                let child = self.otel.spanProcessor.startedSpans.first(where: { $0.name == "emb-view-did-load" })
-
-                return parent != nil && child!.parentSpanId == parent!.spanId && child!.embType == .viewLoad
-            }
+            let parent = try XCTUnwrap(otel.startedSpans.first(where: { $0.name.contains(parentName) }))
+            let child = try XCTUnwrap(otel.startedSpans.first(where: { $0.name == "emb-view-did-load" }))
+            XCTAssertEqual(child.parentSpanId, parent.context.spanId)
+            XCTAssertEqual(child.type, .viewLoad)
 
             // when view did load ends
             handler.onViewDidLoadEnd(vc)
 
             // then the view did load span is ended
-            wait(timeout: .longTimeout) {
-                let span = self.otel.spanProcessor.startedSpans.first(where: { $0.name == "emb-view-did-load" })
-                return span != nil && self.handler.data.safeValue.viewDidLoadSpans.isEmpty
-            }
+            XCTAssertNotNil(otel.startedSpans.first(where: { $0.name == "emb-view-did-load" }))
+            XCTAssertTrue(handler.data.safeValue.viewDidLoadSpans.isEmpty)
         }
 
-        func validateViewWillAppearSpans(vc: UIViewController, parentName: String) {
+        func validateViewWillAppearSpans(vc: UIViewController, parentName: String) throws {
             // when view will appear starts
             handler.onViewWillAppearStart(vc)
 
             // then a child span is created
-            wait(timeout: .longTimeout) {
-                let parent = self.otel.spanProcessor.startedSpans.first(where: { $0.name.contains(parentName) })
-                let child = self.otel.spanProcessor.startedSpans.first(where: { $0.name == "emb-view-will-appear" })
-
-                return parent != nil && child!.parentSpanId == parent!.spanId && child!.embType == .viewLoad
-            }
+            let parent = try XCTUnwrap(otel.startedSpans.first(where: { $0.name.contains(parentName) }))
+            let child = try XCTUnwrap(otel.startedSpans.first(where: { $0.name == "emb-view-will-appear" }))
+            XCTAssertEqual(child.parentSpanId, parent.context.spanId)
+            XCTAssertEqual(child.type, .viewLoad)
 
             // when view will appear ends
             handler.onViewWillAppearEnd(vc)
 
             // then the view will appear span is ended
-            wait(timeout: .longTimeout) {
-                let span = self.otel.spanProcessor.endedSpans.first(where: { $0.name == "emb-view-will-appear" })
-                return span != nil && self.handler.data.safeValue.viewWillAppearSpans.isEmpty
-            }
+            XCTAssertNotNil(otel.endedSpans.first(where: { $0.name == "emb-view-will-appear" }))
+            XCTAssertTrue(handler.data.safeValue.viewWillAppearSpans.isEmpty)
         }
 
-        func validateViewIsAppearingSpans(vc: UIViewController, parentName: String) {
+        func validateViewIsAppearingSpans(vc: UIViewController, parentName: String) throws {
             // when view is appearing starts
             handler.onViewIsAppearingStart(vc)
 
             // then a child span is created
-            wait(timeout: .longTimeout) {
-                let parent = self.otel.spanProcessor.startedSpans.first(where: { $0.name.contains(parentName) })
-                let child = self.otel.spanProcessor.startedSpans.first(where: { $0.name == "emb-view-is-appearing" })
-
-                return parent != nil && child!.parentSpanId == parent!.spanId && child!.embType == .viewLoad
-            }
+            let parent = try XCTUnwrap(otel.startedSpans.first(where: { $0.name.contains(parentName) }))
+            let child = try XCTUnwrap(otel.startedSpans.first(where: { $0.name == "emb-view-is-appearing" }))
+            XCTAssertEqual(child.parentSpanId, parent.context.spanId)
+            XCTAssertEqual(child.type, .viewLoad)
 
             // when view is appearing ends
             handler.onViewIsAppearingEnd(vc)
 
             // then the view will appear span is ended
-            wait(timeout: .longTimeout) {
-                let span = self.otel.spanProcessor.endedSpans.first(where: { $0.name == "emb-view-is-appearing" })
-                return span != nil && self.handler.data.safeValue.viewIsAppearingSpans.isEmpty
-            }
+            XCTAssertNotNil(otel.endedSpans.first(where: { $0.name == "emb-view-is-appearing" }))
+            XCTAssertTrue(handler.data.safeValue.viewIsAppearingSpans.isEmpty)
         }
 
-        func validateViewDidAppearSpans(vc: UIViewController, parentName: String) {
+        func validateViewDidAppearSpans(vc: UIViewController, parentName: String) throws {
             // when view did appear starts
             handler.onViewDidAppearStart(vc)
 
             // then a child span is created
-            wait(timeout: .longTimeout) {
-                let parent = self.otel.spanProcessor.startedSpans.first(where: { $0.name.contains(parentName) })
-                let child = self.otel.spanProcessor.startedSpans.first(where: { $0.name == "emb-view-did-appear" })
-
-                return parent != nil && child!.parentSpanId == parent!.spanId && child!.embType == .viewLoad
-            }
+            let parent = try XCTUnwrap(otel.startedSpans.first(where: { $0.name.contains(parentName) }))
+            let child = try XCTUnwrap(otel.startedSpans.first(where: { $0.name == "emb-view-did-appear" }))
+            XCTAssertEqual(child.parentSpanId, parent.context.spanId)
+            XCTAssertEqual(child.type, .viewLoad)
 
             // when view did appear ends
             handler.onViewDidAppearEnd(vc)
 
             // then the view did appear span is ended
-            wait(timeout: .longTimeout) {
-                let span1 = self.otel.spanProcessor.endedSpans.first(where: { $0.name == "emb-view-did-appear" })
-                let span2 = self.otel.spanProcessor.startedSpans.first(where: { $0.name == "emb-screen-view" })
-
-                return span1 != nil && span1!.embType == .viewLoad && span2 != nil && span2!.embType == .view
-                    && self.handler.data.safeValue.viewDidAppearSpans.isEmpty
-            }
+            let viewDidAppearSpan = try XCTUnwrap(otel.endedSpans.first(where: { $0.name == "emb-view-did-appear" }))
+            XCTAssertEqual(viewDidAppearSpan.type, .viewLoad)
+            let visibilitySpan = try XCTUnwrap(otel.startedSpans.first(where: { $0.name == "emb-screen-view" }))
+            XCTAssertEqual(visibilitySpan.type, .view)
+            XCTAssertTrue(handler.data.safeValue.viewDidAppearSpans.isEmpty)
         }
 
         func cacheIsEmpty(_ checkVisibilitySpans: Bool = false) -> Bool {
@@ -471,45 +469,43 @@
     }
 
     extension UIViewControllerHandlerTests {
-        func createSpan(name: String? = nil, parent: Span? = nil) -> Span {
-            let builder = otel.buildSpan(name: name ?? "test-span", type: .viewLoad, attributes: [:])
-
-            if let parent = parent {
-                builder.setParent(parent)
-            }
-
-            return builder.startSpan()
+        func createSpan(name: String? = nil, parent: EmbraceSpan? = nil) -> EmbraceSpan {
+            return try! otel.createInternalSpan(
+                name: name ?? "test-span",
+                parentSpan: parent,
+                type: .viewLoad
+            )
         }
 
-        func createTTFRSpan() -> Span {
+        func createTTFRSpan() -> EmbraceSpan {
             return createSpan(name: "time-to-first-render")
         }
 
-        func createTTISpan() -> Span {
+        func createTTISpan() -> EmbraceSpan {
             return createSpan(name: "time-to-interactive")
         }
 
-        func createViewDidLoadSpan() -> Span {
+        func createViewDidLoadSpan() -> EmbraceSpan {
             return createSpan(name: "view-did-load")
         }
 
-        func createViewWillAppearSpan() -> Span {
+        func createViewWillAppearSpan() -> EmbraceSpan {
             return createSpan(name: "view-will-appear")
         }
 
-        func createViewIsAppearingSpan() -> Span {
+        func createViewIsAppearingSpan() -> EmbraceSpan {
             return createSpan(name: "view-is-appearing")
         }
 
-        func createViewDidAppearSpan() -> Span {
+        func createViewDidAppearSpan() -> EmbraceSpan {
             return createSpan(name: "view-did-appear")
         }
 
-        func createVisibilitySpan() -> Span {
+        func createVisibilitySpan() -> EmbraceSpan {
             return createSpan(name: "emb-screen-view")
         }
 
-        func createUiReadySpan() -> Span {
+        func createUiReadySpan() -> EmbraceSpan {
             return createSpan(name: "ui-ready")
         }
     }

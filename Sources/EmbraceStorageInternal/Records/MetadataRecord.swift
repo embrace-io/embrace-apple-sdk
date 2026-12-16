@@ -3,12 +3,8 @@
 //
 
 import CoreData
+import EmbraceCommonInternal
 import Foundation
-import OpenTelemetryApi
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-#endif
 
 @objc(MetadataRecord)
 public class MetadataRecord: NSManagedObject {

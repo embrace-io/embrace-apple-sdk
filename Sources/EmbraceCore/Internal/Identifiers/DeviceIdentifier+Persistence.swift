@@ -2,14 +2,11 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceSemantics
 import Foundation
 
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-#endif
-
-extension EmbraceIdentifier {
-    static func retrieveDeviceId(fileURL: URL?) -> EmbraceIdentifier {
+class DeviceIdentifierProvider {
+    static func retrieve(fileURL: URL?) -> EmbraceIdentifier {
 
         // retrieve from file
         if let fileURL = fileURL,

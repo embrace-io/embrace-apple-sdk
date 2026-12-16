@@ -6,13 +6,8 @@ import Foundation  // URL / FileManager / String(format:) — used in the public
 
 #if !os(watchOS)
     import Darwin
-
-    // Under CocoaPods every subspec compiles into the single EmbraceIO module, so these
-    // sibling modules must not be imported by name — see EmbraceIO.podspec.
-    #if !EMBRACE_COCOAPOD_BUILDING_SDK
-        import EmbraceAtomicsShim
-        import EmbraceProfilingSampler
-    #endif
+    import EmbraceAtomicsShim
+    import EmbraceProfilingSampler
 #endif
 
 /// A sampling-based profiling engine that captures main thread stack traces

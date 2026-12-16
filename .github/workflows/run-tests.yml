@@ -7,6 +7,7 @@ on:
         required: true
   workflow_dispatch:
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   push:
     branches:
       - main
@@ -24,14 +25,22 @@ jobs:
     outputs:
       matrix: ${{ steps.set.outputs.matrix }}
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - id: set
+        # SANITIZERS_REQUESTED is read from the event payload (no API call) and
+        # passed via env so the untrusted label text never lands in the script
+        # body. Adding the `ci:sanitizers` label to a PR opts it into the iOS
+        # TSan + ASan jobs; only users with write/triage access can add labels.
+        env:
+          SANITIZERS_REQUESTED: ${{ contains(github.event.pull_request.labels.*.name, 'ci:sanitizers') }}
         run: |
           if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == "refs/heads/main" ]]; then
             MATRIX=$(jq -c .main .github/matrices/builds.json)
+          elif [[ "${SANITIZERS_REQUESTED}" == "true" ]]; then
+            MATRIX=$(jq -c '."pr-sanitizers"' .github/matrices/builds.json)
           else
             MATRIX=$(jq -c .pr .github/matrices/builds.json)
           fi
@@ -39,12 +48,15 @@ jobs:
 
   run-tests:
     needs: prepare
-    name: Test ${{ matrix.platform }}, on macOS ${{ matrix.macos-version }}, with Xcode ${{ matrix.xcode_version }}, sanitizer ${{ matrix.sanitizer }}
+    name: Test ${{ matrix.platform }}, on ${{ matrix.runner }}, with Xcode ${{ matrix.xcode_version }}, sanitizer ${{ matrix.sanitizer }}
     # 20 min: typical run is ~6 min compile + ~5 min tests. Per-test timeouts
     # (see .github/actions/run-xcodebuild) catch single-method hangs; this
     # job-level cap is the backstop for XCTest infra / parallel-worker hangs.
     timeout-minutes: 20
-    runs-on: macos-${{ matrix.macos-version }}
+    runs-on: ${{ matrix.runner }}
+    # Rows marked `experimental` (the next Xcode major, until it has proven
+    # stable here) report failures without failing the workflow run.
+    continue-on-error: ${{ matrix.experimental == true }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
@@ -76,13 +88,13 @@ jobs:
         env:
           MATRIX_PLATFORM: ${{ matrix.platform }}
 
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 2
         with:
           persist-credentials: false
 
       - name: Cache SwiftPM packages
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/Library/Developer/Xcode/DerivedData/embrace-apple-sdk-*/SourcePackages
           key: swiftpm-${{ runner.os }}-${{ hashFiles('Package.resolved') }}
@@ -95,6 +107,7 @@ jobs:
           scheme: EmbraceIO-Package
           platform: ${{ matrix.platform }}
           platform-version: ${{ matrix.platform-version }}
+          device: ${{ matrix.device }}
           arch: arm64
           action: test
           sanitizer: ${{ matrix.sanitizer }}
@@ -103,7 +116,7 @@ jobs:
 
       - name: Upload xcresult on failure or cancellation
         if: failure() || cancelled()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: xcresult-${{ matrix.platform }}-xcode${{ matrix.xcode_version }}-${{ matrix.sanitizer }}
           path: test.xcresult
@@ -111,8 +124,8 @@ jobs:
 
       # Dumps the human-readable failure summary and per-test failure tree
       # (with file:line) into the job log so a failure can be diagnosed
-      # without downloading the ~75 MB xcresult artifact — especially
-      # relevant for TSan aborts.
+      # without downloading the ~75 MB xcresult artifact. Sanitizer and
+      # crash reports are printed by the run-xcodebuild action.
       - name: Surface failure summary from xcresult
         if: failure() || cancelled()
         run: |
@@ -127,8 +140,10 @@ jobs:
           xcrun xcresulttool get test-results tests --path test.xcresult || true
           echo "::endgroup::"
 
+      # Only `coverage` rows upload, so Codecov sees one report per platform
+      # from the primary Xcode instead of overlapping ones from every row.
       - name: Upload coverage reports to Codecov
-        if: success()
-        uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v7.0.0
+        if: success() && matrix.coverage == true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         env:
           CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }} # zizmor: ignore[secrets-outside-env]

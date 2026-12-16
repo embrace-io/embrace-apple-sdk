@@ -2,20 +2,18 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 #if canImport(UIKit) && !os(watchOS)
-    import UIKit
-    import SwiftUI
-    #if !EMBRACE_COCOAPOD_BUILDING_SDK
-        import EmbraceCaptureService
-        import EmbraceCommonInternal
-        import EmbraceOTelInternal
-        import EmbraceConfigInternal
-        import EmbraceConfiguration
-    #endif
-    import OpenTelemetryApi
+    import EmbraceCaptureService
+    import EmbraceCommonInternal
+    import EmbraceConfigInternal
+    import EmbraceConfiguration
+    import EmbraceSemantics
     import Foundation
+    import SwiftUI
+    import UIKit
 
-    @objc(EMBViewCaptureService)
+    /// Service that generates OpenTelemetry spans to instrument `UIViewController` load time and visibility.
     public final class ViewCaptureService: CaptureService, UIViewControllerHandlerDataSource {
+        /// The options used to configure this service.
         public let options: ViewCaptureService.Options
         private let handler: UIViewControllerHandler
         private let swizzler: EmbraceSwizzler
@@ -37,12 +35,10 @@
 
         var blockList = EmbraceMutex(ViewControllerBlockList())
 
-        @objc public convenience init(options: ViewCaptureService.Options) {
+        /// Creates a new `ViewCaptureService` with the given options.
+        /// - Parameter options: The options used to configure the service.
+        public convenience init(options: ViewCaptureService.Options = ViewCaptureService.Options()) {
             self.init(options: options, lock: NSLock())
-        }
-
-        public convenience override init() {
-            self.init(lock: NSLock())
         }
 
         init(
@@ -66,7 +62,7 @@
             updateBlockList(config: Embrace.client?.config.configurable)
         }
 
-        @objc public override func onConfigUpdated(_ config: EmbraceConfigurable) {
+        public override func onConfigUpdated(_ config: EmbraceConfigurable) {
             updateBlockList(config: config)
         }
 
@@ -92,11 +88,18 @@
             return blockList.safeValue.isBlocked(viewController: vc)
         }
 
+        /// Owns the screen-navigation timeline. Built on the first start that passes the gate and kept
+        /// for the service's lifetime, so a restart reuses the registered recorder.
+        ///
+        /// Hosted here because this service already owns the appearance instrumentation the timeline
+        /// is built from, so there is no second swizzler or block list.
+        var screenTracker: ScreenTrackingHandler?
+
         func onViewBecameInteractive(_ vc: UIViewController) {
             handler.onViewBecameInteractive(vc)
         }
 
-        func parentSpan(for vc: UIViewController) -> Span? {
+        func parentSpan(for vc: UIViewController) -> EmbraceSpan? {
             return handler.parentSpan(for: vc)
         }
 
@@ -124,6 +127,24 @@
             if instrumentVisibility {
                 instrumentViewDidDisappear(of: UIViewController.self)
             }
+        }
+
+        override public func onStart() {
+            lock.lock()
+            defer {
+                lock.unlock()
+            }
+
+            startScreenTrackingIfEnabled()
+        }
+
+        override public func onStop() {
+            lock.lock()
+            defer {
+                lock.unlock()
+            }
+
+            stopScreenTracking()
         }
     }
 
@@ -172,6 +193,11 @@
                     blockImplementationType: (@convention(block) (UIViewController, Bool) -> Void).self
                 ) { originalImplementation in
                     { viewController, animated in
+                        // Above the span-creation latch on purpose: `…SpanCreated` is set on first
+                        // appearance and never reset, and `emb_instrumentation_state` is absent when
+                        // render instrumentation is off. The timeline needs every appearance.
+                        self.onViewControllerAppearance(viewController, phase: .willAppear, at: Date())
+
                         // If by this time (`viewWillAppear` being called) there's no `emb_instrumentation_state` associated
                         // to the viewController, then we don't swizzle as the "instrument render" feature might be disabled.
                         if let state = viewController.emb_instrumentation_state {
@@ -212,6 +238,9 @@
                     blockImplementationType: (@convention(block) (UIViewController, Bool) -> Void).self
                 ) { originalImplementation in
                     { viewController, animated in
+                        // See `instrumentViewWillAppear`: above the span-creation latch on purpose.
+                        self.onViewControllerAppearance(viewController, phase: .didAppear, at: Date())
+
                         // If the state was already fulfilled, then call the original implementation.
                         if let state = viewController.emb_instrumentation_state, state.viewDidAppearSpanCreated {
                             originalImplementation(viewController, selector, animated)
@@ -245,6 +274,7 @@
                     blockImplementationType: (@convention(block) (UIViewController, Bool) -> Void).self
                 ) { originalImplementation in
                     { viewController, animated in
+                        self.onViewControllerAppearance(viewController, phase: .didDisappear, at: Date())
                         self.handler.onViewDidDisappear(viewController)
                         originalImplementation(viewController, selector, animated)
                     }

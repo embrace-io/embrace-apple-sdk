@@ -2,11 +2,8 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-#endif
 
 extension EmbraceUpload {
 
@@ -23,21 +20,16 @@ extension EmbraceUpload {
         /// Determines the maximum amount of days a request will be cached. Use 0 to disable.
         public let cacheDaysLimit: UInt
 
-        /// If enabled, the cache will be emptied when created
-        public let resetCache: Bool
-
         public init(
             storageMechanism: StorageMechanism,
             enableBackgroundTasks: Bool = true,
             cacheLimit: UInt = 0,
-            cacheDaysLimit: UInt = 7,
-            resetCache: Bool = false
+            cacheDaysLimit: UInt = 7
         ) {
             self.storageMechanism = storageMechanism
             self.enableBackgroundTasks = enableBackgroundTasks
             self.cacheLimit = cacheLimit
             self.cacheDaysLimit = cacheDaysLimit
-            self.resetCache = resetCache
         }
     }
 }

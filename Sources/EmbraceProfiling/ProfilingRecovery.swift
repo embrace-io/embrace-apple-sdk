@@ -5,10 +5,7 @@
 import Foundation
 
 #if !os(watchOS)
-    // See ProfilingEngine.swift: under CocoaPods this module is part of EmbraceIO, not importable.
-    #if !EMBRACE_COCOAPOD_BUILDING_SDK
-        import EmbraceProfilingSampler
-    #endif
+    import EmbraceProfilingSampler
 #endif
 
 /// An opaque handle to one previous session's persisted profiling file, discovered via

@@ -10,9 +10,32 @@ import XCTest
 
 #if os(iOS) || os(tvOS)
 
-    // swiftlint:disable type_name
+    /// Records whether the session controller had already been driven at the moment it was notified.
+    ///
+    /// The ordering is the whole reason `AppStateObserver` exists: a state that must record into the
+    /// *outgoing* session part has to hear about backgrounding before that part is closed, and a
+    /// state that belongs to the *incoming* part has to hear about foregrounding after it starts.
+    private final class SpyAppStateObserver: AppStateObserver {
+
+        private let controller: MockSessionController
+
+        private(set) var backgroundCalls: [(sessionEnded: Bool, sessionStarted: Bool)] = []
+        private(set) var foregroundCalls: [(sessionEnded: Bool, sessionStarted: Bool)] = []
+
+        init(controller: MockSessionController) {
+            self.controller = controller
+        }
+
+        func appWillBackground(at time: Date) {
+            backgroundCalls.append((controller.didCallEndSession, controller.didCallStartSession))
+        }
+
+        func appDidForeground(at time: Date) {
+            foregroundCalls.append((controller.didCallEndSession, controller.didCallStartSession))
+        }
+    }
+
     final class iOSSessionLifecycleTests: XCTestCase {
-        // swiftlint:enable type_name
 
         var mockController = MockSessionController()
         var lifecycle: iOSSessionLifecycle!
@@ -24,6 +47,59 @@ import XCTest
 
         override func tearDownWithError() throws {
             lifecycle = nil
+        }
+
+        // MARK: - AppStateObserver ordering
+
+        func test_appWillBackground_isNotifiedBeforeTheSessionIsTouched() {
+            let spy = SpyAppStateObserver(controller: mockController)
+            lifecycle.setAppStateObserver(spy)
+
+            lifecycle.appDidEnterBackground()
+
+            // The outgoing part must still be open. If this call moved below the controller work,
+            // the "Backgrounded" transition would land after its state span closed and be counted
+            // as having happened outside a session.
+            XCTAssertEqual(spy.backgroundCalls.count, 1)
+            XCTAssertFalse(spy.backgroundCalls[0].sessionStarted)
+            XCTAssertFalse(spy.backgroundCalls[0].sessionEnded)
+        }
+
+        func test_appDidForeground_isNotifiedAfterTheSessionIsStarted() {
+            mockController.currentSession = nil
+            let spy = SpyAppStateObserver(controller: mockController)
+            lifecycle.setAppStateObserver(spy)
+
+            lifecycle.appDidBecomeActive()
+
+            // The incoming part must already exist, so whatever this records belongs to it.
+            XCTAssertEqual(spy.foregroundCalls.count, 1)
+            XCTAssertTrue(spy.foregroundCalls[0].sessionStarted)
+        }
+
+        func test_appDidForeground_isNotifiedEvenWhenNoSessionWorkHappens() {
+            // The `defer` exists for this: an already-foreground app, a cold start inside the launch
+            // grace period, and a nil/inactive controller are all still foregrounds the observer
+            // needs to hear about. A trailing call would silently skip every one of them.
+            let controllerless = iOSSessionLifecycle(controller: MockSessionController())
+            controllerless.stop()
+            let spy = SpyAppStateObserver(controller: mockController)
+            controllerless.setAppStateObserver(spy)
+
+            controllerless.appDidBecomeActive()
+
+            XCTAssertEqual(spy.foregroundCalls.count, 1)
+        }
+
+        func test_appStateObserver_isHeldWeakly() {
+            var spy: SpyAppStateObserver? = SpyAppStateObserver(controller: mockController)
+            weak var weakSpy = spy
+            lifecycle.setAppStateObserver(spy)
+            spy = nil
+
+            // The registrant owns the observer's lifetime; the lifecycle must not keep it alive.
+            XCTAssertNil(weakSpy)
+            lifecycle.appDidEnterBackground()
         }
 
         // MARK: startSession
@@ -42,7 +118,7 @@ import XCTest
             lifecycle.startSession()
 
             XCTAssertTrue(mockController.didCallStartSession)
-            XCTAssertEqual(mockController.currentSession?.state, "foreground")
+            XCTAssertEqual(mockController.currentSession?.state, .foreground)
         }
 
         func test_startSession_whenControllerHasCurrentSession_callsEndSession_andThenStartSession() {
@@ -53,7 +129,7 @@ import XCTest
             XCTAssertTrue(mockController.didCallEndSession)
             XCTAssertTrue(mockController.didCallStartSession)
             XCTAssertNotNil(mockController.currentSession?.state)
-            XCTAssertEqual(mockController.currentSession?.state, "foreground")
+            XCTAssertEqual(mockController.currentSession?.state, .foreground)
         }
 
         func test_startSession_fromNonMainThread_callsControllerStartSession_andSetsSessionState() {
@@ -69,7 +145,7 @@ import XCTest
             }
             wait(for: [expectation], timeout: .longTimeout)
             XCTAssertTrue(mockController.didCallStartSession)
-            XCTAssertEqual(mockController.currentSession?.state, "foreground")
+            XCTAssertEqual(mockController.currentSession?.state, .foreground)
         }
 
         // MARK: endSession
@@ -119,7 +195,7 @@ import XCTest
 
             XCTAssertTrue(mockController.didCallStartSession)
             XCTAssertNotNil(mockController.currentSession)
-            XCTAssertEqual(mockController.currentSession?.state, "foreground")
+            XCTAssertEqual(mockController.currentSession?.state, .foreground)
         }
 
         func test_appDidBecomeActive_hasCurrentSession_withStateForeground_doesNothing() {
@@ -131,7 +207,7 @@ import XCTest
 
             XCTAssertFalse(mockController.didCallStartSession)
             XCTAssertEqual(session!.id, mockController.currentSession!.id)
-            XCTAssertEqual(mockController.currentSession?.state, "foreground")
+            XCTAssertEqual(mockController.currentSession?.state, .foreground)
         }
 
         func test_appDidBecomeActive_hasCurrentSession_coldStartTrue_gracePeriodTrue_callsUpdateToForegroundState_keepsSameSession() {
@@ -170,7 +246,7 @@ import XCTest
             XCTAssertNotEqual(session!.id, mockController.currentSession!.id)
             XCTAssertTrue(mockController.didCallStartSession)
             XCTAssertTrue(mockController.didCallEndSession)
-            XCTAssertEqual(mockController.currentSession!.state, "foreground")
+            XCTAssertEqual(mockController.currentSession!.state, .foreground)
             XCTAssertFalse(mockController.didCallUpdateSession)
         }
 
@@ -185,7 +261,7 @@ import XCTest
             XCTAssertTrue(mockController.didCallEndSession)
             XCTAssertTrue(mockController.didCallStartSession)
             XCTAssertNotEqual(session!.id, mockController.currentSession!.id)
-            XCTAssertEqual(mockController.currentSession?.state, "foreground")
+            XCTAssertEqual(mockController.currentSession?.state, .foreground)
         }
 
         // MARK: appDidEnterBackground
@@ -208,7 +284,7 @@ import XCTest
             XCTAssertNotNil(mockController.currentSession)
             XCTAssertTrue(mockController.didCallStartSession)
             XCTAssertFalse(mockController.didCallEndSession)
-            XCTAssertEqual(mockController.currentSession?.state, "background")
+            XCTAssertEqual(mockController.currentSession?.state, .background)
         }
 
         func test_appDidEnterBackground_hasCurrentSession_withStateBackground_doesNothing() {
@@ -221,7 +297,7 @@ import XCTest
             XCTAssertFalse(mockController.didCallStartSession)
             XCTAssertFalse(mockController.didCallEndSession)
             XCTAssertEqual(session!.id, mockController.currentSession!.id)
-            XCTAssertEqual(mockController.currentSession?.state, "background")
+            XCTAssertEqual(mockController.currentSession?.state, .background)
         }
 
         func test_appDidEnterBackground_hasCurrentSession_withStateForeground_createsNewBackgroundSession() {
@@ -233,7 +309,7 @@ import XCTest
             XCTAssertTrue(mockController.didCallStartSession)
             XCTAssertTrue(mockController.didCallEndSession)
             XCTAssertNotEqual(session!.id, mockController.currentSession!.id)
-            XCTAssertEqual(mockController.currentSession?.state, "background")
+            XCTAssertEqual(mockController.currentSession?.state, .background)
         }
 
         // MARK: appWillTerminate

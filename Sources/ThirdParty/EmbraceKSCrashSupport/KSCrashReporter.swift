@@ -2,24 +2,12 @@
 //  Copyright © 2025 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceSemantics
 import Foundation
+import KSCrashRecording
 
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-#endif
-
-#if canImport(KSCrashRecording)
-    import KSCrashRecording
-#elseif canImport(KSCrash)
-    import KSCrash
-#endif
-
-@objc(KSCrashReporter)
-public final class KSCrashReporter: NSObject, CrashReporter {
-
-    // KSCrash uses C callbacks. We can't capture Swift in them.
-    // The workaround is to hold onto a private shared instance.
-    private static weak var shared: KSCrashReporter?
+package final class KSCrashReporter: CrashReporter {
 
     private struct KSCrashKey {
         static let user = "user"
@@ -35,25 +23,28 @@ public final class KSCrashReporter: NSObject, CrashReporter {
         static let watchdgodEvent = "watchdog_event"
     }
 
+    private static let monitors: MonitorType = [
+        .machException,
+        .signal,
+        .cppException,
+        .nsException,
+        .userReported,
+        .termination
+    ]
+
     private let reporter: KSCrash = KSCrash.shared
 
-    struct WatchdogEventData {
-        var reportID: Int64? = nil
-        var inEvent: Bool = false
-        var event: WatchdogEvent? = nil
+    /// Crash info values attached to the `user` section of crash reports.
+    ///
+    /// KSCrash's per-key user info API is write-only and ignores writes made before `install`,
+    /// so values are kept here to serve reads and are replayed into KSCrash once it's installed.
+    struct CrashInfoData {
+        var values: [String: String] = [:]
+        var installed: Bool = false
     }
-    private var watchdogData: EmbraceMutex<WatchdogEventData> = EmbraceMutex(WatchdogEventData())
-    private var hangObservers: [NSObjectProtocol] = []
+    private let crashInfo: EmbraceMutex<CrashInfoData> = EmbraceMutex(CrashInfoData())
 
-    public override init() {
-        reporter.userInfo = [:]
-        super.init()
-        KSCrashReporter.shared = self
-    }
-
-    deinit {
-        unregisterForHangs()
-    }
+    public init() {}
 
     // this is the path that contains `/Reports`.
     public var basePath: String? {
@@ -70,23 +61,28 @@ public final class KSCrashReporter: NSObject, CrashReporter {
 
     /// Used to determine if the last session ended cleanly or in a crash.
     public func getLastRunState() -> LastRunState {
-        return reporter.crashedLastLaunch ? .crash : .cleanExit
+        return reporter.previousTerminationReason == .crash ? .crash : .cleanExit
     }
 
     public func install(context: CrashReporterContext) throws {
         let config = KSCrashConfiguration()
-        config.enableSigTermMonitoring = false
+        config.monitors = Self.monitors
         config.enableSwapCxaThrow = false
         config.installPath = context.filePathProvider.directoryURL(for: "embrace_crash_reporter")?.path
         config.reportStoreConfiguration.appName = context.appId ?? "default"
-        config.didWriteReportCallback = { _, reportID in
-            KSCrashReporter.shared?.watchdogData.withLock {
-                guard $0.inEvent else { return }
-                $0.reportID = reportID
+        // `reporter.install` reaches `ksbic_init`, which rewrites KSCrash's unsynchronized
+        // `g_all_image_infos` global. Serialize against background log symbolication, which hits the
+        // same global concurrently during startup. See `KSCrashGlobalsLock`.
+        try KSCrashGlobalsLock.withLock {
+            try reporter.install(with: config)
+        }
+
+        crashInfo.withLock {
+            $0.installed = true
+            for (key, value) in $0.values {
+                reporter.setUserInfo(value, forKey: key)
             }
         }
-        try reporter.install(with: config)
-        registerForHangs()
     }
 
     /// Fetches all saved `EmbraceCrashReport`.
@@ -111,13 +107,21 @@ public final class KSCrashReporter: NSObject, CrashReporter {
             }
 
             // fetch report
-            guard var report = store.report(for: id)?.value else {
+            guard let report = store.report(for: id)?.value else {
                 continue
             }
 
-            // check the _name_, if it's a `watchdog_event`, we need to modify the `crashed_thread`.
+            // Drop all reports except OOMs.
+            if report.isInjectedTerminationReport(), !report.isUserPerceptibleMemoryTermination() {
+                store.deleteReport(with: id)
+                continue
+            }
+
+            // Drop synthetic watchdog reports. Older SDK versions wrote one on every hang and
+            // relied on deleting it when the hang recovered, which left them behind on disk.
             if report.isWatchdogEvent() {
-                report.changeCrashedThread(to: 0)
+                store.deleteReport(with: id)
+                continue
             }
 
             // serialize json
@@ -136,12 +140,18 @@ public final class KSCrashReporter: NSObject, CrashReporter {
 
             // get custom data from report
             var sessionId: EmbraceIdentifier?
+            var processId: EmbraceIdentifier?
             var timestamp: Date?
             let signal: CrashSignal? = getCrashSignal(fromReport: report)
 
             if let userDict = report[KSCrashKey.user] as? [AnyHashable: Any] {
                 if let value = userDict[CrashReporterInfoKey.sessionId] as? String {
                     sessionId = EmbraceIdentifier(stringValue: value)
+                }
+
+                // Absent in reports written before the SDK started recording it.
+                if let value = userDict[CrashReporterInfoKey.processId] as? String {
+                    processId = EmbraceIdentifier(stringValue: value)
                 }
             }
 
@@ -154,9 +164,10 @@ public final class KSCrashReporter: NSObject, CrashReporter {
             // add report
             let crashReport = EmbraceCrashReport(
                 payload: payload,
-                provider: "kscrash",  // from LogSemantics+Crash.swift
+                provider: LogSemantics.Crash.ksCrashProvider,
                 internalId: EMBInt(id),
                 sessionId: sessionId?.stringValue,
+                processId: processId?.stringValue,
                 timestamp: timestamp,
                 signal: signal
             )
@@ -205,90 +216,77 @@ public final class KSCrashReporter: NSObject, CrashReporter {
     }
 
     public func appendCrashInfo(key: String, value: String?) {
-        reporter.userInfo?[key] = value
+        crashInfo.withLock {
+            $0.values[key] = value
+
+            guard $0.installed else {
+                return
+            }
+
+            if let value {
+                reporter.setUserInfo(value, forKey: key)
+            } else {
+                reporter.removeUserInfoValue(forKey: key)
+            }
+        }
     }
 
     public func getCrashInfo(key: String) -> String? {
-        reporter.userInfo?[key] as? String
+        crashInfo.withLock { $0.values[key] }
     }
 
-}
-
-// MARK: - Watchdog (hang) integration
-
-/// When a hang starts, we write a synthetic crash report to disk. When the hang
-/// recovers, we delete that report. If the OS terminates the app during the hang
-/// (0x8badf00d for blocking the main thread), the synthetic report remains on disk
-/// and is picked up on next launch as a regular crash report. This routes watchdog
-/// terminations through the same crash pipeline without crashing the process.
-extension KSCrashReporter {
-
-    /// Subscribes to `.hangEventStarted` and `.hangEventEnded` and forwards them to the
-    /// corresponding handlers. Observers are stored in `hangObservers`.
-    private func registerForHangs() {
-        let obs1 = NotificationCenter.default.addObserver(forName: .hangEventStarted, object: nil, queue: nil) { [weak self] notification in
-            if let event = notification.object as? WatchdogEvent {
-                self?.watchdogEventStarted(event)
-            }
-        }
-        hangObservers.append(obs1)
-
-        let obs2 = NotificationCenter.default.addObserver(forName: .hangEventEnded, object: nil, queue: nil) { [weak self] notification in
-            if let event = notification.object as? WatchdogEvent {
-                self?.watchdogEventEnded(event)
-            }
-        }
-        hangObservers.append(obs2)
-    }
-
-    /// Removes previously registered hang observers and clears `hangObservers`.
-    private func unregisterForHangs() {
-        let observers = hangObservers
-        hangObservers.removeAll()
-        observers.forEach { NotificationCenter.default.removeObserver($0) }
-    }
-
-    /// Hang began: delete any prior synthetic report and write a new user-exception
-    /// report to disk with the hang duration in the reason.
-    public func watchdogEventStarted(_ event: WatchdogEvent) {
-
-        deleteWatchdogReport(nextEvent: event)
-
-        reporter.reportUserException(
-            KSCrashWatchdogEventKey.watchdgodEvent,
-            reason: "0x8badf00d, main thread blocked for \(String(format: "%.3f", event.duration)) seconds.",
-            language: nil,
-            lineOfCode: nil,
-            stackTrace: nil,
-            logAllThreads: true,
-            terminateProgram: false
-        )
-    }
-
-    /// Hang ended: delete the synthetic report, if present.
-    public func watchdogEventEnded(_ event: WatchdogEvent) {
-        deleteWatchdogReport(nextEvent: nil)
-    }
-
-    /// Deletes the most recent synthetic watchdog report (if any) and clears
-    /// in-flight state under `watchdogData`.
-    private func deleteWatchdogReport(nextEvent: WatchdogEvent?) {
-
-        let reportId = watchdogData.withLock {
-            let reportId = $0.reportID
-            $0.event = nextEvent
-            $0.inEvent = false
-            $0.reportID = nil
-            return reportId
-        }
-        if let wid = reportId {
-            reporter.reportStore?.deleteReport(with: wid)
-        }
-    }
 }
 
 // KSCrash report format support
 extension Dictionary where Key == String, Value == Any {
+
+    private enum TerminationKey {
+        static let monitorId = "Termination"
+        static let memoryLimit = "memory_limit"
+        static let memoryPressure = "memory_pressure"
+    }
+
+    /// Check if this report was injected retroactively by KSCrash's `termination` monitor
+    /// rather than written by a crash handler during the previous run.
+    ///
+    /// These reports are hand-built by KSCrash and contain only a `report` and a `crash`
+    /// section, so they carry no `user` section and therefore no session id.
+    fileprivate func isInjectedTerminationReport() -> Bool {
+        guard let reportData = self["report"] as? [String: Any],
+            let monitorId = reportData["monitor_id"] as? String,
+            monitorId == TerminationKey.monitorId
+        else {
+            return false
+        }
+
+        return true
+    }
+
+    /// Check if an injected termination report describes an out-of-memory kill that the user
+    /// could have perceived, which is the only termination KSCrash 2.5.1 reported.
+    ///
+    /// `user_perceptible` is stitched in from the previous run's `Lifecycle` sidecar when the
+    /// report is read, and mirrors the foreground check 2.5.1 applied before promoting its OOM
+    /// breadcrumb. Its absence means we can't establish the app was in the foreground, so we
+    /// treat that as not perceptible.
+    fileprivate func isUserPerceptibleMemoryTermination() -> Bool {
+        guard let crashData = self["crash"] as? [String: Any],
+            let errorData = crashData["error"] as? [String: Any],
+            let reason = errorData["termination_reason"] as? String,
+            reason == TerminationKey.memoryLimit || reason == TerminationKey.memoryPressure
+        else {
+            return false
+        }
+
+        guard let systemData = self["system"] as? [String: Any],
+            let appStats = systemData["application_stats"] as? [String: Any],
+            let userPerceptible = appStats["user_perceptible"] as? Bool
+        else {
+            return false
+        }
+
+        return userPerceptible
+    }
 
     /// Check if this data shows it being a watchdog event report from KSCrash.
     fileprivate func isWatchdogEvent() -> Bool {
@@ -300,25 +298,5 @@ extension Dictionary where Key == String, Value == Any {
             return name == KSCrashReporter.KSCrashWatchdogEventKey.watchdgodEvent
         }
         return false
-    }
-
-    /// Updates the crashed thread to a specific thread index.
-    mutating fileprivate func changeCrashedThread(to: Int) {
-        guard var crashData = self["crash"] as? [String: Any],
-            var threadsData = crashData["threads"] as? [[String: Any]]
-        else {
-            return
-        }
-
-        for i in 0..<threadsData.count {
-            if let threadIndex = threadsData[i]["index"] as? Int {
-                let isTarget = threadIndex == to
-                threadsData[i]["crashed"] = isTarget
-                threadsData[i]["current_thread"] = isTarget
-            }
-        }
-
-        crashData["threads"] = threadsData
-        self["crash"] = crashData
     }
 }

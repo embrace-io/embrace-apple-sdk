@@ -2,34 +2,27 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCaptureService
+import EmbraceCommonInternal
 import Foundation
 import UserNotifications
 
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-    import EmbraceOTelInternal
-    import EmbraceCaptureService
-#endif
-
 /// Service that generates OpenTelemetry span events when notifications are received through the `UNUserNotificationCenter`.
-@objc public final class PushNotificationCaptureService: CaptureService {
+public final class PushNotificationCaptureService: CaptureService {
 
-    @objc public let options: PushNotificationCaptureService.Options
+    /// The options used to configure this service.
+    public let options: PushNotificationCaptureService.Options
     private let lock: NSLocking
     private var swizzlers: [any Swizzlable] = []
     var proxy: UNUserNotificationCenterDelegateProxy
 
-    @objc public convenience init(options: PushNotificationCaptureService.Options) {
-        self.init(options: options, lock: NSLock())
-    }
-
-    public convenience override init() {
-        self.init(lock: NSLock())
-    }
-
-    init(
+    /// Creates a new `PushNotificationCaptureService` with the given options.
+    /// - Parameters:
+    ///   - options: The options used to configure the service.
+    ///   - lock: Lock used to synchronize swizzling. Exposed for testing.
+    public init(
         options: PushNotificationCaptureService.Options = PushNotificationCaptureService.Options(),
-        lock: NSLocking
+        lock: NSLocking = NSLock()
     ) {
         self.options = options
         self.lock = lock
@@ -42,6 +35,7 @@ import UserNotifications
             lock.unlock()
         }
 
+        proxy.otel = otel
         initializeSwizzlers()
 
         swizzlers.forEach {
@@ -52,7 +46,7 @@ import UserNotifications
             }
         }
 
-        // call set delegate manually to set the proxy
+        // Run any delegate the app set before Embrace started through the swizzled setter.
         UNUserNotificationCenter.current().delegate = UNUserNotificationCenter.current().delegate
     }
 
@@ -61,13 +55,12 @@ import UserNotifications
     }
 }
 
-// swiftlint:disable line_length
 struct UNUserNotificationCenterSetDelegateSwizzler: Swizzlable {
     typealias ImplementationType =
-        @convention(c) (UNUserNotificationCenter, Selector, UNUserNotificationCenterDelegate)
+        @convention(c) (UNUserNotificationCenter, Selector, UNUserNotificationCenterDelegate?)
         -> Void
     typealias BlockImplementationType =
-        @convention(block) (UNUserNotificationCenter, UNUserNotificationCenterDelegate)
+        @convention(block) (UNUserNotificationCenter, UNUserNotificationCenterDelegate?)
         -> Void
     static var selector: Selector = #selector(setter: UNUserNotificationCenter.delegate)
     var baseClass: AnyClass
@@ -80,11 +73,13 @@ struct UNUserNotificationCenterSetDelegateSwizzler: Swizzlable {
 
     func install() throws {
         try swizzleInstanceMethod { originalImplementation -> BlockImplementationType in
-            return { webView, delegate in
-                proxy.originalDelegate = delegate
-                originalImplementation(webView, Self.selector, proxy)
+            return { center, delegate in
+                // Setting the proxy itself (e.g. re-assigning the current delegate) must not make the proxy forward to itself.
+                if !(delegate is UNUserNotificationCenterDelegateProxy) {
+                    proxy.originalDelegate = delegate
+                }
+                originalImplementation(center, Self.selector, proxy)
             }
         }
     }
 }
-// swiftlint:enable line_length

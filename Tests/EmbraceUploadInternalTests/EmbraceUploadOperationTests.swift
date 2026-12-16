@@ -21,18 +21,14 @@ class EmbraceUploadOperationTests: XCTestCase {
         deviceId: "12345678"
     )
 
-    var urlSession: URLSession!
+    var transport: MockUploadTransport!
     var queue: DispatchQueue!
 
     override func setUpWithError() throws {
         // EmbraceHTTPMock state is process-wide; reset between methods.
         EmbraceHTTPMock.clearRequests()
 
-        let urlSessionconfig = URLSessionConfiguration.ephemeral
-        urlSessionconfig.httpMaximumConnectionsPerHost = .max
-        urlSessionconfig.protocolClasses = [EmbraceHTTPMock.self]
-
-        self.urlSession = URLSession(configuration: urlSessionconfig)
+        self.transport = MockUploadTransport()
         self.queue = .main
     }
 
@@ -41,7 +37,6 @@ class EmbraceUploadOperationTests: XCTestCase {
     }
 
     func test_genericRequestHeaders() throws {
-        try XCTSkipIf(XCTestCase.isWatchOS(), "Unavailable on WatchOS")
         // mock successful response
         EmbraceHTTPMock.mock(url: TestConstants.url)
 
@@ -49,7 +44,7 @@ class EmbraceUploadOperationTests: XCTestCase {
         let expectation = XCTestExpectation()
 
         let operation = EmbraceUploadOperation(
-            urlSession: urlSession,
+            transport: transport,
             queue: queue,
             metadataOptions: testMetadataOptions,
             endpoint: TestConstants.url,
@@ -91,7 +86,6 @@ class EmbraceUploadOperationTests: XCTestCase {
     }
 
     func test_successfulOperation() throws {
-        try XCTSkipIf(XCTestCase.isWatchOS(), "Unavailable on WatchOS")
 
         // mock successful response
         EmbraceHTTPMock.mock(url: TestConstants.url)
@@ -100,7 +94,7 @@ class EmbraceUploadOperationTests: XCTestCase {
         let expectation = XCTestExpectation()
 
         let operation = EmbraceUploadOperation(
-            urlSession: urlSession,
+            transport: transport,
             queue: queue,
             metadataOptions: testMetadataOptions,
             endpoint: TestConstants.url,
@@ -122,8 +116,53 @@ class EmbraceUploadOperationTests: XCTestCase {
         wait(for: [expectation], timeout: .defaultTimeout)
     }
 
+    func test_successfulOperation_withURLSession() throws {
+        try XCTSkipIf(XCTestCase.isWatchOS(), "EmbraceHTTPMock doesn't intercept upload requests on watchOS")
+
+        // given a real url session whose requests are answered by EmbraceHTTPMock
+        let urlSessionConfig = URLSessionConfiguration.ephemeral
+        urlSessionConfig.httpMaximumConnectionsPerHost = .max
+        urlSessionConfig.protocolClasses = [EmbraceHTTPMock.self]
+        let urlSession = URLSession(configuration: urlSessionConfig)
+
+        // mock successful response
+        EmbraceHTTPMock.mock(url: TestConstants.url)
+
+        // given an upload operation
+        let expectation = XCTestExpectation()
+
+        let operation = EmbraceUploadOperation(
+            transport: urlSession,
+            queue: queue,
+            metadataOptions: testMetadataOptions,
+            endpoint: TestConstants.url,
+            identifier: "id",
+            data: Data(),
+            payloadTypes: "test",
+            retryCount: 0,
+            exponentialBackoffBehavior: .init(),
+            attemptCount: 0
+        ) { result, attemptCount in
+            // then the operation should be successful
+            XCTAssertEqual(result, .success)
+            XCTAssertEqual(attemptCount, 1)
+
+            expectation.fulfill()
+        }
+
+        operation.start()
+
+        wait(for: [expectation], timeout: .defaultTimeout)
+
+        // then the request went through the url session with the correct headers
+        let request = try XCTUnwrap(EmbraceHTTPMock.requestsForUrl(TestConstants.url).first)
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "application/json")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "X-EM-AID"), testMetadataOptions.apiKey)
+        XCTAssertEqual(request.value(forHTTPHeaderField: "X-EM-PAYLOAD-TYPES"), "test")
+    }
+
     func test_unsuccessfulOperation_redirectStatusCode_shouldntBeRetriable() throws {
-        try XCTSkipIf(XCTestCase.isWatchOS(), "Unavailable on WatchOS")
 
         // mock unsuccessful response
         EmbraceHTTPMock.mock(url: TestConstants.url, statusCode: 300)
@@ -132,7 +171,7 @@ class EmbraceUploadOperationTests: XCTestCase {
         let expectation = XCTestExpectation()
 
         let operation = EmbraceUploadOperation(
-            urlSession: urlSession,
+            transport: transport,
             queue: queue,
             metadataOptions: testMetadataOptions,
             endpoint: TestConstants.url,
@@ -155,7 +194,6 @@ class EmbraceUploadOperationTests: XCTestCase {
     }
 
     func test_unsuccessfulOperation_nonRetriableError_shouldntBeRetriable() throws {
-        try XCTSkipIf(XCTestCase.isWatchOS(), "Unavailable on WatchOS")
 
         // mock unsuccessful response with unretriable URLError
         EmbraceHTTPMock.mock(
@@ -173,7 +211,7 @@ class EmbraceUploadOperationTests: XCTestCase {
         let expectation = XCTestExpectation()
 
         let operation = EmbraceUploadOperation(
-            urlSession: urlSession,
+            transport: transport,
             queue: queue,
             metadataOptions: testMetadataOptions,
             endpoint: TestConstants.url,
@@ -203,7 +241,7 @@ class EmbraceUploadOperationTests: XCTestCase {
         let expectation = XCTestExpectation()
 
         let operation = EmbraceUploadOperation(
-            urlSession: urlSession,
+            transport: transport,
             queue: queue,
             metadataOptions: testMetadataOptions,
             endpoint: TestConstants.url,
@@ -228,13 +266,13 @@ class EmbraceUploadOperationTests: XCTestCase {
 
     // Regression: cancel after success must not trigger completion twice.
     func test_completionFiresExactlyOnceWhenCancelledAfterSuccess() throws {
-        try XCTSkipIf(XCTestCase.isWatchOS(), "Unavailable on WatchOS")
         EmbraceHTTPMock.mock(url: TestConstants.url)
 
         let completionFired = XCTestExpectation(description: "completion fires once")
+        var completionCount = 0
 
         let operation = EmbraceUploadOperation(
-            urlSession: urlSession,
+            transport: transport,
             queue: queue,
             metadataOptions: testMetadataOptions,
             endpoint: TestConstants.url,
@@ -245,23 +283,20 @@ class EmbraceUploadOperationTests: XCTestCase {
             attemptCount: 0
         ) { result, _ in
             XCTAssertEqual(result, .success)
+            completionCount += 1
             completionFired.fulfill()
         }
 
         operation.start()
         wait(for: [completionFired], timeout: .defaultTimeout)
 
-        // Cancelling after completion must not re-fire completion.
+        // Cancelling after completion must not re-fire completion. `cancel()` fires it synchronously
+        // when it fires at all, so the count is final once it returns.
         operation.cancel()
-
-        // Give any erroneous async re-fire a chance to land before the test ends.
-        let noSecondFire = XCTestExpectation(description: "no second completion")
-        noSecondFire.isInverted = true
-        wait(for: [noSecondFire], timeout: 0.1)
+        XCTAssertEqual(completionCount, 1)
     }
 
     func test_onExecuting_whenReceivingNonRetryableError_shouldntRetry() throws {
-        try XCTSkipIf(XCTestCase.isWatchOS(), "Unavailable on WatchOS")
 
         // mock error response with a non-retriable URLError (.badURL)
         EmbraceHTTPMock.mock(
@@ -279,7 +314,7 @@ class EmbraceUploadOperationTests: XCTestCase {
         let expectation = XCTestExpectation()
 
         let operation = EmbraceUploadOperation(
-            urlSession: urlSession,
+            transport: transport,
             queue: queue,
             metadataOptions: testMetadataOptions,
             endpoint: TestConstants.url,
@@ -303,7 +338,6 @@ class EmbraceUploadOperationTests: XCTestCase {
     }
 
     func test_onExecuting_whenServerIsDown_shouldReturnARetriableFailure() throws {
-        try XCTSkipIf(XCTestCase.isWatchOS(), "Unavailable on WatchOS")
 
         // mock error response
         EmbraceHTTPMock.mock(url: TestConstants.url, errorCode: 500)
@@ -312,7 +346,7 @@ class EmbraceUploadOperationTests: XCTestCase {
         let expectation = XCTestExpectation()
 
         let operation = EmbraceUploadOperation(
-            urlSession: urlSession,
+            transport: transport,
             queue: queue,
             metadataOptions: testMetadataOptions,
             endpoint: TestConstants.url,
@@ -335,7 +369,6 @@ class EmbraceUploadOperationTests: XCTestCase {
     }
 
     func test_onReceivingServerIssuesStatusCode_shouldRetryRequestTheAmountOfRetryCounts() throws {
-        try XCTSkipIf(XCTestCase.isWatchOS(), "Unavailable on WatchOS")
 
         // mock error response
         let serverSideErrorStatusCode = try XCTUnwrap((500...599).map { $0 }.randomElement())
@@ -351,7 +384,7 @@ class EmbraceUploadOperationTests: XCTestCase {
         let expectation = XCTestExpectation()
 
         let operation = EmbraceUploadOperation(
-            urlSession: urlSession,
+            transport: transport,
             queue: queue,
             metadataOptions: testMetadataOptions,
             endpoint: TestConstants.url,
@@ -390,7 +423,6 @@ class EmbraceUploadOperationTests: XCTestCase {
     }
 
     func test_onReceivingTooManyRequestsStatusCode_shouldRetryRequestTheAmountOfRetryCounts() throws {
-        try XCTSkipIf(XCTestCase.isWatchOS(), "Unavailable on WatchOS")
 
         // mock error response
         EmbraceHTTPMock.mock(
@@ -405,7 +437,7 @@ class EmbraceUploadOperationTests: XCTestCase {
         let expectation = XCTestExpectation()
 
         let operation = EmbraceUploadOperation(
-            urlSession: urlSession,
+            transport: transport,
             queue: queue,
             metadataOptions: testMetadataOptions,
             endpoint: TestConstants.url,
@@ -444,7 +476,6 @@ class EmbraceUploadOperationTests: XCTestCase {
     }
 
     func test_onErrorWithRetryAfterHeader_shouldAppendToTheActualRetryDelay() throws {
-        try XCTSkipIf(XCTestCase.isWatchOS(), "Unavailable on WatchOS")
 
         let retryAfterDelay = 0.01
         // mock unsuccessful response with retry after header
@@ -460,7 +491,7 @@ class EmbraceUploadOperationTests: XCTestCase {
         let expectation = XCTestExpectation()
 
         let operation = EmbraceUploadOperation(
-            urlSession: urlSession,
+            transport: transport,
             queue: queue,
             metadataOptions: testMetadataOptions,
             endpoint: TestConstants.url,
@@ -480,7 +511,7 @@ class EmbraceUploadOperationTests: XCTestCase {
 
         operation.start()
 
-        wait(for: [expectation], timeout: .shortTimeout + Double(retryAfterDelay))
+        wait(for: [expectation], timeout: .defaultTimeout)
 
         // then the request should have the correct headers
         guard let request = EmbraceHTTPMock.requestsForUrl(TestConstants.url).last else {
@@ -494,5 +525,35 @@ class EmbraceUploadOperationTests: XCTestCase {
         }
 
         XCTAssertEqual(headers["x-emb-retry-count"], "1")
+    }
+
+    func test_getSuggestedDelay_parsesRetryAfterHeader() throws {
+        // given an upload operation
+        let operation = EmbraceUploadOperation(
+            transport: transport,
+            queue: queue,
+            metadataOptions: testMetadataOptions,
+            endpoint: TestConstants.url,
+            identifier: "id",
+            data: Data(),
+            retryCount: 0,
+            exponentialBackoffBehavior: .withNoDelay(),
+            attemptCount: 0
+        ) { _, _ in }
+
+        func response(_ headers: [String: String]) -> HTTPURLResponse {
+            HTTPURLResponse(url: TestConstants.url, statusCode: 429, httpVersion: nil, headerFields: headers)!
+        }
+
+        // a valid integer header is honored
+        XCTAssertEqual(operation.getSuggestedDelay(fromResponse: response(["Retry-After": "5"])), 5)
+        // a fractional value is not an Int, so it falls back to 0 (documents the current contract)
+        XCTAssertEqual(operation.getSuggestedDelay(fromResponse: response(["Retry-After": "0.01"])), 0)
+        // a non-numeric value falls back to 0
+        XCTAssertEqual(operation.getSuggestedDelay(fromResponse: response(["Retry-After": "soon"])), 0)
+        // a missing header falls back to 0
+        XCTAssertEqual(operation.getSuggestedDelay(fromResponse: response([:])), 0)
+        // a nil / non-HTTP response falls back to 0
+        XCTAssertEqual(operation.getSuggestedDelay(fromResponse: nil), 0)
     }
 }

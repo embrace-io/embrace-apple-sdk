@@ -2,26 +2,24 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCaptureService
+import EmbraceCommonInternal
+import EmbraceSemantics
 import Foundation
-import OpenTelemetryApi
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCaptureService
-    import EmbraceCommonInternal
-    import EmbraceOTelInternal
-    import EmbraceSemantics
-#endif
 
 /// Service that generates OpenTelemetry spans when the phone is running in low power mode.
-@objc(EMBLowPowerModeCaptureService)
-public class LowPowerModeCaptureService: CaptureService {
+public final class LowPowerModeCaptureService: CaptureService {
+    /// Provider used to read the device's Low Power Mode state.
     public let provider: PowerModeProvider
 
     private let wasLowPowerModeEnabled = EmbraceAtomic(false)
-    internal let _currentSpan = EmbraceMutex<Span?>(nil)
-    internal var currentSpan: Span? {
+    internal let _currentSpan = EmbraceMutex<EmbraceSpan?>(nil)
+    internal var currentSpan: EmbraceSpan? {
         _currentSpan.withLock { $0 }
     }
+
+    /// Creates a new `LowPowerModeCaptureService` with the given provider.
+    /// - Parameter provider: Provider used to read the device's Low Power Mode state.
     public init(provider: PowerModeProvider = DefaultPowerModeProvider()) {
         self.provider = provider
     }
@@ -70,8 +68,10 @@ public class LowPowerModeCaptureService: CaptureService {
 
         let reason = wasManuallyFetched ? SpanSemantics.LowPower.systemQuery : SpanSemantics.LowPower.systemNotification
 
+        // create the span before taking the lock, since creating it calls the span processors' `onStart` inline.
+        // if another span was stored while this one was starting, end it after releasing the lock so it isn't left open.
         guard
-            let builder = buildSpan(
+            let span = createSpan(
                 name: SpanSemantics.LowPower.name,
                 type: .lowPower,
                 attributes: [SpanSemantics.LowPower.keyStartReason: reason]
@@ -81,15 +81,15 @@ public class LowPowerModeCaptureService: CaptureService {
             return
         }
 
-        _currentSpan.withLock {
-            $0 = builder.startSpan()
+        let previous = _currentSpan.withLock {
+            let previous = $0
+            $0 = span
+            return previous
         }
+        previous?.end()
     }
 
     func endSpan() {
-        _currentSpan.withLock {
-            $0?.end()
-            $0 = nil
-        }
+        _currentSpan.takeValue()?.end()
     }
 }

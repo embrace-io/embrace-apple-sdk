@@ -2,15 +2,12 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCaptureService
+import EmbraceCommonInternal
+import EmbraceConfiguration
+import EmbraceObjCUtilsInternal
+import EmbraceSemantics
 import Foundation
-import OpenTelemetryApi
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCaptureService
-    import EmbraceCommonInternal
-    import EmbraceObjCUtilsInternal
-    import EmbraceConfiguration
-#endif
 
 typealias URLSessionCompletion = (Data?, URLResponse?, Error?) -> Void
 typealias DownloadTaskCompletion = (URL?, URLResponse?, Error?) -> Void
@@ -22,41 +19,29 @@ protocol URLSessionSwizzler: Swizzlable {
 class EmbraceDummyURLSessionDelegate: NSObject, URLSessionDelegate {}
 
 /// Service that generates OpenTelemetry spans for network requests that use `URLSession`.
-@objc(EMBURLSessionCaptureService)
 public final class URLSessionCaptureService: CaptureService, URLSessionTaskHandlerDataSource {
 
+    /// The options used to configure this service.
     public let options: URLSessionCaptureService.Options
     private let lock: NSLocking
     private let swizzlerProvider: URLSessionSwizzlerProvider
     private(set) var swizzlers: [any URLSessionSwizzler] = []
     private var handler: URLSessionTaskHandler?
 
-    @objc public convenience init(options: URLSessionCaptureService.Options) {
-        self.init(options: options, lock: NSLock(), swizzlerProvider: DefaultURLSessionSwizzlerProvider())
-    }
-
-    public convenience override init() {
-        self.init(lock: NSLock(), swizzlerProvider: DefaultURLSessionSwizzlerProvider())
+    /// Creates a new `URLSessionCaptureService` with the given options.
+    /// - Parameter options: The options used to configure the service.
+    public convenience init(options: URLSessionCaptureService.Options = URLSessionCaptureService.Options()) {
+        self.init(options: options, lock: NSLock())
     }
 
     init(
         options: URLSessionCaptureService.Options = URLSessionCaptureService.Options(),
         lock: NSLocking,
-        swizzlerProvider: URLSessionSwizzlerProvider
+        swizzlerProvider: URLSessionSwizzlerProvider = DefaultURLSessionSwizzlerProvider()
     ) {
         self.options = options
         self.lock = lock
         self.swizzlerProvider = swizzlerProvider
-    }
-
-    public static let EMBUseLegacyURLSessionProxyKey = "EMBUseLegacyURLSessionProxy"
-
-    public override func onConfigUpdated(_ config: any EmbraceConfigurable) {
-        // This key is used in EMBURLSessionDelegateProtocol.m in order to decide
-        // which url session proxy class to use. Depending on the situation,
-        // the change itself in the proxy will take place on the next restart
-        // since we don't want to have new and legacy proxies wunning at the same time.
-        UserDefaults.standard.set(config.useLegacyUrlSessionProxy, forKey: Self.EMBUseLegacyURLSessionProxyKey)
     }
 
     public override func onInstall() {
@@ -108,6 +93,19 @@ public final class URLSessionCaptureService: CaptureService, URLSessionTaskHandl
         return options.requestsDataSource
     }
 
+    var networkSpanParent: NetworkSpanParentProvider? {
+        return Embrace.client?.networkSpanParentController
+    }
+
+    var spanParentSlowCallThreshold: TimeInterval {
+        return Embrace.client?.config.networkSpanParentProviderSlowThreshold
+            ?? SlowCallbackSemantics.defaultNetworkSpanParentProviderThreshold
+    }
+
+    func recordSlowSpanParentCall(duration: TimeInterval) {
+        Embrace.client?.slowCallbacks.recordSlowCall(.networkSpanParentProvider, duration: duration)
+    }
+
     var ignoredURLs: [String] {
         return options.ignoredURLs
     }
@@ -126,8 +124,6 @@ public final class URLSessionCaptureService: CaptureService, URLSessionTaskHandl
         state.load()
     }
 }
-
-// swiftlint:disable line_length
 
 struct URLSessionInitWithDelegateSwizzler: URLSessionSwizzler {
     typealias ImplementationType =
@@ -160,8 +156,8 @@ struct URLSessionInitWithDelegateSwizzler: URLSessionSwizzler {
                 }
 
                 // Add protection against re-proxying our own proxy
-                guard !(proxiedDelegate is EMBURLSessionDelegateProxy) else {
-                    if let newDelegate = proxiedDelegate as? EMBURLSessionDelegateProxy,
+                guard !(proxiedDelegate is EMBURLSessionDelegateProxyType) else {
+                    if let newDelegate = proxiedDelegate as? EMBURLSessionDelegateProxyType,
                         let originalDelegate = newDelegate.originalDelegate as? URLSessionDelegate
                     {
                         return originalImplementation(urlSession, Self.selector, configuration, originalDelegate, queue)
@@ -230,7 +226,6 @@ struct SessionTaskResumeSwizzler: URLSessionSwizzler {
 
     var baseClass: AnyClass
     private let handler: URLSessionTaskHandler
-    private var originalDelegate: URLSessionTaskDelegate?
 
     init(handler: URLSessionTaskHandler, baseClass: AnyClass = URLSessionTask.self) {
         self.handler = handler
@@ -238,28 +233,24 @@ struct SessionTaskResumeSwizzler: URLSessionSwizzler {
     }
 
     func install() throws {
-        if #available(iOS 15.0, tvOS 15.0, macOS 12, watchOS 8, *) {
-            try swizzleInstanceMethod { originalImplementation -> BlockImplementationType in
-                return { [weak handler = self.handler] task in
-                    let handled = handler?.create(task: task) ?? true
+        try swizzleInstanceMethod { originalImplementation -> BlockImplementationType in
+            return { [weak handler = self.handler] task in
+                let handled = handler?.create(task: task) ?? true
 
-                    // setting task delegate on background tasks is not supported and throws an exception.
-                    if !task.isBackgroundTask {
-                        // if the task was handled by this swizzler
-                        // by the time resume was called it probably means
-                        // it was an async/await task
-                        // we set a proxy delegate to get a callback when the task finishes
-                        if handled, let handler = handler, task.state == .suspended {
-                            let originalDelegate = task.delegate
-                            task.delegate = EmbraceMakeURLSessionDelegateProxy(originalDelegate, handler)
-                        }
+                // setting task delegate on background tasks is not supported and throws an exception.
+                if !task.isBackgroundTask {
+                    // if the task was handled by this swizzler
+                    // by the time resume was called it probably means
+                    // it was an async/await task
+                    // we set a proxy delegate to get a callback when the task finishes
+                    if handled, let handler = handler, task.state == .suspended {
+                        let originalDelegate = task.delegate
+                        task.delegate = EmbraceMakeURLSessionDelegateProxy(originalDelegate, handler)
                     }
-                    // call original
-                    originalImplementation(task, Self.selector)
                 }
+                // call original
+                originalImplementation(task, Self.selector)
             }
-        } else {
-            // only supported in ios 15+
         }
     }
 }
@@ -657,5 +648,3 @@ struct UploadTaskWithStreamedRequestSwizzler: URLSessionSwizzler {
         }
     }
 }
-
-// swiftlint:enable line_length

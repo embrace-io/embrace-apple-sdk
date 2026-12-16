@@ -2,8 +2,14 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceSemantics
+import Foundation
+
+/// Default `EmbraceConfigurable` implementation providing Embrace's built-in configuration values.
 public class DefaultConfig: EmbraceConfigurable {
     public var hangLimits: HangLimits = HangLimits()
+
+    public let experimentsLimits = ExperimentsLimits()
 
     public let isSDKEnabled: Bool = true
 
@@ -33,28 +39,33 @@ public class DefaultConfig: EmbraceConfigurable {
 
     public var isMetricKitInternalMetricsCaptureEnabled: Bool = false
 
-    public let spanEventsLimits = SpanEventsLimits()
+    public let spanEventTypeLimits = SpanEventTypeLimits()
 
-    public let logsLimits = LogsLimits()
+    public let logSeverityLimits = LogSeverityLimits()
 
     public let internalLogLimits = InternalLogLimits()
 
     public let networkPayloadCaptureRules = [NetworkPayloadCaptureRule]()
 
-    public let useLegacyUrlSessionProxy = false
-
     public let useNewStorageForSpanEvents = false
+
+    public let userSessionMaxDuration: TimeInterval = UserSessionSemantics.defaultMaxDurationSeconds
+
+    public let userSessionInactivityTimeout: TimeInterval = UserSessionSemantics.defaultInactivityTimeoutSeconds
 
     public let traceparentInjectionEnabled: Bool = false
 
-    public func update(completion: (Bool, (any Error)?) -> Void) {
-        completion(false, nil)
+    public let networkSpanParentProviderSlowThreshold: TimeInterval = SlowCallbackSemantics.defaultNetworkSpanParentProviderThreshold
+
+    public func update(completion: (Result<Bool, Error>) -> Void) {
+        completion(.success(false))
     }
 
     public init() {}
 }
 
 extension EmbraceConfigurable where Self == DefaultConfig {
+    /// A `DefaultConfig` instance exposed as an `EmbraceConfigurable`.
     public static var `default`: EmbraceConfigurable {
         return DefaultConfig()
     }

@@ -2,15 +2,11 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
 import Foundation
 
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-#endif
-
 /// Special `CrashReporter` implementation that captures crash data from Crashlytics reports.
-@objc(EMBCrashlyticsReporter)
-public final class CrashlyticsReporter: NSObject, CrashReporter {
+package final class CrashlyticsReporter: CrashReporter {
 
     static let providerIdentifier = "crashlytics"
 
@@ -24,7 +20,7 @@ public final class CrashlyticsReporter: NSObject, CrashReporter {
         }
     }
 
-    @objc public convenience override init() {
+    public convenience init() {
         self.init(
             options: Options(
                 domain: "crashlyticsreports-pa.googleapis.com",
@@ -46,9 +42,8 @@ public final class CrashlyticsReporter: NSObject, CrashReporter {
         nil
     }
 
-    /// We let Crashlytics handle MetricKit
     public var disableMetricKitReports: Bool {
-        true
+        false
     }
 
     /// Block called when there's a new report to upload

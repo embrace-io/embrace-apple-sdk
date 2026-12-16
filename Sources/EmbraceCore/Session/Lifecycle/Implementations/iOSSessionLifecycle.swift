@@ -3,10 +3,8 @@
 //
 
 #if os(iOS) || os(tvOS) || os(watchOS)
+    import EmbraceCommonInternal
     import Foundation
-    #if !EMBRACE_COCOAPOD_BUILDING_SDK
-        import EmbraceCommonInternal
-    #endif
     #if os(watchOS)
         import WatchKit
     #else
@@ -16,13 +14,17 @@
     // ignoring linting rule to have a lowercase letter first on the class name
     // since we want to use 'iOS'...
 
-    // swiftlint:disable type_name
     final class iOSSessionLifecycle: SessionLifecycle {
-        // swiftlint:enable type_name
 
         var active: Bool = false
         weak var controller: SessionControllable?
         var currentState: SessionState = .background
+
+        private weak var appStateObserver: AppStateObserver?
+
+        func setAppStateObserver(_ observer: AppStateObserver?) {
+            appStateObserver = observer
+        }
         let launchGracePeriod: TimeInterval
 
         init(controller: SessionControllable, launchGracePeriod: TimeInterval = 5.0) {
@@ -80,28 +82,26 @@
 
         private func listenForUIApplication() {
             #if os(watchOS)
-                if #available(watchOS 7.0, *) {
-                    NotificationCenter.default.addObserver(
-                        self,
-                        selector: #selector(appDidBecomeActive),
-                        name: WKExtension.applicationDidBecomeActiveNotification,
-                        object: nil
-                    )
+                NotificationCenter.default.addObserver(
+                    self,
+                    selector: #selector(appDidBecomeActive),
+                    name: WKExtension.applicationDidBecomeActiveNotification,
+                    object: nil
+                )
 
-                    NotificationCenter.default.addObserver(
-                        self,
-                        selector: #selector(appDidEnterBackground),
-                        name: WKExtension.applicationDidEnterBackgroundNotification,
-                        object: nil
-                    )
+                NotificationCenter.default.addObserver(
+                    self,
+                    selector: #selector(appDidEnterBackground),
+                    name: WKExtension.applicationDidEnterBackgroundNotification,
+                    object: nil
+                )
 
-                    NotificationCenter.default.addObserver(
-                        self,
-                        selector: #selector(appWillTerminate),
-                        name: WKExtension.applicationWillResignActiveNotification,
-                        object: nil
-                    )
-                }
+                NotificationCenter.default.addObserver(
+                    self,
+                    selector: #selector(appWillTerminate),
+                    name: WKExtension.applicationWillResignActiveNotification,
+                    object: nil
+                )
             #else
                 NotificationCenter.default.addObserver(
                     self,
@@ -128,7 +128,14 @@
 
         /// Application state is now in foreground
         @objc func appDidBecomeActive() {
+            let now = Date()
             currentState = .foreground
+
+            // Deferred so it lands after the session work below, in the new part when one starts, and
+            // still runs on every early return: each of those is a foreground too.
+            defer {
+                appStateObserver?.appDidForeground(at: now)
+            }
 
             guard let controller = controller,
                 active
@@ -136,11 +143,9 @@
                 return
             }
 
-            if let currentSession = controller.currentSession,
-                let currentState = SessionState(rawValue: currentSession.state)
-            {
+            if let currentSession = controller.currentSession {
 
-                if currentState == .foreground {
+                if currentSession.state == .foreground {
                     // if current session is already foreground, do nothing
                     return
                 }
@@ -167,7 +172,14 @@
 
         /// Application state is now in the background
         @objc func appDidEnterBackground() {
+            let now = Date()
             currentState = .background
+
+            // Called *before* the session work below, which is the whole point of this seam: the
+            // outgoing part is still open here, so an observer can still record into it. Anything
+            // downstream — the notifications `SessionController` posts, `onSessionWillEnd` — runs
+            // after the part's spans have already been closed.
+            appStateObserver?.appWillBackground(at: now)
 
             guard let controller = controller,
                 active
@@ -177,7 +189,7 @@
 
             // if current session is already background, do nothing
             if let currentSession = controller.currentSession,
-                SessionState(rawValue: currentSession.state) == SessionState.background
+                currentSession.state == .background
             {
                 return
             }

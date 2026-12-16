@@ -2,14 +2,12 @@
 //  Copyright © 2025 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceSemantics
 import Foundation
 
 #if canImport(MetricKit)
     import MetricKit
-#endif
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
 #endif
 
 @objc class MetricKitHandler: NSObject, MetricKitPayloadProvider {
@@ -30,7 +28,7 @@ import Foundation
     }
 
     private let _lastSession = EmbraceMutex<EmbraceSession?>(nil)
-    public var lastSession: EmbraceSession? {
+    var lastSession: EmbraceSession? {
         get { _lastSession.safeValue }
         set { _lastSession.safeValue = newValue }
     }
@@ -60,7 +58,7 @@ import Foundation
 
             #if DEBUG
                 // Remove this when we know stuff works
-                if #available(iOS 16.0, tvOS 16.0, watchOS 9.0, *) {
+                if #available(iOS 16.0, tvOS 16.0, *) {
                     let uuid = UUID().uuidString
                     let url: URL = .documentsDirectory.appendingPathComponent("\(uuid)_em.json")
                     try? data.write(to: url)
@@ -72,8 +70,8 @@ import Foundation
     }
 
     func handlePayload(_ payload: MetricKitDiagnosticPayload) {
-        // check if the payload should be linked to the latest session
-        var sessionId: EmbraceIdentifier?
+        // check if the payload should be linked to the latest session part
+        var linkedSession: EmbraceSession?
 
         if let session = _lastSession.safeValue {
             let payloadStart = payload.startTime.timeIntervalSince1970
@@ -84,12 +82,12 @@ import Foundation
             let endDiff = abs(payloadEnd - sessionEnd)
 
             if startDiff <= sessionLinkGracePeriod || endDiff <= sessionLinkGracePeriod {
-                sessionId = session.id
+                linkedSession = session
             }
         }
 
         for crash in payload.crashes {
-            sendCrash(payload: crash.data, signal: crash.signal, sessionId: sessionId)
+            sendCrash(payload: crash.data, signal: crash.signal, session: linkedSession)
         }
 
         for hang in payload.hangs {
@@ -115,9 +113,9 @@ import Foundation
         }
     }
 
-    func sendCrash(payload: Data, signal: Int, sessionId: EmbraceIdentifier?) {
+    func sendCrash(payload: Data, signal: Int, session: EmbraceSession?) {
         for listener in crashListeners {
-            listener.didReceive(payload: payload, signal: signal, sessionId: sessionId)
+            listener.didReceive(payload: payload, signal: signal, session: session)
         }
     }
 
@@ -141,7 +139,7 @@ import Foundation
 
                 #if DEBUG
                     // Remove this when we know stuff works
-                    if #available(iOS 16.0, tvOS 16.0, watchOS 9.0, *) {
+                    if #available(iOS 16.0, tvOS 16.0, *) {
                         let uuid = UUID().uuidString
                         let url: URL = .documentsDirectory.appendingPathComponent("\(uuid)_mx.json")
                         try? payload.jsonRepresentation().write(to: url)
@@ -152,7 +150,6 @@ import Foundation
             }
         }
 
-        @available(iOS 14.0, *)
         func didReceive(_ payloads: [MXDiagnosticPayload]) {
             for payload in payloads {
                 handlePayload(MetricKitDiagnosticPayload(payload: payload))
@@ -176,7 +173,6 @@ class MetricKitDiagnosticPayload {
     }
 
     #if canImport(MetricKit) && !os(tvOS)
-        @available(iOS 14.0, *)
         init(payload: MXDiagnosticPayload) {
             self.startTime = payload.timeStampBegin
             self.endTime = payload.timeStampEnd

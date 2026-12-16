@@ -2,13 +2,10 @@
 //  Copyright © 2025 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCaptureService
+import EmbraceCommonInternal
+import EmbraceSemantics
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCaptureService
-    import EmbraceCommonInternal
-    import EmbraceSemantics
-#endif
 
 class MetricKitHangCaptureService: CaptureService, MetricKitHangPayloadListener {
 
@@ -46,7 +43,7 @@ class MetricKitHangCaptureService: CaptureService, MetricKitHangPayloadListener 
         let attributes =
             attributesBuilder
             .addLogType(.hang)
-            .addApplicationState(SessionState.unknown.rawValue)
+            .addApplicationState(SessionState.unknown)
             .addHangReportProperties(
                 id: UUID().withoutHyphen,
                 provider: LogSemantics.Hang.metrickitProvider,
@@ -56,7 +53,7 @@ class MetricKitHangCaptureService: CaptureService, MetricKitHangPayloadListener 
             )
             .build()
 
-        otel?.log(
+        try? otel?.internalLog(
             "",
             severity: .warn,
             type: .hang,

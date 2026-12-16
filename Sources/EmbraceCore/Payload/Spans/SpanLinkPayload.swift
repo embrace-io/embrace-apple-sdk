@@ -2,9 +2,7 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceOTelInternal
-#endif
+import EmbraceSemantics
 
 struct SpanLinkPayload: Encodable {
     let traceId: String
@@ -17,10 +15,13 @@ struct SpanLinkPayload: Encodable {
         case attributes
     }
 
-    init(from link: SpanLink) {
-        self.traceId = link.context.traceId.hexString
-        self.spanId = link.context.spanId.hexString
-        self.attributes = PayloadUtils.convertSpanAttributes(link.attributes)
+    init(from link: EmbraceSpanLink) {
+        self.traceId = link.context.traceId
+        self.spanId = link.context.spanId
+
+        self.attributes = link.attributes.map { entry in
+            Attribute(key: entry.key, value: String(describing: entry.value))
+        }
     }
 
     func encode(to encoder: Encoder) throws {
@@ -32,7 +33,7 @@ struct SpanLinkPayload: Encodable {
 }
 
 extension SpanLinkPayload: Equatable {
-    public static func == (lhs: SpanLinkPayload, rhs: SpanLinkPayload) -> Bool {
+    static func == (lhs: SpanLinkPayload, rhs: SpanLinkPayload) -> Bool {
         return
             lhs.traceId == rhs.traceId && lhs.spanId == rhs.spanId
     }

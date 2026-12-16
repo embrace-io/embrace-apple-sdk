@@ -2,44 +2,28 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceConfigInternal
+import EmbraceConfiguration
+import EmbraceObjCUtilsInternal
+import EmbraceSemantics
+import EmbraceStorageInternal
+import EmbraceUploadInternal
 import Foundation
 import os
 
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceStorageInternal
-    import EmbraceUploadInternal
-    import EmbraceCommonInternal
-    import EmbraceSemantics
-    import EmbraceConfigInternal
-    import EmbraceOTelInternal
-    import EmbraceConfiguration
-    import EmbraceObjCUtilsInternal
-#endif
-
-protocol LogControllable: LogBatcherDelegate {
-    func uploadAllPersistedLogs(_ completion: (() -> Void)?)
-    func createLog(
-        _ message: String,
-        severity: LogSeverity,
-        type: LogType,
-        timestamp: Date,
-        attachment: Data?,
-        attachmentId: String?,
-        attachmentUrl: URL?,
-        attributes: [String: String],
-        stackTraceBehavior: StackTraceBehavior,
-        queue: DispatchQueue
-    )
-}
-
-class LogController: LogControllable {
-    private(set) weak var sessionController: SessionControllable?
-    private weak var storage: Storage?
-    private weak var upload: EmbraceLogUploader?
+class LogController: LogBatcherDelegate {
+    weak var storage: Storage?
+    weak var upload: EmbraceLogUploader?
+    weak var sessionController: SessionControllable?
+    let batcher: LogBatcher
+    let queue: DispatchQueue
 
     weak var sdkStateProvider: EmbraceSDKStateProvider?
+    weak var experiments: ExperimentsHandler?
+    weak var privateLogger: EmbracePrivateLogger?
 
-    var otel: EmbraceOTelBridge = EmbraceOTel()  // var so we can inject a mock for testing
+    weak var stateController: StateController?
 
     /// This will probably be injected eventually.
     /// For consistency, I created a constant
@@ -50,27 +34,47 @@ class LogController: LogControllable {
     /// Can be overridden in tests to use a fixed value.
     var maxLogsPerBatchProvider: () -> Int = { LogController.adaptiveMaxLogsPerBatch() }
 
-    struct MutableState {
-        var limits: LogsLimits = LogsLimits()
-    }
-    private let state = EmbraceMutex(MutableState())
-
-    var limits: LogsLimits {
-        get { state.withLock { $0.limits } }
-        set { state.withLock { $0.limits = newValue } }
+    private struct Constants {
+        static let attachmentLimit: Int = 5
+        static let attachmentSizeLimit: Int = 1_048_576  // 1 MiB
     }
 
-    static let attachmentLimit: Int = 5
-    static let attachmentSizeLimit: Int = 1_048_576  // 1 MiB
+    /// Serial queue used to chain the uploads of the logs persisted by previous processes.
+    private let unsentLogsQueue: DispatchableQueue
 
     init(
         storage: Storage?,
         upload: EmbraceLogUploader?,
-        controller: SessionControllable
+        sessionController: SessionControllable,
+        batcher: LogBatcher = DefaultLogBatcher(),
+        queue: DispatchQueue,
+        unsentLogsQueue: DispatchableQueue = .with(label: "io.embrace.logs.unsent", qos: .utility)
     ) {
         self.storage = storage
         self.upload = upload
-        self.sessionController = controller
+        self.sessionController = sessionController
+        self.batcher = batcher
+        self.queue = queue
+        self.unsentLogsQueue = unsentLogsQueue
+
+        self.batcher.delegate = self
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(onSessionEnd(notification:)),
+            name: Notification.Name.embraceSessionPartWillEnd,
+            object: nil
+        )
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    @objc func onSessionEnd(notification: Notification) {
+        // The notification is delivered asynchronously, so the session controller may already be on
+        // another session (or none) by now. Use the ending session carried by the notification instead.
+        batcher.forceEndCurrentBatch(endingSession: notification.object as? EmbraceSession)
     }
 
     func uploadAllPersistedLogs(_ completion: (() -> Void)? = nil) {
@@ -79,7 +83,7 @@ class LogController: LogControllable {
             return
         }
 
-        let logs: [EmbraceLog] = storage.fetchAll(excludingProcessIdentifier: ProcessIdentifier.current)
+        let logs: [EmbraceLog] = storage.fetchAllLogs(excludingProcessIdentifier: ProcessIdentifier.current)
         if logs.isEmpty == false {
             let batchSize = maxLogsPerBatchProvider()
             send(batches: divideInBatches(logs, maxLogsPerBatch: batchSize)) {
@@ -90,17 +94,15 @@ class LogController: LogControllable {
         }
     }
 
-    public func createLog(
+    func createLog(
         _ message: String,
-        severity: LogSeverity,
-        type: LogType = .message,
+        severity: EmbraceLogSeverity,
+        type: EmbraceType = .message,
         timestamp: Date = Date(),
-        attachment: Data? = nil,
-        attachmentId: String? = nil,
-        attachmentUrl: URL? = nil,
-        attributes: [String: String] = [:],
-        stackTraceBehavior: StackTraceBehavior = .default,
-        queue: DispatchQueue
+        attachment: EmbraceLogAttachment? = nil,
+        attributes: EmbraceAttributes = [:],
+        stackTraceBehavior: EmbraceStackTraceBehavior = .default,
+        completion: ((EmbraceLog?) -> Void)? = nil
     ) {
 
         guard severity != .critical else {
@@ -109,6 +111,7 @@ class LogController: LogControllable {
         }
 
         guard let sessionController = sessionController else {
+            completion?(nil)
             return
         }
 
@@ -125,32 +128,35 @@ class LogController: LogControllable {
             .addLogType(type)
             .addApplicationState()
             .addSessionIdentifier()
+            .addExperiments(experiments?.encodedExperiments)
+            .addCurrentStates(stateController)
 
         // We want to ensure the backtrace is taken on this thread,
         // but added from the queue as to not use up possibly main thread resources.
         let addStacktraceBlock: ((_ builder: EmbraceLogAttributesBuilder) -> Void)?
         switch stackTraceBehavior {
-        case .default where severity == .warn || severity == .error:
-            if EmbraceBacktrace.isAvailable {
-                let backtrace = EmbraceBacktrace.backtrace(of: pthread_self(), threadIndex: 0)
-                addStacktraceBlock = { $0.addBacktrace(backtrace) }
-            } else {
-                let stacktrace = Thread.callStackSymbols
-                addStacktraceBlock = { $0.addStackTrace(stacktrace) }
-            }
-        case .main where severity == .warn || severity == .error:
-            if EmbraceBacktrace.isAvailable {
-                let backtrace = EmbraceBacktrace.backtrace(of: EmbraceGetMainThread(), threadIndex: 0)
+        case _ where !severity.allowsStackTrace:
+            addStacktraceBlock = nil
+        case .notIncluded:
+            addStacktraceBlock = nil
+        case .default where !severity.capturesStackTraceByDefault:
+            addStacktraceBlock = nil
+        case .default:
+            let backtrace = EmbraceBacktrace.backtrace(of: pthread_self(), threadIndex: 0)
+            addStacktraceBlock = { $0.addBacktrace(backtrace) }
+        case .main:
+            // A remote-thread capture comes back empty when it could not be taken (e.g. another
+            // stack walk was in flight), so an empty capture attaches no stack at all.
+            let backtrace = EmbraceBacktrace.backtrace(of: EmbraceGetMainThread(), threadIndex: 0)
+            if backtrace.hasFrames {
                 addStacktraceBlock = { $0.addBacktrace(backtrace) }
             } else {
                 addStacktraceBlock = nil
-                Embrace.logger.warning("stackTraceBehavior .main is unavailable without EmbraceBacktrace")
+                Embrace.logger.debug("stackTraceBehavior .main capture returned no frames; log sent without a stack")
             }
-        case .custom(let customStackTrace) where severity == .warn || severity == .error:
+        case .custom(let customStackTrace):
             let stackTrace = customStackTrace.frames
             addStacktraceBlock = { $0.addStackTrace(stackTrace) }
-        default:
-            addStacktraceBlock = nil
         }
 
         // Now we can jump to the queue and process everything.
@@ -166,61 +172,92 @@ class LogController: LogControllable {
                 .build()
 
             // handle attachment data
-            if let attachment = attachment {
+            if let attachment {
 
-                let id = UUID().withoutHyphen
-                finalAttributes[LogSemantics.keyAttachmentId] = id
+                // embrace hosted data
+                if let data = attachment.data {
+                    finalAttributes[LogSemantics.keyAttachmentId] = attachment.id
 
-                let size = attachment.count
-                finalAttributes[LogSemantics.keyAttachmentSize] = String(size)
+                    let size = data.count
+                    finalAttributes[LogSemantics.keyAttachmentSize] = String(size)
 
-                // check attachment count limit
-                if sessionController.attachmentCount >= Self.attachmentLimit {
-                    finalAttributes[LogSemantics.keyAttachmentErrorCode] = LogSemantics.attachmentLimitReached
+                    // check attachment count limit
+                    if sessionController.attachmentCount >= Constants.attachmentLimit {
+                        finalAttributes[LogSemantics.keyAttachmentErrorCode] = LogSemantics.attachmentLimitReached
 
-                    // check attachment size limit
-                } else if size > Self.attachmentSizeLimit {
-                    finalAttributes[LogSemantics.keyAttachmentErrorCode] = LogSemantics.attachmentTooLarge
+                        // check attachment size limit
+                    } else if size > Constants.attachmentSizeLimit {
+                        finalAttributes[LogSemantics.keyAttachmentErrorCode] = LogSemantics.attachmentTooLarge
+                    }
+
+                    // upload attachment
+                    else {
+                        upload?.uploadAttachment(id: attachment.id, data: data, completion: nil)
+                    }
+
+                    sessionController.increaseAttachmentCount()
                 }
 
-                // upload attachment
-                else {
-                    upload?.uploadAttachment(id: id, data: attachment, completion: nil)
+                // pre-hosted attachment
+                else if let url = attachment.url {
+                    finalAttributes[LogSemantics.keyAttachmentId] = attachment.id
+                    finalAttributes[LogSemantics.keyAttachmentUrl] = url.absoluteString
                 }
-
-                sessionController.increaseAttachmentCount()
             }
 
-            // handle pre-uploaded attachment
-            else if let attachmentId = attachmentId,
-                let attachmentUrl = attachmentUrl
-            {
+            // create log
+            let log = DefaultEmbraceLog(
+                id: EmbraceIdentifier.random.stringValue,
+                severity: severity,
+                type: type,
+                timestamp: timestamp,
+                body: message,
+                attributes: finalAttributes,
+                sessionId: sessionController.currentSession?.id
+            )
 
-                finalAttributes[LogSemantics.keyAttachmentId] = attachmentId
-                finalAttributes[LogSemantics.keyAttachmentUrl] = attachmentUrl.absoluteString
-            }
+            addLog(log)
 
-            otel.log(message, severity: severity, timestamp: timestamp, attributes: finalAttributes)
+            completion?(log)
         }
+    }
+
+    func addLog(_ log: EmbraceLog) {
+        // save log
+        storage?.saveLog(log)
+
+        // add to batch
+        batcher.addLog(log)
     }
 }
 
 extension LogController {
-    func batchFinished(withLogs logs: [EmbraceLog], sessionId: EmbraceIdentifier?) {
-        guard sdkStateProvider?.isEnabled == true else {
+    func batchFinished(withLogs logs: [EmbraceLog], session: EmbraceSession?) {
+        guard sdkStateProvider?.isEnabled == true,
+            logs.isEmpty == false,
+            let session = session ?? sessionController?.currentSession
+        else {
             return
         }
 
         do {
-            // Use the provided session ID (passed at call time for session-boundary flushes)
-            // and fall back to the current session for normal mid-session batch rotations.
-            guard let resolvedSessionId = sessionId ?? sessionController?.currentSession?.id,
-                logs.isEmpty == false
-            else {
+            let resourcePayload = try createResourcePayload(
+                userSessionId: session.userSessionId,
+                processId: session.processId
+            )
+            let metadataPayload = try createMetadataPayload(
+                userSessionId: session.userSessionId,
+                processId: session.processId
+            )
+
+            // the backend drops payloads that are missing the required metadata,
+            // so we discard these logs instead of uploading them
+            guard resourcePayload.hasRequiredMetadata else {
+                Embrace.logger.warning("Dropped \(logs.count) logs due to missing metadata!")
+                storage?.remove(logs: logs)
                 return
             }
-            let resourcePayload = try createResourcePayload(sessionId: resolvedSessionId)
-            let metadataPayload = try createMetadataPayload(sessionId: resolvedSessionId)
+
             send(logs: logs, resourcePayload: resourcePayload, metadataPayload: metadataPayload, completion: {})
         } catch let exception {
             Error.couldntCreatePayload(reason: exception.localizedDescription).log()
@@ -229,58 +266,146 @@ extension LogController {
 }
 
 extension LogController {
+    /// A batch of persisted logs with the payloads it needs to be uploaded.
+    fileprivate struct PreparedLogsBatch {
+        let logs: [EmbraceLog]
+        let resourcePayload: ResourcePayload
+        let metadataPayload: MetadataPayload
+    }
+
+    /// Identifies the user session (or process, when the user session is unknown) a batch of logs belongs to.
+    fileprivate struct PayloadKey: Hashable {
+        let userSessionId: String?
+        let processId: String
+    }
+
+    /// Uploads the given batches one at a time, without blocking the calling thread.
+    ///
+    /// The resource and metadata payloads of every batch are built synchronously before this method returns,
+    /// so callers can safely clean up the stored metadata afterwards. The uploads themselves are chained
+    /// asynchronously, so a missing upload completion only stalls the remaining log uploads.
     fileprivate func send(batches: [LogsBatch], completion: (() -> Void)? = nil) {
         guard sdkStateProvider?.isEnabled == true, !batches.isEmpty else {
             completion?()
             return
         }
 
-        // Process batches sequentially so each compressed payload
-        // is released before the next one is allocated.
-        let semaphore = DispatchSemaphore(value: 0)
+        let preparedBatches = prepare(batches: batches)
+
+        unsentLogsQueue.async { [weak self] in
+            guard let self = self else {
+                completion?()
+                return
+            }
+
+            self.send(preparedBatches: preparedBatches, index: 0, completion: completion)
+        }
+    }
+
+    /// Builds the payloads for each batch, reusing them for batches that belong to the same user session or process.
+    ///
+    /// Batches missing the required metadata are dropped, and a single private log
+    /// is sent reporting the total amount of logs lost. This avoids
+    /// sending one private log per batch when many of them are dropped in a row.
+    fileprivate func prepare(batches: [LogsBatch]) -> [PreparedLogsBatch] {
+        var payloads: [PayloadKey: (resource: ResourcePayload, metadata: MetadataPayload)] = [:]
+        var preparedBatches: [PreparedLogsBatch] = []
+        var droppedLogCount = 0
 
         for batch in batches {
-            autoreleasepool {
-                guard !batch.logs.isEmpty, let processId = batch.logs[0].processId else {
-                    return
+            guard !batch.logs.isEmpty else {
+                continue
+            }
+
+            // Since we always end batches when a session part ends
+            // all the logs still in storage when the app starts should come
+            // from the last user session before the app closes.
+            //
+            // We grab the first valid user session id from the stored logs
+            // and assume all of them come from the same user session.
+            //
+            // If we can't find one, we use the processId instead
+            let processId = batch.logs[0].processId
+
+            // `LogSemantics.keySessionId` holds the user session id, not the session part id
+            var userSessionId: EmbraceIdentifier?
+            if let log = batch.logs.first(where: { $0.attributes[LogSemantics.keySessionId] != nil }) {
+                if let value = log.attributes[LogSemantics.keySessionId] as? String {
+                    userSessionId = EmbraceIdentifier(stringValue: value)
                 }
+            }
 
-                // Since we always end batches when a session ends
-                // all the logs still in storage when the app starts should come
-                // from the last session before the app closes.
-                //
-                // We grab the first valid sessionId from the stored logs
-                // and assume all of them come from the same session.
-                //
-                // If we can't find a sessionId, we use the processId instead
+            let key = PayloadKey(userSessionId: userSessionId?.stringValue, processId: processId.stringValue)
 
-                do {
-                    var sessionId: EmbraceIdentifier?
-                    if let log = batch.logs.first(where: { $0.attribute(forKey: LogSemantics.keySessionId) != nil }) {
-                        if let id = log.attribute(forKey: LogSemantics.keySessionId)?.valueRaw {
-                            sessionId = EmbraceIdentifier(stringValue: id)
-                        }
-                    }
-
-                    let resourcePayload = try createResourcePayload(sessionId: sessionId, processId: processId)
-                    let metadataPayload = try createMetadataPayload(sessionId: sessionId, processId: processId)
-
-                    send(
-                        logs: batch.logs,
-                        resourcePayload: resourcePayload,
-                        metadataPayload: metadataPayload,
-                        completion: { semaphore.signal() }
+            do {
+                let payload: (resource: ResourcePayload, metadata: MetadataPayload)
+                if let cached = payloads[key] {
+                    payload = cached
+                } else {
+                    payload = (
+                        resource: try createResourcePayload(userSessionId: userSessionId, processId: processId),
+                        metadata: try createMetadataPayload(userSessionId: userSessionId, processId: processId)
                     )
-
-                    semaphore.wait()
-
-                } catch let exception {
-                    Error.couldntCreatePayload(reason: exception.localizedDescription).log()
+                    payloads[key] = payload
                 }
+
+                // the backend drops payloads that are missing the required metadata,
+                // so we discard these logs instead of uploading them
+                guard payload.resource.hasRequiredMetadata else {
+                    droppedLogCount += batch.logs.count
+                    storage?.remove(logs: batch.logs)
+                    continue
+                }
+
+                preparedBatches.append(
+                    PreparedLogsBatch(
+                        logs: batch.logs,
+                        resourcePayload: payload.resource,
+                        metadataPayload: payload.metadata
+                    )
+                )
+            } catch let exception {
+                Error.couldntCreatePayload(reason: exception.localizedDescription).log()
             }
         }
 
-        completion?()
+        if droppedLogCount > 0 {
+            privateLogger?.sendPrivateLog("Logs dropped due to missing metadata: \(droppedLogCount)")
+        }
+
+        return preparedBatches
+    }
+
+    /// Uploads the batch at `index` and, once the upload module reports back, continues with the next one.
+    ///
+    /// Batches are processed sequentially so each compressed payload
+    /// is released before the next one is allocated.
+    /// Each step hops back to `unsentLogsQueue` so the payload encoding never runs on the upload module's queue,
+    /// and synchronous completions don't grow the stack.
+    fileprivate func send(preparedBatches: [PreparedLogsBatch], index: Int, completion: (() -> Void)?) {
+        guard index < preparedBatches.count else {
+            completion?()
+            return
+        }
+
+        autoreleasepool {
+            let batch = preparedBatches[index]
+            send(
+                logs: batch.logs,
+                resourcePayload: batch.resourcePayload,
+                metadataPayload: batch.metadataPayload,
+                completion: { [weak self] in
+                    guard let self = self else {
+                        completion?()
+                        return
+                    }
+
+                    self.unsentLogsQueue.async {
+                        self.send(preparedBatches: preparedBatches, index: index + 1, completion: completion)
+                    }
+                }
+            )
+        }
     }
 
     fileprivate func send(
@@ -360,14 +485,16 @@ extension LogController {
                 batch = LogsBatch(limits: .init(), logs: [log])
             }
         }
+
         if batch.batchState != .closed && !batch.logs.isEmpty {
             batches.append(batch)
         }
+
         return batches
     }
 
     fileprivate func createResourcePayload(
-        sessionId: EmbraceIdentifier?,
+        userSessionId: EmbraceIdentifier?,
         processId: EmbraceIdentifier = ProcessIdentifier.current
     ) throws -> ResourcePayload {
         guard let storage = storage else {
@@ -376,8 +503,8 @@ extension LogController {
 
         var resources: [EmbraceMetadata] = []
 
-        if let sessionId = sessionId {
-            resources = storage.fetchResourcesForSessionId(sessionId)
+        if let userSessionId = userSessionId {
+            resources = storage.fetchResources(userSessionId: userSessionId, processId: processId)
         } else {
             resources = storage.fetchResourcesForProcessId(processId)
         }
@@ -386,7 +513,7 @@ extension LogController {
     }
 
     fileprivate func createMetadataPayload(
-        sessionId: EmbraceIdentifier?,
+        userSessionId: EmbraceIdentifier?,
         processId: EmbraceIdentifier = ProcessIdentifier.current
     ) throws -> MetadataPayload {
         guard let storage = storage else {
@@ -395,9 +522,9 @@ extension LogController {
 
         var metadata: [EmbraceMetadata] = []
 
-        if let sessionId = sessionId {
-            let properties = storage.fetchCustomPropertiesForSessionId(sessionId)
-            let tags = storage.fetchPersonaTagsForSessionId(sessionId)
+        if let userSessionId = userSessionId {
+            let properties = storage.fetchCustomProperties(userSessionId: userSessionId, processId: processId)
+            let tags = storage.fetchPersonaTags(userSessionId: userSessionId, processId: processId)
             metadata.append(contentsOf: properties)
             metadata.append(contentsOf: tags)
         } else {
@@ -413,7 +540,7 @@ extension LogController {
             return ""
         }
 
-        let types = logs.compactMap { $0.attribute(forKey: LogSemantics.keyEmbraceType)?.valueRaw }
+        let types = logs.compactMap { $0.attributes[LogSemantics.keyEmbraceType] as? String }
         let set = Set(types)
         return set.joined(separator: ",")
     }
@@ -427,11 +554,11 @@ extension LogController {
         case couldntCreatePayload(reason: String)
         case couldntAccessBatches(reason: String)
 
-        public static var errorDomain: String {
+        static var errorDomain: String {
             return "Embrace"
         }
 
-        public var errorCode: Int {
+        var errorCode: Int {
             switch self {
             case .couldntAccessStorageModule:
                 -1
@@ -446,7 +573,7 @@ extension LogController {
             }
         }
 
-        public var errorDescription: String? {
+        var errorDescription: String? {
             switch self {
             case .couldntAccessStorageModule:
                 "Couldn't access to the storage layer"
@@ -461,12 +588,26 @@ extension LogController {
             }
         }
 
-        public var localizedDescription: String {
+        var localizedDescription: String {
             return self.errorDescription ?? "No Matching Error"
         }
 
         func log() {
             Embrace.logger.error(localizedDescription)
         }
+    }
+}
+
+extension EmbraceLogSeverity {
+    /// Whether a log of this severity can have a stack trace. When false, `stackTraceBehavior` is
+    /// ignored and no stack is captured.
+    var allowsStackTrace: Bool {
+        self == .warn || self == .error
+    }
+
+    /// Whether `.default` captures the calling thread's stack for this severity. Other severities
+    /// that allow a stack trace only get one from `.main` or `.custom`.
+    var capturesStackTraceByDefault: Bool {
+        self == .error
     }
 }

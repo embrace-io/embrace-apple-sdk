@@ -2,6 +2,7 @@
 //  Copyright © 2025 Embrace Mobile, Inc. All rights reserved.
 //
 import CoreData
+import EmbraceCommonInternal
 import Foundation
 
 #if canImport(UIKit)
@@ -9,9 +10,6 @@ import Foundation
 #endif
 #if os(watchOS)
     import WatchKit
-#endif
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
 #endif
 
 // The work tracker is meant to track core data work through a ref count.
@@ -49,12 +47,10 @@ internal class WorkTracker {
                 self?.didEnterBackground()
             }
         #elseif os(watchOS)
-            if #available(watchOS 7.0, *) {
-                self.observer = NotificationCenter.default.addObserver(
-                    forName: WKExtension.applicationDidEnterBackgroundNotification, object: nil, queue: nil
-                ) { [weak self] _ in
-                    self?.didEnterBackground()
-                }
+            self.observer = NotificationCenter.default.addObserver(
+                forName: WKExtension.applicationDidEnterBackgroundNotification, object: nil, queue: nil
+            ) { [weak self] _ in
+                self?.didEnterBackground()
             }
         #endif
     }

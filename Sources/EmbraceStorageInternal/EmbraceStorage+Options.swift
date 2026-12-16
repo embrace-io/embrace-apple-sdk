@@ -2,11 +2,9 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceSemantics
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-#endif
 
 extension EmbraceStorage {
 
@@ -19,7 +17,7 @@ extension EmbraceStorage {
         public let enableBackgroundTasks: Bool
 
         /// Dictionary containing the storage limits per span type
-        public var spanLimits: [SpanType: Int] = [:]
+        public var spanLimits: [EmbraceType: Int] = [:]
 
         /// Default storage limit for unspecified span type
         public var spanLimitDefault: Int = 1500
