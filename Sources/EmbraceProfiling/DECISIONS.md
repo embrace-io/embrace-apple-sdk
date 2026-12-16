@@ -4,8 +4,9 @@ This file records why the iOS profiling engine (`EmbraceProfiling` and the C lay
 `EmbraceProfilingSampler`) has the shape it has: the decisions made in the PR stack that built it
 (#538 stack walker, #555 ring buffer, #579 sampler, #652 file-backed persistence and recovery, #717
 watchOS test guard, #719 CocoaPods removal from the profiling targets, #906 CocoaPods removal from the
-whole SDK (merged in from `main`), #909 review fixes to the engine's start, stop, finalize and
-recovery paths, all landing on `karl/profiling-engine-api`, which is PR #718), including the answers to review questions that explain the code. Each entry says what was
+whole SDK (merged in from `main`), #909 these docs, all landing on `karl/profiling-engine-api`, which is PR #718, followed by
+review fixes to the engine's start, stop, finalize and recovery paths pushed directly to that branch
+in December 2026), including the answers to review questions that explain the code. Each entry says what was
 decided, why, what was rejected, and whether it still holds, and links the PR body or review comment
 it comes from. Where the code reversed or drifted from a decision, the entry says so; the commits that
 changed a decision are named by subject. [ARCHITECTURE.md](ARCHITECTURE.md) gives the overview of
@@ -113,7 +114,7 @@ and the default cap is 500; fnewberg pointed out Android sampling has one, and l
 it. The out-parameter is nullable so a caller that does not care need not declare a temporary.
 
 **Status.** In effect; supersedes the #538 "no marker" position. The flag was internal (persisted, dropped
-by the Swift API) until #909 exposed the `flags` byte. Source:
+by the Swift API) until the December 2026 review fixes exposed the `flags` byte. Source:
 [#538 r3158922211](https://github.com/embrace-io/embrace-apple-sdk/pull/538#discussion_r3158922211),
 [#538 r3162378284](https://github.com/embrace-io/embrace-apple-sdk/pull/538#discussion_r3162378284),
 [#652 r3526676265](https://github.com/embrace-io/embrace-apple-sdk/pull/652#discussion_r3526676265),
@@ -344,7 +345,7 @@ on write failure, `STARTING` to `FAULTED` on a state violation).
 poll, and if it failed (already stopping, faulted) the state is already observable, so a return value
 adds nothing. A state violation does not overwrite an existing, more specific fault reason.
 
-**Status.** In effect; the CAS ordering is SA-11. Since #909 `emb_sampler_stop` retries its CAS while the state it lost to is still
+**Status.** In effect; the CAS ordering is SA-11. Since the December 2026 review fixes `emb_sampler_stop` retries its CAS while the state it lost to is still
 `RUNNING` or `STARTING`: trying `RUNNING` then `STARTING` once each could miss a worker moving
 `STARTING -> RUNNING` between the two attempts and lose the stop, and the engine now stops a session
 right after starting it (EN-2). Source: [#579 body](https://github.com/embrace-io/embrace-apple-sdk/pull/579),
@@ -430,7 +431,7 @@ struct size, not `memcmp`.
 see EN-2) tell a fresh session apart from one that was already there. `STARTING` is not compared
 because its owner may still be writing `g_config` and `g_buffer`, which are plain stores.
 
-**Status.** In effect (the `memcmp` in the thread was replaced). Until #909 the idempotent call returned
+**Status.** In effect (the `memcmp` in the thread was replaced). Until the December 2026 review fixes the idempotent call returned
 `OK` and `STARTING` returned `BUSY`. The failure results are split by cause (SA-13). Source:
 [#579 r3179068877](https://github.com/embrace-io/embrace-apple-sdk/pull/579#discussion_r3179068877),
 [#579 r3189106860](https://github.com/embrace-io/embrace-apple-sdk/pull/579#discussion_r3189106860).
@@ -587,7 +588,7 @@ out, instead of blocking.
 
 **Alternatives.** Copilot suggested mapping the C `start` result directly when the sampler is active;
 the code always calls `emb_sampler_start` and maps its result. An `is_active` snapshot taken under the
-gate only chooses whether to keep the current backing. Until #909 it also chose between `.alreadyActive`
+gate only chooses whether to keep the current backing. Until the December 2026 review fixes it also chose between `.alreadyActive`
 and `.started`, so a worker that exited after the snapshot made a fresh session report `.alreadyActive`
 on the old backing, dropping a file-backed caller's directory and session id, and a `start` while
 `STOPPING` reported `.alreadyActive`. Now `OK` from C always means a fresh session: after an "active"
@@ -675,7 +676,7 @@ the backing alone.
 
 **Why.** Samples after `stop` are needed for retrieval. A failed start used to hold a buffer until the
 next call; it is released now so a later refactor cannot trip over it. The `retrieveSamples` doc
-comment says the same. Until #909 the session file of a failed file-backed start stayed on disk with a
+comment says the same. Until the December 2026 review fixes the session file of a failed file-backed start stayed on disk with a
 committed identity and no samples, so the next launch listed it as recoverable.
 
 **Status.** In effect. Source:
@@ -957,7 +958,7 @@ unreported samples, so the safe failure is a harmless false positive that `delet
 session is the same case: `is_active()` is false in `FAULTED`, but `retrieveSamples` returns `.faulted`, so
 nobody has read the samples the tombstone would discard.
 
-**Status.** In effect. The `FAULTED` check was added in #909: before it, a fault left `isActive`
+**Status.** In effect. The `FAULTED` check was added in the December 2026 review fixes: before it, a fault left `isActive`
 false and finalize tombstoned a session that could not be read. Source:
 [#652 body](https://github.com/embrace-io/embrace-apple-sdk/pull/652),
 [#652 r3526733791](https://github.com/embrace-io/embrace-apple-sdk/pull/652#discussion_r3526733791).
@@ -1044,7 +1045,7 @@ span by subtraction to avoid `uint64` overflow on a crafted file.
 **Status.** In effect; the timestamp check is from commit "Stop the recovery walk when timestamps run
 backwards" and the `isComplete` flag is EN-11. Source:
 [#652 r3526772720](https://github.com/embrace-io/embrace-apple-sdk/pull/652#discussion_r3526772720)
-(rationale is in the `emb_profile_recover` comment), `PROFILING-DISK-FORMAT.md` §6. Until #909 no
+(rationale is in the `emb_profile_recover` comment), `PROFILING-DISK-FORMAT.md` §6. Until the December 2026 review fixes no
 signal reached the caller, so a partial recovery looked the same as a complete one. The signal is a
 field on the existing result rather than a new `SessionRecoveryResult` case or associated value, so
 existing `switch` statements and `.recovered(let result)` patterns still compile.
