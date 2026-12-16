@@ -153,6 +153,32 @@ public final class ProfilingEngine: @unchecked Sendable {
         case corrupt
     }
 
+    /// Result of calling ``flush()``.
+    public enum FlushResult: Hashable, Sendable {
+        /// Write-back of the session file's data and footer was scheduled (`msync(MS_ASYNC)`).
+        case flushed
+        /// The engine has no file-backed store (in-memory, not started, or watchOS). Nothing to flush.
+        case notFileBacked
+        /// Another call held the engine's gate past the timeout. Nothing was done.
+        case busy
+    }
+
+    /// Result of calling ``finalizeStorage()``. Every case but ``finalized`` leaves the file as it was.
+    public enum FinalizeResult: Hashable, Sendable {
+        /// The tombstone was written: recovery reports nothing for this session.
+        case finalized
+        /// The engine has no file-backed store (in-memory, not started, or watchOS). Nothing to finalize.
+        case notFileBacked
+        /// The worker is still alive, so the tombstone could discard samples not yet retrieved. The
+        /// session stays recoverable. Wait until ``isActive`` is `false`, retrieve, then finalize.
+        case stillActive
+        /// The sampler faulted, so nobody could retrieve the session's samples. The file stays recoverable
+        /// for the next launch.
+        case faulted
+        /// Another call held the engine's gate past the timeout. The session stays recoverable; retry.
+        case busy
+    }
+
     /// The running session's configuration, storage and `paused` argument; nil when the engine has no backing.
     internal var activeSession: ActiveSession?
 
@@ -173,6 +199,9 @@ public final class ProfilingEngine: @unchecked Sendable {
     private static let gateSleepNs: UInt64 = 100_000
     /// Maximum cumulative actual uptime before giving up (nanoseconds). 10ms.
     private static let gateTimeoutNs: UInt64 = 10_000_000
+    /// The gate timeout for ``recoverableSessions(in:)`` and ``delete(_:)`` (nanoseconds), 250 ms. They run
+    /// off the main thread at launch, where waiting out a concurrent `start` beats failing.
+    static let recoveryGateTimeoutNs: UInt64 = 250_000_000
 
     /// Returns `true` if the profiling engine is actively capturing stack traces.
     ///
@@ -231,7 +260,7 @@ public final class ProfilingEngine: @unchecked Sendable {
     #if !os(watchOS)
     /// Try to acquire the backing gate — the CAS flag guarding the engine's backing store and buffers
     /// (`ringBuffer`, `readBuffer`, `store`, …). Unrelated to the C sampler's own run-state machine.
-    /// Sleeps ``gateSleepNs`` between attempts, up to ``gateTimeoutNs``
+    /// Sleeps ``gateSleepNs`` between attempts, up to `timeoutNs` (``gateTimeoutNs`` when nil)
     /// cumulative actual elapsed time.
     ///
     /// Note: On iOS, timer coalescing may inflate `usleep(100)` to several
@@ -239,8 +268,8 @@ public final class ProfilingEngine: @unchecked Sendable {
     /// 2-3 CAS attempts within the 10ms deadline rather than the ~100 attempts
     /// that the arithmetic suggests. This is acceptable because contention is
     /// expected to be extremely rare (only start/retrieve overlap).
-    internal func acquireBackingGate() -> Bool {
-        let deadlineNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + Self.gateTimeoutNs
+    internal func acquireBackingGate(timeoutNs: UInt64? = nil) -> Bool {
+        let deadlineNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + (timeoutNs ?? Self.gateTimeoutNs)
         while true {
             var expected: Bool = false
             if emb_atomic_bool_compare_exchange(gateIsAcquired, &expected, true, .acquire, .relaxed) {
@@ -589,48 +618,63 @@ public final class ProfilingEngine: @unchecked Sendable {
     /// narrower window for the cases the kernel cannot cover, device power loss or a kernel panic
     /// while the app is suspended, by starting write-back before the app goes idle.
     ///
-    /// - Note: Best-effort — it skips silently if the engine's gate is briefly contended (e.g. a
-    ///   concurrent `start`/`retrieveSamples`).
+    /// - Returns: ``FlushResult/flushed``, ``FlushResult/notFileBacked`` in in-memory mode, or
+    ///   ``FlushResult/busy`` if the engine's gate was contended (e.g. a concurrent
+    ///   `start`/`retrieveSamples`) and nothing was done.
     /// - Note: `msync` runs concurrently with the live sampler writing the same mapping — this is by
     ///   design. A page captured mid-write is just re-flushed later, and recovery's seqlock/torn-tail
     ///   handling discards any partial record, so a torn flush is never observable as corruption.
-    public func flush() {
-        #if !os(watchOS)
+    @discardableResult
+    public func flush() -> FlushResult {
+        #if os(watchOS)
+            return .notFileBacked
+        #else
             // Gate-protected: `store` is torn down (destroyed + niled) under the gate by start()/reset.
             // Without this, a background/terminate-thread flush could msync a freed/unmapped store.
-            guard acquireBackingGate() else { return }
+            guard acquireBackingGate() else { return .busy }
             defer { releaseBackingGate() }
-            if let s = store { emb_profile_store_flush(s) }
+            guard let s = store else { return .notFileBacked }
+            emb_profile_store_flush(s)
+            return .flushed
         #endif
     }
 
     /// Mark the file-backed session cleanly finalized (writes the version-0 tombstone), so recovery
-    /// reports nothing for it. No-op in in-memory mode. Call on a clean stop, after the worker has
-    /// exited (poll `isActive` until false). The host sequences this; the engine does not.
+    /// reports nothing for it. Returns ``FinalizeResult/notFileBacked`` in in-memory mode. Call on a clean
+    /// stop, after the worker has exited (poll `isActive` until false). The host sequences this; the
+    /// engine does not.
     ///
     /// - Important: This DISCARDS the session's on-disk samples — the tombstone marks the *entire* file
     ///   "disregard". Only call it once you have retrieved everything you need (e.g. via
     ///   ``retrieveSamples(from:through:)``); there is no recovery after finalize.
-    /// - Important: This is a NO-OP while sampling is still active. Writing the tombstone before the
-    ///   worker has drained would silently discard not-yet-reported samples, so if called early it
-    ///   leaves the session recoverable (reported next launch) rather than lost. Conversely, if you
-    ///   never call it on a clean stop, that session is listed by ``recoverableSessions(in:)`` next
-    ///   launch (a harmless false positive you can ``delete(_:)``).
-    /// - Important: This is also a NO-OP once the sampler has faulted. ``retrieveSamples(from:through:)``
-    ///   returns `.faulted` then, so nobody has read the session's samples; the file stays recoverable and
-    ///   ``recover(_:)`` returns what the worker wrote before the fault on the next launch.
-    public func finalizeStorage() {
-        #if !os(watchOS)
+    /// - Important: This does nothing while sampling is still active and returns
+    ///   ``FinalizeResult/stillActive``. Writing the tombstone before the worker has drained would
+    ///   silently discard not-yet-reported samples, so if called early it leaves the session recoverable
+    ///   (reported next launch) rather than lost. Conversely, if you never call it on a clean stop, that
+    ///   session is listed by ``recoverableSessions(in:)`` next launch (a harmless false positive you can
+    ///   ``delete(_:)``).
+    /// - Important: This also does nothing once the sampler has faulted, and returns
+    ///   ``FinalizeResult/faulted``. ``retrieveSamples(from:through:)`` returns `.faulted` then, so nobody
+    ///   has read the session's samples; the file stays recoverable and ``recover(_:)`` returns what the
+    ///   worker wrote before the fault on the next launch.
+    /// - Returns: What happened; only ``FinalizeResult/finalized`` changed the file.
+    @discardableResult
+    public func finalizeStorage() -> FinalizeResult {
+        #if os(watchOS)
+            return .notFileBacked
+        #else
             // Gate-protected for the same reason as flush(): guards against a concurrent store teardown.
-            guard acquireBackingGate() else { return }
+            guard acquireBackingGate() else { return .busy }
             defer { releaseBackingGate() }
+            guard let s = store else { return .notFileBacked }
             // Refuse to tombstone a live buffer (see note above) — leave it recoverable instead.
-            guard !emb_sampler_is_active() else { return }
+            guard !emb_sampler_is_active() else { return .stillActive }
             // Refuse after a fault too: is_active() is false in FAULTED, but retrieveSamples() refuses to
             // read a faulted session, so the tombstone would discard samples nobody has seen. FAULTED is
             // terminal for the process, so this check cannot race a transition back to an active state.
-            guard emb_sampler_get_state() != EMB_SAMPLER_FAULTED else { return }
-            if let s = store { emb_profile_store_finalize(s) }
+            guard emb_sampler_get_state() != EMB_SAMPLER_FAULTED else { return .faulted }
+            emb_profile_store_finalize(s)
+            return .finalized
         #endif
     }
 

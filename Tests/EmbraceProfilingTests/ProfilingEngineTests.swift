@@ -133,6 +133,16 @@
             XCTAssertTrue(waitForCapturing(false))
         }
 
+        /// flush and finalizeStorage say when there is no file to act on.
+        func test_flushAndFinalize_inMemory_reportNotFileBacked() {
+            XCTAssertEqual(engine.flush(), .notFileBacked, "never started")
+            XCTAssertEqual(engine.finalizeStorage(), .notFileBacked, "never started")
+
+            XCTAssertTrue(engine.allocateBufferForTesting())
+            XCTAssertEqual(engine.flush(), .notFileBacked, "in-memory buffer")
+            XCTAssertEqual(engine.finalizeStorage(), .notFileBacked, "in-memory buffer")
+        }
+
         func test_stop_whenNotRunning_isNoop() {
             // Should not crash or produce errors.
             engine.stop()

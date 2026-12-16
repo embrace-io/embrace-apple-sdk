@@ -65,11 +65,11 @@
             emb_profile_store_destroy(store)
         }
 
-        func test_recoverableSessions_listsCrashedSession_thenRecover() {
+        func test_recoverableSessions_listsCrashedSession_thenRecover() throws {
             let id = sessionID(0xAB)
             makeCrashedSessionFile(id: id, frames: [0x11, 0x22], ts: 100)
 
-            let sessions = ProfilingEngine.shared.recoverableSessions(in: dir)
+            let sessions = try ProfilingEngine.shared.recoverableSessions(in: dir)
             XCTAssertEqual(sessions.count, 1)
             let handle = try! XCTUnwrap(sessions.first)
             XCTAssertEqual(handle.sessionId, id)
@@ -187,11 +187,21 @@
 
         func test_recoverableSessions_missingDirectory_returnsEmpty() {
             let missing = dir.appendingPathComponent("does-not-exist", isDirectory: true)
-            XCTAssertTrue(ProfilingEngine.shared.recoverableSessions(in: missing).isEmpty)
+            XCTAssertTrue(try ProfilingEngine.shared.recoverableSessions(in: missing).isEmpty)
         }
 
         func test_recoverableSessions_emptyDirectory_returnsEmpty() {
-            XCTAssertTrue(ProfilingEngine.shared.recoverableSessions(in: dir).isEmpty)
+            XCTAssertTrue(try ProfilingEngine.shared.recoverableSessions(in: dir).isEmpty)
+        }
+
+        /// A path that exists but is not a directory is an error, unlike a missing directory.
+        func test_recoverableSessions_pathIsAFile_throwsNotADirectory() throws {
+            let file = dir.appendingPathComponent("plain-file")
+            XCTAssertTrue(FileManager.default.createFile(atPath: file.path, contents: Data([1])))
+
+            XCTAssertThrowsError(try ProfilingEngine.shared.recoverableSessions(in: file)) { error in
+                XCTAssertEqual(error as? RecoveryListError, .ioError(errno: ENOTDIR))
+            }
         }
 
         /// The listing hands back only files the engine could have written: a stem that is not a session
@@ -201,16 +211,19 @@
             try FileManager.default.moveItem(atPath: path(of: sessionID(0x5E)),
                                              toPath: dir.appendingPathComponent("not-an-id.embprof").path)
 
-            XCTAssertTrue(ProfilingEngine.shared.recoverableSessions(in: dir).isEmpty)
+            XCTAssertTrue(try ProfilingEngine.shared.recoverableSessions(in: dir).isEmpty)
         }
 
         func test_delete_removesSessionFile() {
             makeCrashedSessionFile(id: sessionID(0xDE), frames: [0x1], ts: 1)
             let handle = try! XCTUnwrap(ProfilingEngine.shared.recoverableSessions(in: dir).first)
 
-            XCTAssertTrue(ProfilingEngine.shared.delete(handle))
+            XCTAssertEqual(ProfilingEngine.shared.delete(handle), .deleted)
             XCTAssertFalse(FileManager.default.fileExists(atPath: handle.url.path))
-            XCTAssertTrue(ProfilingEngine.shared.recoverableSessions(in: dir).isEmpty)
+            XCTAssertTrue(try ProfilingEngine.shared.recoverableSessions(in: dir).isEmpty)
+
+            // A second delete of the same handle finds nothing to remove.
+            XCTAssertEqual(ProfilingEngine.shared.delete(handle), .alreadyGone)
         }
 
         func test_fileBackedStart_writeRetrieve_andFinalize() {
@@ -236,7 +249,7 @@
             engine.stop()
             let deadline = Date().addingTimeInterval(2)
             while engine.isActive && Date() < deadline { usleep(1000) }
-            engine.finalizeStorage()  // clean stop → version-0 tombstone
+            XCTAssertEqual(engine.finalizeStorage(), .finalized)  // clean stop → version-0 tombstone
         }
 
         /// finalizeStorage() must refuse to tombstone while the worker is still active — otherwise the
@@ -252,7 +265,7 @@
             XCTAssertTrue(engine.writeSampleForTesting(timestamp: nowNs(), frames: [0xAA], threadState: 1))
             XCTAssertTrue(engine.isActive)
 
-            engine.finalizeStorage()  // active → must be a no-op (leave the session recoverable)
+            XCTAssertEqual(engine.finalizeStorage(), .stillActive)  // active → must leave the session recoverable
 
             engine.stop()
             let deadline = Date().addingTimeInterval(2)
@@ -295,7 +308,7 @@
                 return XCTFail("a faulted engine should refuse to retrieve")
             }
 
-            engine.finalizeStorage()  // faulted → must be a no-op (leave the session recoverable)
+            XCTAssertEqual(engine.finalizeStorage(), .faulted)  // faulted → must leave the session recoverable
             engine.resetForTesting()  // tears down the store (file persists), clears the fault and active name
 
             let handle = try! XCTUnwrap(engine.recoverableSessions(in: dir).first)
@@ -391,7 +404,7 @@
             XCTAssertEqual(startFileBackedWithoutMainThread(sessionId: sid), .samplerStartFailed(.noMainThread))
 
             XCTAssertEqual(try sessionFileNames(), [])
-            XCTAssertTrue(ProfilingEngine.shared.recoverableSessions(in: dir).isEmpty)
+            XCTAssertTrue(try ProfilingEngine.shared.recoverableSessions(in: dir).isEmpty)
         }
 
         /// The failed start removes only the file it created. The earlier session's file, which the failed

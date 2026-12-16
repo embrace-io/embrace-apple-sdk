@@ -5,6 +5,7 @@
 import Foundation
 
 #if !os(watchOS)
+    import Darwin
     import EmbraceProfilingSampler
 #endif
 
@@ -81,6 +82,32 @@ public enum SessionRecoveryResult: Equatable, Sendable {
     case unreadable(RecoveryFailure)
 }
 
+/// Why ``ProfilingEngine/recoverableSessions(in:)`` could not list a directory. A directory that does not
+/// exist is not an error: it lists as empty.
+public enum RecoveryListError: Error, Hashable, Sendable {
+    /// The engine's gate was held past the recovery timeout (250 ms), so the listing could not prove which
+    /// file is the live session's. Nothing was listed; try again later.
+    case busy
+    /// The directory could not be read, or the path is not a directory (`ENOTDIR`). `errno` is `nil` when
+    /// the error carried no POSIX error number.
+    case ioError(errno: Int32?)
+}
+
+/// Result of calling ``ProfilingEngine/delete(_:)``.
+public enum DeleteResult: Hashable, Sendable {
+    /// The file was removed.
+    case deleted
+    /// The file was already gone (`ENOENT`).
+    case alreadyGone
+    /// The handle names the live session's file, which is never deleted. Nothing was done.
+    case isActiveSession
+    /// The engine's gate was held past the recovery timeout (250 ms), so the call could not prove the file
+    /// is not the live session's. Nothing was done; try again later.
+    case busy
+    /// `unlink(2)` failed with `errno`.
+    case failed(errno: Int32)
+}
+
 #if !os(watchOS)
 
     /// Per-file accumulator the C recovery callback writes into (a class so it can be mutated via the
@@ -126,27 +153,41 @@ extension ProfilingEngine {
     /// ours. Returns handles sorted oldest-first by `lastModified`.
     ///
     /// Recover each with ``recover(_:)`` and remove it with ``delete(_:)`` (Embrace owns retention).
-    public func recoverableSessions(in directory: URL) -> [RecoverableSession] {
+    ///
+    /// A `directory` that does not exist lists as empty. Waits up to 250 ms for the engine's gate, longer
+    /// than other calls, since this runs off the main thread at launch.
+    ///
+    /// - Throws: ``RecoveryListError``: `.busy` if the gate stayed held, `.ioError` if the directory could
+    ///   not be read or is not a directory.
+    public func recoverableSessions(in directory: URL) throws -> [RecoverableSession] {
         #if os(watchOS)
             return []
         #else
             let fm = FileManager.default
             var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: directory.path, isDirectory: &isDir), isDir.boolValue else {
+            guard fm.fileExists(atPath: directory.path, isDirectory: &isDir) else {
                 return []
             }
+            guard isDir.boolValue else {
+                throw RecoveryListError.ioError(errno: ENOTDIR)
+            }
             let keys: [URLResourceKey] = [.contentModificationDateKey, .fileSizeKey]
-            guard let entries = try? fm.contentsOfDirectory(
-                at: directory, includingPropertiesForKeys: keys) else {
-                return []
+            let entries: [URL]
+            do {
+                entries = try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: keys)
+            } catch {
+                let code = Self.posixErrno(of: error)
+                // Removed since the check above: the same as a directory that does not exist.
+                if code == ENOENT { return [] }
+                throw RecoveryListError.ioError(errno: code)
             }
 
             // Snapshot the active file name under the gate so we don't race start()/teardown.
             // If we can't acquire the gate we can't prove which file is live, so we must not risk
-            // handing the caller the active session's file — bail conservatively (contention is
+            // handing the caller the active session's file — fail with .busy (contention is
             // extremely rare and the caller can retry). A successful acquire with a nil name simply
             // means nothing is active, which is safe.
-            guard acquireBackingGate() else { return [] }
+            guard acquireBackingGate(timeoutNs: Self.recoveryGateTimeoutNs) else { throw RecoveryListError.busy }
             let activeName = activeSessionFileName
             releaseBackingGate()
 
@@ -218,21 +259,40 @@ extension ProfilingEngine {
     }
 
     /// Delete a previous session's file (Embrace owns retention — call when you're done with it,
-    /// whether recovered or finalized). Refuses to delete the currently-active session's file. Returns
-    /// `true` if the file was removed.
+    /// whether recovered or finalized). Refuses to delete the currently-active session's file. Waits up
+    /// to 250 ms for the engine's gate, like ``recoverableSessions(in:)``.
+    ///
+    /// On watchOS no handle can exist; this returns `.failed(errno: ENOTSUP)` there.
     @discardableResult
-    public func delete(_ session: RecoverableSession) -> Bool {
+    public func delete(_ session: RecoverableSession) -> DeleteResult {
         #if os(watchOS)
-            return false
+            return .failed(errno: ENOTSUP)
         #else
             // Gate acquisition failure means we can't confirm the file isn't the live session, so
             // treat it as a hard "don't delete" rather than falling through to a nil active name
             // (which would let us delete the currently-active file — a data-loss bug).
-            guard acquireBackingGate() else { return false }
+            guard acquireBackingGate(timeoutNs: Self.recoveryGateTimeoutNs) else { return .busy }
             let activeName = activeSessionFileName
             releaseBackingGate()
-            guard session.url.lastPathComponent != activeName else { return false }
-            return (try? FileManager.default.removeItem(at: session.url)) != nil
+            guard session.url.lastPathComponent != activeName else { return .isActiveSession }
+            guard unlink(session.url.path) != 0 else { return .deleted }
+            let unlinkErrno = errno
+            return unlinkErrno == ENOENT ? .alreadyGone : .failed(errno: unlinkErrno)
         #endif
     }
+
+    #if !os(watchOS)
+        /// The POSIX error number behind a Foundation file-system error: its own code in the POSIX domain,
+        /// or its underlying error's. `nil` when it carries none.
+        private static func posixErrno(of error: Error) -> Int32? {
+            let nsError = error as NSError
+            if nsError.domain == NSPOSIXErrorDomain {
+                return Int32(truncatingIfNeeded: nsError.code)
+            }
+            if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError, underlying.domain == NSPOSIXErrorDomain {
+                return Int32(truncatingIfNeeded: underlying.code)
+            }
+            return nil
+        }
+    #endif
 }

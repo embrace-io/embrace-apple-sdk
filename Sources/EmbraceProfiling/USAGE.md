@@ -357,17 +357,17 @@ DispatchQueue.global(qos: .utility).async {                  // never on the mai
 ### 7.2 Flushing
 
 ```swift
-func flush()
+@discardableResult func flush() -> ProfilingEngine.FlushResult   // .flushed, .notFileBacked, .busy
 ```
 
 Call it on `willResignActive` / `didEnterBackground` and `willTerminate`. It issues `msync(MS_ASYNC)`
-over the data and footer: it is cheap, does not block, and is a no-op in in-memory mode.
+over the data and footer: it is cheap and does not block. In in-memory mode it does nothing and returns
+`.notFileBacked`.
 
 It is **not** needed to survive process death; the kernel already owns the pages. What it narrows is the
 window for the cases the kernel cannot cover, such as device power loss or a kernel panic while the app is
 suspended. `MS_ASYNC` only schedules write-back, so it is a best-effort reduction of that window, not a
-durability guarantee. It returns nothing and
-skips silently if the gate is contended.
+durability guarantee. If the gate is contended it does nothing and returns `.busy`.
 
 ### 7.3 Clean stop and `finalizeStorage()`
 
@@ -383,32 +383,42 @@ func stopCleanly(from start: UInt64, through end: UInt64) -> ProfilingResult? {
     guard case let .success(result, _) = engine.retrieveSamples(from: start, through: end)
     else { return nil }                                      // 2. take the live copy first
     // persist or forward `result` here, then:
-    engine.finalizeStorage()                                 // 3. tombstone
+    let finalized = engine.finalizeStorage()                 // 3. tombstone
+    if finalized != .finalized { print("session left recoverable: \(finalized)") }
     return result
 }
 ```
 
 - **Retrieve first.** Finalizing deletes the only on-disk copy, and recovery will not return it. (After
   `finalizeStorage()` the in-memory mapping is still readable until the next `start`, but do not rely on it.)
-- **Wait until `!isActive` first.** While the worker is alive `finalizeStorage()` is a silent **no-op**, by
-  design, so a premature call leaves the session recoverable instead of losing samples that were never
-  reported. It returns nothing, so you cannot tell that it did nothing; check `isActive` yourself.
-- It also returns without doing anything if the gate is contended.
-- After a fault it does nothing either. `retrieveSamples` refuses to read a faulted session, so the file is
-  left for recovery at the next launch instead of being discarded unread (section 9).
+- **Wait until `!isActive` first.** While the worker is alive `finalizeStorage()` does nothing and returns
+  `.stillActive`, by design, so a premature call leaves the session recoverable instead of losing samples
+  that were never reported.
+- It also does nothing, and returns `.busy`, if the gate is contended.
+- After a fault it does nothing either and returns `.faulted`. `retrieveSamples` refuses to read a faulted
+  session, so the file is left for recovery at the next launch instead of being discarded unread
+  (section 9).
 - If you never finalize, that session is listed as `.recoverable` at the next launch and `recover(_:)`
   returns the samples you already took live. That is a harmless duplicate, and you can `delete(_:)` it.
 - **Finalize before starting the next file-backed session.** `start` tears the previous store down
   without a tombstone, so the old file would otherwise be reported as recoverable next launch, duplicates
   and all.
-- It is a no-op in in-memory mode.
+- In in-memory mode it does nothing and returns `.notFileBacked`.
+
+| `FinalizeResult` | Meaning |
+|---|---|
+| `.finalized` | The tombstone was written. The only result that changed the file. |
+| `.notFileBacked` | In-memory, not started, or watchOS. |
+| `.stillActive` | The worker is alive; the session stays recoverable. |
+| `.faulted` | The sampler faulted; the session stays recoverable. |
+| `.busy` | The gate was contended; the session stays recoverable. Retry. |
 
 ### 7.4 Recovering at the next launch
 
 ```swift
-func recoverableSessions(in directory: URL) -> [RecoverableSession]
+func recoverableSessions(in directory: URL) throws -> [RecoverableSession]   // throws RecoveryListError
 func recover(_ session: RecoverableSession) -> SessionRecoveryResult
-@discardableResult func delete(_ session: RecoverableSession) -> Bool
+@discardableResult func delete(_ session: RecoverableSession) -> DeleteResult
 ```
 
 Run the whole job on a background queue.
@@ -419,8 +429,16 @@ directory does not exist. It skips the active session's file. It also **silently
 `.embprof`, files whose name stem is not a session id's 32 hex digits, files that are not ours, and files
 it could not read this launch (for example still locked by
 data protection early after boot). Those stay on disk and are looked at again next launch; there is no API
-that lists or deletes them. If the gate cannot be acquired it returns `[]`, which looks the same as "nothing
-there": call it again later in that case.
+that lists or deletes them.
+
+It and `delete(_:)` wait up to 250 ms for the internal gate, longer than other calls, because they run off
+the main thread at launch and must know which file is the live session's. `recoverableSessions(in:)`
+throws `RecoveryListError`:
+
+| `RecoveryListError` | Meaning | What to do |
+|---|---|---|
+| `.busy` | The gate stayed held, so the live session's file could not be ruled out. Nothing was listed. | Call it again later. |
+| `.ioError(errno:)` | The directory could not be read, or the path is not a directory (`ENOTDIR`). | Log it; retry next launch. |
 
 A `RecoverableSession` carries `sessionId` (the `ProfilingSessionID` the session was started with, parsed
 from the file name), `lastModified`, `byteSize` and `status`. Its file URL is internal, so you act on it only through `recover(_:)` and `delete(_:)`.
@@ -452,7 +470,8 @@ page written back ahead of the data, or corruption.
 ```swift
 func recoverPreviousSessions(in directory: URL) {
     let engine = ProfilingEngine.shared
-    for handle in engine.recoverableSessions(in: directory) {   // oldest first
+    guard let handles = try? engine.recoverableSessions(in: directory) else { return }  // retry later
+    for handle in handles {                                     // oldest first
         switch engine.recover(handle) {                         // one handle at a time
         case .recovered(let result, _):
             if persist(result, forSession: handle.sessionId) {  // your code
@@ -469,6 +488,14 @@ func recoverPreviousSessions(in directory: URL) {
     }
 }
 ```
+
+| `DeleteResult` | Meaning |
+|---|---|
+| `.deleted` | The file was removed. |
+| `.alreadyGone` | It was already gone. |
+| `.isActiveSession` | The handle names the live session's file, which is never deleted. |
+| `.busy` | The gate stayed held, so the live session's file could not be ruled out. Nothing was done; retry. |
+| `.failed(errno:)` | `unlink` failed. |
 
 **Process one handle at a time.** A `.recovered` result holds the whole session in memory (on the order
 of the file size: up to about 10 MB of frames plus the sample array). Recover, hand off, release, and
@@ -502,8 +529,8 @@ thread.
 | `stop`, `pause`, `resume` | None. A relaxed or CAS atomic. | Any thread, any rate. |
 | `isActive`, `isCapturing`, `isPaused`, `isFaulted`, `faultReason` | None. | `isActive` also joins and cleans up the worker thread once it has exited. |
 | `retrieveSamples` | Spins up to 10 ms; allocates in proportion to the result. | Not for hot paths. |
-| `flush`, `finalizeStorage` | Spins up to 10 ms; skip silently on contention. | |
-| `recoverableSessions`, `recover`, `delete` | Filesystem I/O (`recover` maps the file). | Off the main thread. `recoverableSessions` and `delete` take the gate and give up rather than guess. |
+| `flush`, `finalizeStorage` | Spins up to 10 ms; return `.busy` on contention. | |
+| `recoverableSessions`, `recover`, `delete` | Filesystem I/O (`recover` maps the file). | Off the main thread. `recoverableSessions` and `delete` spin up to 250 ms on the gate, then report `.busy` rather than guess. |
 
 The internal gate is a plain atomic flag, never a kernel-owned lock, so a contended call sleeps and times
 out instead of blocking behind a suspended main thread; that is why contended calls return
@@ -534,7 +561,7 @@ What you see:
 | `retrieveSamples` | `.faulted(reason:)` for **every** range, including samples captured before the fault |
 | `isActive`, `isCapturing`, `isPaused` | `false` |
 | `stop`, `pause`, `resume` | no-ops; `pause`/`resume` return `false` |
-| `finalizeStorage` | No-op: the file is left recoverable |
+| `finalizeStorage` | `.faulted`: the file is left recoverable |
 
 What to do:
 
@@ -555,11 +582,12 @@ APIs it relies on are unavailable. Every call is a harmless no-op:
 | `retrieveSamples` | `.notStarted` |
 | `recover` | `.unreadable(.ioError(errno: ENOTSUP))` (unreachable: no handle can exist) |
 | `recoverableSessions(in:)` | `[]` |
-| `delete(_:)` | `false` |
+| `delete(_:)` | `.failed(errno: ENOTSUP)` (unreachable: no handle can exist) |
+| `flush`, `finalizeStorage` | `.notFileBacked` |
 | `pause()` / `resume()` | `false` |
 | `isActive`, `isCapturing`, `isPaused`, `isFaulted` | `false` |
 | `faultReason` | `nil` |
-| `stop`, `flush`, `finalizeStorage` | nothing |
+| `stop` | nothing |
 
 You do not need `#if os(watchOS)` around calls, but there is nothing to profile there.
 
@@ -573,8 +601,9 @@ tracked in [DECISIONS.md section 8](DECISIONS.md#8-open-issues-and-follow-ups).
    `.previousSessionStopping` or `.started` depending on timing (section 4).
 2. **Retrieve before any successful `start`.** A restart discards the previous samples, and a failed
    file-backed `start` has already torn down the old backing (section 4).
-3. **Finalize last, and only after retrieving.** `finalizeStorage()` discards the on-disk samples, and is a
-   silent no-op while the worker is alive, after a fault, or when the gate is contended. Finalize before
+3. **Finalize last, and only after retrieving.** `finalizeStorage()` discards the on-disk samples, and does
+   nothing while the worker is alive, after a fault, or when the gate is contended; check that it returned
+   `.finalized`. Finalize before
    starting the next file-backed session, or the old file is listed as recoverable; forgetting it only
    costs a duplicate to `delete` (sections 7.3 and 9).
 4. **Pass a fresh `sessionId` every time and keep it.** Reusing one truncates the earlier file
@@ -588,8 +617,8 @@ tracked in [DECISIONS.md section 8](DECISIONS.md#8-open-issues-and-follow-ups).
    happened" (section 5).
 9. **Treat recovery as lossy.** Timestamps and ASLR slides belong to a dead process; check
     `isComplete` for a cut-short session; some files are hidden from the API, so keep your own
-    directory sweep; `[]` from `recoverableSessions` can mean a contended gate, so retry before concluding
-    there is nothing. Process one session at a time and release it (section 7.4).
+    directory sweep; a `.busy` from `recoverableSessions` means try again, not "nothing there". Process one
+    session at a time and release it (section 7.4).
 10. **Other main-thread suspenders.** The sampler suspends the main thread on every tick. Another sampler
     doing the same (for example a hang sampler) doubles the suspensions; Mach suspend counts nest, so it is
     safe, but not free.
