@@ -976,6 +976,41 @@
             XCTAssertEqual(result.total_bytes, 0)
         }
 
+        // MARK: - Corrupted oldest header
+
+        /// When the write path has to evict a record whose header claims more bytes than the ring holds,
+        /// it drops every record (oldest_pos jumps to write_pos) and reports CORRUPTION_DETECTED without
+        /// writing. The ring is then empty and the next write succeeds.
+        func test_write_evictingCorruptHeader_returnsCorruptionDetectedAndRecovers() {
+            let buf = emb_ring_buffer_create(Int(getpagesize()), nil)!
+            defer { emb_ring_buffer_destroy(buf) }
+            let capacity = emb_ring_buffer_capacity(buf)
+
+            // 64-byte records (6 frames) divide every page size, so these fill the ring exactly with the
+            // oldest record at data offset 0, and the next write must evict it.
+            XCTAssertEqual(capacity % 64, 0)
+            let six = [UInt](repeating: 0xAB, count: 6)
+            for i in 0..<(capacity / 64) {
+                XCTAssertEqual(ringWrite(buf, UInt64(i + 1), six, six.count), EMB_RING_WRITE_OK)
+            }
+            let data = emb_ring_buffer_data_for_testing(buf)!
+            (data + 4).withMemoryRebound(to: UInt16.self, capacity: 1) { $0.pointee = 0xFFFF }  // frame_count
+
+            let one: [UInt] = [0xCD]
+            XCTAssertEqual(ringWrite(buf, 1_000_000, one, 1), EMB_RING_WRITE_CORRUPTION_DETECTED)
+
+            let output = UnsafeMutablePointer<UInt8>.allocate(capacity: capacity)
+            defer { output.deallocate() }
+            let afterCorruption = emb_ring_buffer_read_range(buf, 0, UINT64_MAX, output, capacity)
+            XCTAssertEqual(afterCorruption.status, EMB_RING_READ_EMPTY)
+            XCTAssertEqual(afterCorruption.record_count, 0)
+
+            XCTAssertEqual(ringWrite(buf, 2_000_000, one, 1), EMB_RING_WRITE_OK)
+            let records = testReadRange(buf, 0, UINT64_MAX)
+            XCTAssertEqual(records.map { $0.timestamp_ns }, [2_000_000])
+            XCTAssertEqual(records.first?.frames, one)
+        }
+
         // MARK: - Reset edge cases
 
         func test_reset_nilBuffer_returnsFalse() {

@@ -356,6 +356,51 @@
             XCTAssertTrue(FileManager.default.fileExists(atPath: path(of: second)))
         }
 
+        /// A worker that finds a corrupt record while evicting faults the sampler. The engine then refuses to
+        /// read or finalize the session, and the file stays on disk as a recoverable session: the ring
+        /// dropped every record when it saw the corruption, so recovery returns none, completely.
+        func test_ringCorruption_faultsEngine_andSessionStaysRecoverable() throws {
+            let engine = ProfilingEngine.shared
+            let sid = sessionID(0xC4)
+            let config = try ProfilingConfiguration(samplingIntervalMs: 10, minSamplingIntervalMs: 1,
+                                                    bufferCapacityBytes: 131_073)
+            XCTAssertEqual(engine.start(configuration: config, storage: .file(directory: dir, sessionId: sid), paused: true),
+                           .started)
+
+            // Paused, so these writes do not race the worker. 64-byte records (6 frames) divide every page
+            // size, so they fill the ring exactly with the oldest record at data offset 0.
+            let ring = try XCTUnwrap(engine.ringBuffer)
+            let capacity = emb_ring_buffer_capacity(ring)
+            XCTAssertEqual(capacity % 64, 0)
+            let six = [UInt](repeating: 0xAB, count: 6)
+            let base = nowNs()
+            let allWritten = (0..<(capacity / 64)).allSatisfy {
+                engine.writeSampleForTesting(timestamp: base + UInt64($0), frames: six, threadState: 1)
+            }
+            XCTAssertTrue(allWritten)
+            let data = try XCTUnwrap(emb_ring_buffer_data_for_testing(ring))
+            (data + 4).withMemoryRebound(to: UInt16.self, capacity: 1) { $0.pointee = 0xFFFF }  // frame_count
+
+            XCTAssertTrue(engine.resume())
+            XCTAssertTrue(waitUntil { emb_sampler_get_state() == EMB_SAMPLER_FAULTED })
+
+            let reason = "ring buffer corruption detected"
+            XCTAssertEqual(engine.state, .faulted(reason: reason))
+            XCTAssertEqual(engine.retrieveSamples(from: 0, through: .max), .faulted(reason: reason))
+            XCTAssertEqual(engine.finalizeStorage(), .faulted)
+
+            engine.resetForTesting()  // the worker exited at the fault; this unmaps the store, file kept
+
+            let handle = try XCTUnwrap(engine.recoverableSessions(in: dir).first)
+            XCTAssertEqual(handle.sessionId, sid)
+            XCTAssertEqual(handle.status, .recoverable)
+            guard case let .recovered(result, isComplete) = engine.recover(handle) else {
+                return XCTFail("the faulted session's file should still be recoverable")
+            }
+            XCTAssertEqual(result.samples.count, 0)
+            XCTAssertTrue(isComplete)
+        }
+
         /// Forces `emb_sampler_start` to fail after the engine has created the session file: with the
         /// cached main-thread port cleared, a start from a background thread cannot resolve the main
         /// thread, so the C layer reverts to STOPPED and returns NO_MAIN_THREAD (`.samplerStartFailed(.noMainThread)`).

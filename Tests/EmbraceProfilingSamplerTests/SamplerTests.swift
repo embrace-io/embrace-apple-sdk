@@ -466,6 +466,63 @@
                 "Starting a faulted sampler should return FAULTED")
         }
 
+        /// Fills `buf` exactly with 64-byte records (6 frames; 64 divides every page size), so the oldest
+        /// record sits at data offset 0 and the next write must evict it, then gives that record a
+        /// frame_count whose record would be larger than the whole ring.
+        private func fillAndPoisonOldestHeader(_ buf: OpaquePointer) {
+            let capacity = emb_ring_buffer_capacity(buf)
+            XCTAssertEqual(capacity % 64, 0)
+            let frames = [UInt](repeating: 0xAB, count: 6)
+            for i in 0..<(capacity / 64) {
+                XCTAssertEqual(ringWrite(buf, UInt64(i + 1), frames, frames.count), EMB_RING_WRITE_OK)
+            }
+            guard let data = emb_ring_buffer_data_for_testing(buf) else { return XCTFail("no data region") }
+            (data + 4).withMemoryRebound(to: UInt16.self, capacity: 1) { $0.pointee = 0xFFFF }
+        }
+
+        func test_ringCorruption_faultsWithCorruptionReason() {
+            let buf = emb_ring_buffer_create(Int(getpagesize()), nil)!
+            defer { emb_ring_buffer_destroy(buf) }
+            fillAndPoisonOldestHeader(buf)
+
+            let config = emb_sampler_config_t(
+                sampling_interval_ms: 10, min_sampling_interval_ms: 1,
+                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false)
+            XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
+
+            XCTAssertTrue(waitUntil { emb_sampler_get_state() == EMB_SAMPLER_FAULTED })
+            XCTAssertEqual(emb_sampler_get_fault_reason().map { String(cString: $0) }, "ring buffer corruption detected")
+            XCTAssertEqual(emb_sampler_get_fault_kern_return(), KERN_SUCCESS, "no Mach call failed")
+            XCTAssertEqual(testReadRange(buf, 0, UINT64_MAX).count, 0, "the ring dropped everything it could not trust")
+        }
+
+        /// A record larger than the ring fails the write, which faults the sampler. The largest record the
+        /// sampler writes is 1024 frames (8208 bytes), so this needs a page smaller than that: 4 KB pages
+        /// (x86_64). The sampled thread is a 700-deep test thread, so its record is about 5.6 KB.
+        func test_ringWriteFailure_faultsWithWriteFailedReason() throws {
+            let page = Int(getpagesize())
+            try XCTSkipIf(page >= 16 + 8 * Int(EMB_MAX_STACK_FRAMES),
+                          "a \(EMB_MAX_STACK_FRAMES)-frame record fits a \(page)-byte ring, so no write can be too large")
+            let buf = emb_ring_buffer_create(page, nil)!
+            defer { emb_ring_buffer_destroy(buf) }
+
+            let thread = try XCTUnwrap(emb_test_thread_create(700))
+            defer { emb_test_thread_destroy(thread) }
+            let port = emb_test_thread_get_port(thread)
+            emb_sampler_set_main_thread_for_testing(port, try XCTUnwrap(pthread_from_mach_thread_np(port)))
+            defer { emb_sampler_set_main_thread_for_testing(0, nil) }
+
+            let config = emb_sampler_config_t(
+                sampling_interval_ms: 10, min_sampling_interval_ms: 1,
+                max_frames: UInt32(EMB_MAX_STACK_FRAMES), min_frames: 0, fallback_walker: nil, start_paused: false)
+            XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
+
+            XCTAssertTrue(waitUntil { emb_sampler_get_state() == EMB_SAMPLER_FAULTED })
+            XCTAssertEqual(emb_sampler_get_fault_reason().map { String(cString: $0) },
+                           "ring buffer write failed (buffer corrupt or misconfigured)")
+            XCTAssertEqual(emb_sampler_get_fault_kern_return(), KERN_SUCCESS, "no Mach call failed")
+        }
+
         func test_faulted_thenReset_thenStart_succeeds() {
             let buf = makeBuffer()
             defer { emb_ring_buffer_destroy(buf) }
