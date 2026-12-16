@@ -62,8 +62,11 @@
         /// Stops sampler if active (with polling wait), tears down the backing (ring buffer or
         /// store, and the read buffer), resets C sampler state, and re-caches the real main thread
         /// as the sampler's target (a test may have cleared it or pointed it at a test thread).
-        /// Acquires the backing gate.
+        /// Acquires the backing gate. Also clears the sampler's race hooks; a worker a hook is holding
+        /// must be released by its test first.
         func resetForTesting() {
+            emb_sampler_set_start_hook_for_testing(nil)
+            emb_sampler_set_worker_starting_hook_for_testing(nil)
             emb_sampler_stop()
 
             let deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 5_000_000_000

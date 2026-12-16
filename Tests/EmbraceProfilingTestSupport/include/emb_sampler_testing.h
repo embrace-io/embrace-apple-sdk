@@ -38,6 +38,16 @@ void emb_sampler_inject_fault_for_testing(const char *reason);
 /// Pass MACH_PORT_NULL / NULL to clear the cache (next start() will re-resolve).
 void emb_sampler_set_main_thread_for_testing(thread_t mach_thread, pthread_t pthread);
 
+/// TEST-ONLY race hook: called at the top of emb_sampler_start, before it reaps a finished previous
+/// session, on the caller's thread. NULL (the default) calls nothing. Lets a test change the sampler's
+/// state between the Swift engine's checks and the C start.
+void emb_sampler_set_start_hook_for_testing(void (*hook)(void));
+
+/// TEST-ONLY race hook: called on a new worker thread before its STARTING -> RUNNING transition, so a
+/// hook that blocks holds the session in STARTING. NULL (the default) calls nothing. A blocked worker
+/// must be released before the test ends, or every later stop waits on it.
+void emb_sampler_set_worker_starting_hook_for_testing(void (*hook)(void));
+
 #ifdef __cplusplus
 }
 #endif

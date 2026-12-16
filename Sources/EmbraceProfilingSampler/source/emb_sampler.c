@@ -49,6 +49,18 @@ static _Atomic int g_fault_kr = KERN_SUCCESS; // kern_return_t of the failed thr
 static thread_t g_main_mach_thread_cached = MACH_PORT_NULL;
 static pthread_t g_main_pthread_cached = NULL;
 
+// TEST-ONLY race hooks, installed by the *_hook_for_testing functions below. NULL unless a test sets
+// one, so production pays one atomic load per start and per worker. Neither runs while the main thread
+// is suspended.
+typedef void (*emb_sampler_test_hook_fn)(void);
+static _Atomic(emb_sampler_test_hook_fn) g_test_hook_start_entry = NULL;      // top of emb_sampler_start
+static _Atomic(emb_sampler_test_hook_fn) g_test_hook_worker_starting = NULL;  // worker, before STARTING -> RUNNING
+
+static inline void run_test_hook(_Atomic(emb_sampler_test_hook_fn) *hook) {
+    emb_sampler_test_hook_fn fn = atomic_load_explicit(hook, memory_order_acquire);
+    if (fn != NULL) { fn(); }
+}
+
 /// Attempt to cache main thread info if the current thread is the main thread.
 /// Returns true if main thread info is available (either just resolved or previously cached).
 ///
@@ -205,6 +217,8 @@ _Static_assert(sizeof(emb_sampler_config_t) == 32,
 
 static void *sampler_thread_func(void *arg) {
     (void)arg;
+
+    run_test_hook(&g_test_hook_worker_starting);
 
     // Verify we're in the expected state and transition to RUNNING.
     // If stop() was called during startup, state is STOPPING, so skip
@@ -422,6 +436,8 @@ emb_sampler_start_result_t emb_sampler_start(emb_ring_buffer_t *buffer, emb_samp
                      "Clamping max_frames from %u to %d", config.max_frames, EMB_MAX_STACK_FRAMES);
         config.max_frames = EMB_MAX_STACK_FRAMES;
     }
+
+    run_test_hook(&g_test_hook_start_entry);
 
     // Reap any finished previous session.
     cleanup_previous_session();
@@ -685,6 +701,14 @@ void emb_sampler_inject_fault_for_testing(const char *reason) {
 void emb_sampler_set_main_thread_for_testing(thread_t mach_thread, pthread_t pthread) {
     g_main_mach_thread_cached = mach_thread;
     g_main_pthread_cached = pthread;
+}
+
+void emb_sampler_set_start_hook_for_testing(void (*hook)(void)) {
+    atomic_store_explicit(&g_test_hook_start_entry, hook, memory_order_release);
+}
+
+void emb_sampler_set_worker_starting_hook_for_testing(void (*hook)(void)) {
+    atomic_store_explicit(&g_test_hook_worker_starting, hook, memory_order_release);
 }
 
 #endif /* !TARGET_OS_WATCH */
