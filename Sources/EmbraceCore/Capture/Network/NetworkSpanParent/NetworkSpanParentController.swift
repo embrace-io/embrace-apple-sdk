@@ -2,12 +2,9 @@
 //  Copyright © 2026 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceSemantics
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-    import EmbraceSemantics
-#endif
 
 /// Identifies one call that set the network span parent.
 ///

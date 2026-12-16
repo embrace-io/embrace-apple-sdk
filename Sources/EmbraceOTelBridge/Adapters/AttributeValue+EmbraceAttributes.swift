@@ -2,11 +2,8 @@
 //  Copyright © 2026 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceSemantics
 import OpenTelemetryApi
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceSemantics
-#endif
 
 extension Dictionary where Key == String, Value == AttributeValue {
     func toEmbraceAttributes() -> EmbraceAttributes {

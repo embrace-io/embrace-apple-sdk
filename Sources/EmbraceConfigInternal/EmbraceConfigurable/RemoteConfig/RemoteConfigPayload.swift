@@ -2,13 +2,10 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceConfiguration
+import EmbraceSemantics
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceConfiguration
-    import EmbraceCommonInternal
-    import EmbraceSemantics
-#endif
 
 public struct RemoteConfigPayload: Decodable, Equatable {
     var sdkEnabledThreshold: Float

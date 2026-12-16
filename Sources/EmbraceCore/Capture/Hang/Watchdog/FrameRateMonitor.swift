@@ -7,9 +7,7 @@
     import Foundation
     import QuartzCore
 
-    #if !EMBRACE_COCOAPOD_BUILDING_SDK
-        import EmbraceCommonInternal
-    #endif
+    import EmbraceCommonInternal
 
     /// Monitors frame rendering timing to detect main-thread hangs.
     ///

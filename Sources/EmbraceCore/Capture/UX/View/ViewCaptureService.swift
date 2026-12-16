@@ -2,16 +2,14 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 #if canImport(UIKit) && !os(watchOS)
+    import EmbraceCaptureService
+    import EmbraceCommonInternal
+    import EmbraceConfigInternal
+    import EmbraceConfiguration
+    import EmbraceSemantics
     import Foundation
-    import UIKit
     import SwiftUI
-    #if !EMBRACE_COCOAPOD_BUILDING_SDK
-        import EmbraceSemantics
-        import EmbraceCaptureService
-        import EmbraceCommonInternal
-        import EmbraceConfigInternal
-        import EmbraceConfiguration
-    #endif
+    import UIKit
 
     /// Service that generates OpenTelemetry spans to instrument `UIViewController` load time and visibility.
     public final class ViewCaptureService: CaptureService, UIViewControllerHandlerDataSource {
