@@ -1,11 +1,12 @@
 # EmbraceProfiling — on-disk file format (`.embprof`, v1)
 
 This document specifies the on-disk format written by `EmbraceProfilingSampler` when a profiling
-session is started in **file-backed mode** (`ProfilingEngine.start(directory:)`). It is the reference
+session is started in **file-backed mode** (`ProfilingEngine.start(storage: .file(directory:sessionId:))`). It is the reference
 for anyone who needs to read, validate, or recover one of these files independently of the SDK.
 
 The format is versioned. This document describes **format version 1**. All structs are little-endian
-and 64-bit; the SDK only supports 64-bit Apple platforms and rejects anything else on recovery.
+and 64-bit; the SDK only supports 64-bit Apple platforms. A file written under another page size or
+pointer size is reported as unsupported on recovery (kept, not parsed).
 
 ## 1. Why the format exists
 
@@ -52,8 +53,8 @@ change across future format versions — follows it. The file ends with a **froz
   request must be greater than 128 KB and at most 10 MB, then rounded up to a page).
 - **`footer_bytes`** is two pages: one read/write *control page* followed by one write-once
   *metadata page*.
-- **`page_size`** is `vm_page_size` at creation time (16 KB on Apple-silicon devices and macOS, 4 KB
-  on the x86_64 simulator). It is recorded in the trailer so recovery never has to assume it.
+- **`page_size`** is `vm_page_size` at creation time (16 KB on arm64, 4 KB on x86_64). It is recorded
+  in the trailer so recovery never has to assume it.
 
 ### 2.1 Why the metadata is at the tail
 
@@ -184,18 +185,21 @@ the hot path. The sequence:
 2. Read `emb_profile_ident_t` at `EOF − 16`; validate `magic`; dispatch on `format_version` (§5).
 3. For v1, read `emb_profile_trailer_v1_t` immediately before the identity and validate it:
    `page_size` and `pointer_bytes` must match this build, or the file is reported unsupported (kept,
-   not parsed: it was written under another environment, such as a 4 KB-page simulator, and is not
-   damaged). `record_header_bytes` must match; `data_capacity` must be non-zero, page-aligned, and
-   consistent with the real file size (`data_capacity + footer_bytes == file_size`). Any of those
-   mismatches → the file is treated as corrupt and discarded.
-4. Read `write_pos` / `oldest_pos` from the control block and validate them
-   (`oldest_pos <= write_pos` and `write_pos − oldest_pos <= data_capacity`). Inconsistent → discard.
+   not parsed: it was written under another environment, such as an x86_64 simulator's 4 KB pages, and
+   is not damaged). `record_header_bytes` must match; `data_capacity` must be non-zero, page-aligned, no
+   larger than the file, and consistent with the real file size (`data_capacity + footer_bytes ==
+   file_size`); `footer_bytes` must hold at least the two footer pages and `footer_offset` must equal
+   `data_capacity`. Any of those mismatches, or a file too small to hold the identity and trailer → the
+   file is treated as corrupt and discarded.
+4. Read the descriptor's `created_uptime_ns`, then `write_pos` / `oldest_pos` from the control block, and
+   validate the positions (`oldest_pos <= write_pos` and `write_pos − oldest_pos <= data_capacity`).
+   Inconsistent → discard. Equal positions → nothing to emit (an empty session, reported complete).
 5. Walk records from `oldest_pos` toward `write_pos`, emitting each valid record.
 
-**Torn-tail tolerance.** A crash mid-write can leave one partially written record at the head of the
-ring. The walk stops cleanly at the first record that is:
+**Early stops.** The walk never skips past a record it cannot trust, since a bad header leaves the
+stride to the next record unknown. It stops cleanly at the first record that is:
 
-- **torn** — the seqlock value is odd (the writer died mid-record), or
+- **torn** — the seqlock value is odd (a record caught mid-write), or
 - an **unflushed / zeroed** slot — `frame_count == 0`, or
 - **garbage** — `frame_count > EMB_MAX_STACK_FRAMES`, or
 - an **overrun** — the record's size exceeds the committed span (`write_pos − pos`), or
@@ -205,8 +209,14 @@ ring. The walk stops cleanly at the first record that is:
   zero-fill only until the ring first wraps, and after that it holds the previous lap's bytes, which
   can otherwise parse as plausible records.
 
-Everything committed before that point is recovered; the partial tail is dropped, and the walk reports
-that it stopped before `write_pos` (`emb_profile_recover`'s `stopped_early_out`) so the caller knows the
+An ordinary crash does not cause any of these. The writer seals a record (even `seq`) before it advances
+`write_pos`, so a record a crash interrupts lies past `write_pos`, outside the span the walk visits, and
+the walk reaches `write_pos`. A stop inside the committed span means damage: typically the control page
+reaching disk ahead of the data pages after power loss or a kernel panic, or corruption. A span left
+that is shorter than a header also counts as an early stop.
+
+Everything before the stop is recovered and the records after it are dropped. The walk reports that it
+stopped before `write_pos` (`emb_profile_recover`'s `stopped_early_out`) so the caller knows the
 session is incomplete. Comparing on the remaining span (`write_pos − pos`, a subtraction that cannot
 underflow) rather than `pos + size` avoids an integer-overflow edge case on a crafted file and keeps
 every read inside the double mapping.
@@ -227,7 +237,7 @@ data region:
   before it can reach any metadata. This costs one page of address space, no RAM and no file bytes.
 - **Write-once pages made read-only.** After the descriptor / trailer / identity are written at
   create time, the metadata page is dropped to read-only (`mprotect(PROT_READ)`), so any stray store
-  into it faults immediately. The control page stays writable (it is updated every sample).
+  into it faults immediately. This is best-effort: if the `mprotect` fails the store is used anyway. The control page stays writable (it is updated every sample).
 
 Converting silent footer corruption into an immediate fault is a net win: the on-disk metadata stays
 intact (the file stays recoverable), every sample written before the runaway survives, and the fault
@@ -235,18 +245,20 @@ itself is a crash the next launch recovers from.
 
 ## 8. Where the files live & data protection
 
-- The **directory is provided by the caller** (`ProfilingEngine.start(directory:)`); the profiling
+- The **directory is provided by the caller** (`ProfilingStorage.file(directory:sessionId:)`); the profiling
   module does no path policy of its own. There is **one file per session**, named
-  `<session-id-hex>.embprof` (the 16-byte session id rendered as 32 hex characters). The active
+  `<session-id-hex>.embprof` (the 16-byte session id rendered as 32 lowercase hex characters). The file is
+  opened with `O_TRUNC`, so a second session started with the same id destroys the first one's file. The active
   session's file belongs to the current process; any *other* `.embprof` file present at launch is a
   previous session that may be recoverable.
 - **iOS data protection:** on data-protection platforms the file is created with protection class B
   (`NSFileProtectionCompleteUnlessOpen`), so an open file keeps accepting writes while the device is
   locked (the SDK holds it open for the whole session). Without this, late samples would be lost when
   the screen locks. This is not applied on macOS. On a device the create fails, and removes the
-  file, if the class cannot be set (other than on a volume without data protection) or the file
-  reads back as class A (`NSFileProtectionComplete`), since a write into a class A mapping faults
-  once the device locks. On the simulator, setting the class stays best-effort.
+  file, if the class cannot be set (other than on a volume without data protection: `ENOTSUP` or
+  `EINVAL`) or, once set, the file reads back as class A (`NSFileProtectionComplete`), since a write
+  into a class A mapping faults once the device locks. On the simulator, setting the class stays
+  best-effort.
 
 ## 9. Versioning & forward-compatibility
 
@@ -266,6 +278,7 @@ Recovery can happen after an SDK update, so forward-compatibility is built in:
 The descriptor carries `image_table_offset` / `image_table_bytes`, both **0 in v1**. They reserve
 space for an optional per-file **image table** (binary UUID + load address + path) that would let a
 recovered session be symbolicated entirely from its own file, without correlating against the live
-process's image list. v1 emits raw return addresses plus the `session_id`; symbolication of recovered
-samples is handled by the host SDK using its per-session image list. Because the format is
-tail-versioned, an image table can be added later without a breaking format change.
+process's image list. v1 emits raw return addresses plus the `session_id`, and nothing in the SDK
+symbolicates recovered samples today: the engine records no image list, so whoever symbolicates them
+needs the previous process's images from somewhere else. Because the format is tail-versioned, an image
+table can be added later without a breaking format change.

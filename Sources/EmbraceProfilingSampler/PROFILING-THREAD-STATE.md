@@ -26,8 +26,8 @@ on a lock or I/O, or idle in the runloop's `mach_msg`).
 
 ## 2. Captured *before* the thread is suspended
 
-The sampler captures `thread_info` in the pre-suspend window (where it already reads the stack
-bounds), **not** inside the suspended window, for two reasons:
+The sampler captures `thread_info` (the run state and the idle/swapped flags) in the pre-suspend
+window (where it already reads the stack bounds), **not** inside the suspended window, for two reasons:
 
 1. **It reads the genuinely-running state.** A thread we have suspended has `suspend_count ≥ 1`;
    whether `thread_suspend` also perturbs `run_state` is an XNU internal we don't want to depend on.
@@ -58,8 +58,10 @@ typedef enum {                                   // fits in uint8_t
 
 A `_Static_assert` in `emb_ring_buffer.h` locks these values to the Mach constants so a future header
 change can't silently desync them. `UNKNOWN = 255` is a value Mach never returns; it means "couldn't
-capture." If a future OS returns a `run_state` outside the known set, it is stored **raw** (still
-forward-compatible), and the Swift side maps any unrecognized value to `.unknown`.
+capture"; the sampler stores it when `thread_info` fails, and then writes no idle or swapped flag. If a
+future OS returns a `run_state` outside the known set, it is stored **raw** (still forward-compatible),
+and the Swift side maps any unrecognized value to `.unknown`, so `.unknown` means "not captured or
+unrecognized".
 
 On the Swift side this surfaces as `ProfilingSample.threadState`:
 

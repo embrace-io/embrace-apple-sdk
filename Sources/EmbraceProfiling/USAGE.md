@@ -124,7 +124,7 @@ func start(configuration: ProfilingConfiguration = .default,
 
 func stop()                    // non-blocking, idempotent
 var state: ProfilingEngine.State
-var isActive: Bool             // STARTING, RUNNING or STOPPING; polling it reaps an exited worker
+var isActive: Bool             // STARTING, RUNNING or STOPPING; polling it reaps an exited worker (joins it)
 var isCapturing: Bool          // RUNNING and not paused
 func waitUntilInactive(timeout: TimeInterval) -> Bool   // blocks; not on the main thread
 ```
@@ -164,6 +164,11 @@ reaped when something polls `isActive` (or calls `start`). `isCapturing` goes `f
 begins, which is **not** the same as the worker being gone: it may still write to the buffer until
 `isActive` returns `false`.
 
+`isActive` does the reaping itself, synchronously on the polling thread: when it finds the worker exited, it
+joins it before it answers `false`. It is also `false` while another thread is in the middle of that join,
+so `false` means the worker has exited, and a `start` in that instant can still return
+`.previousSessionStopping` until the join finishes.
+
 `waitUntilInactive(timeout:)` polls `isActive` every millisecond until it is `false` (returning `true`) or
 the timeout passes (returning `false`). It blocks, so call it off the main thread:
 
@@ -175,11 +180,13 @@ DispatchQueue.global(qos: .utility).async {
 }
 ```
 
-Samples stay readable after `stop()`. They are discarded by the **next successful `start`**: a same-capacity
-in-memory restart resets the existing buffer, a different capacity allocates a new one, and a file-backed
-start always creates a new file. A `start` that fails after tearing the old backing down (for example a
-file-backed `.storageSetupFailed`) has already discarded the earlier in-memory samples. Retrieve what you
-need before you start again.
+Samples stay readable after `stop()`. The next `start` that finds the sampler inactive discards them as it
+sets up its backing: a same-capacity in-memory restart resets the existing buffer, a different capacity
+allocates a new one, and a file-backed start always creates a new file. That happens before the sampler is
+started, so a `start` that then fails (`.resourceAllocationFailed`, `.storageSetupFailed`,
+`.samplerStartFailed`) has already discarded the earlier in-memory samples. A `start` that returns `.busy`,
+`.alreadyActive`, `.configMismatch`, `.previousSessionStopping` or `.faulted` touches nothing. Retrieve what
+you need before you start again.
 
 ## 5. Pause and resume (event-driven capture)
 
@@ -215,7 +222,9 @@ ProfilingEngine.shared.pause()     // work ends
   visible. While `.starting` the flag is already set but `state` does not carry it.
 - Pausing does not discard anything. Samples already captured stay readable; there is simply a time gap.
 - The worker keeps its cadence while paused, and a toggle is not a wake-up, so however fast you toggle,
-  the interval stays a cap on how often the main thread is suspended. Why it is a flag and not a state:
+  the main thread is suspended no more often than the session's own cadence allows. That cadence is the
+  configured interval, except that after a slow tick the worker catches up with shorter gaps, down to
+  `minSamplingIntervalMs`. Why it is a flag and not a state:
   [ARCHITECTURE.md section 7.2](ARCHITECTURE.md#72-pause-and-resume).
 
 **Pause and resume are a toggle, not a counter.** Two overlapping spans will pause the engine when the
@@ -449,7 +458,10 @@ throws `RecoveryListError`:
 | `.ioError(errno:)` | The directory could not be read, or the path is not a directory (`ENOTDIR`). | Log it; retry next launch. |
 
 A `RecoverableSession` carries `sessionId` (the `ProfilingSessionID` the session was started with, parsed
-from the file name), `lastModified`, `byteSize` and `status`. Its file URL is internal, so you act on it only through `recover(_:)` and `delete(_:)`.
+from the file name), `lastModified`, `byteSize` and `status`. `lastModified` is the file's modification time,
+only approximately when the last sample was written. `byteSize` is the file's size on disk, which is fixed
+at creation (the page-aligned capacity plus two pages), so it says nothing about how many samples the file
+holds. Its file URL is internal, so you act on it only through `recover(_:)` and `delete(_:)`.
 
 | `status` | Meaning |
 |---|---|
@@ -541,9 +553,9 @@ thread.
 | `flush`, `finalizeStorage` | Spins up to 10 ms; return `.busy` on contention. | |
 | `recoverableSessions`, `recover`, `delete` | Filesystem I/O (`recover` maps the file). | Off the main thread. `recoverableSessions` and `delete` spin up to 250 ms on the gate, then report `.busy` rather than guess. |
 
-The internal gate is a plain atomic flag, never a kernel-owned lock, so a contended call sleeps and times
-out instead of blocking behind a suspended main thread; that is why contended calls return
-`.busy` or do nothing. The reasoning is in
+The internal gate is a plain atomic flag, never a kernel-owned lock, so a contended call sleeps and gives
+up after its timeout instead of waiting out a suspension of the main thread (which lasts forever if a
+failed resume leaves it suspended); that is why contended calls return `.busy`. The reasoning is in
 [ARCHITECTURE.md section 8](ARCHITECTURE.md#8-concurrency-model).
 
 **The sampler only ever samples the main thread.** If the module was loaded from a background thread
@@ -609,8 +621,9 @@ tracked in [DECISIONS.md section 8](DECISIONS.md#8-open-issues-and-follow-ups).
 1. **`stop()` is not "stopped".** Wait with `waitUntilInactive(timeout:)` before restarting, finalizing or
    assuming the buffer is quiet; `isCapturing == false` is not enough, and `start` right after `stop` can return
    `.previousSessionStopping` or `.started` depending on timing (section 4).
-2. **Retrieve before any successful `start`.** A restart discards the previous samples, and a failed
-   file-backed `start` has already torn down the old backing (section 4).
+2. **Retrieve before any `start`.** A `start` that finds the sampler inactive discards the previous
+   samples as it sets up, so even one that then fails (`.storageSetupFailed`, `.samplerStartFailed`) has
+   already taken them (section 4).
 3. **Finalize last, and only after retrieving.** `finalizeStorage()` discards the on-disk samples, and does
    nothing while the worker is alive, after a fault, or when the gate is contended; check that it returned
    `.finalized`. Finalize before

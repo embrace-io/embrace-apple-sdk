@@ -34,7 +34,8 @@ reference.
 - A fallback stack-walker hook in the C layer (not wired up; see
   [DECISIONS.md section 8](DECISIONS.md#8-open-issues-and-follow-ups)).
 - iOS, tvOS and macOS. On watchOS `thread_suspend` is unavailable, so the C code is compiled out and
-  every Swift entry point returns `.notSupported`, `false`, `nil` or an empty value.
+  `start` returns `.notSupported` and every other Swift entry point returns `false`, `.notStarted`,
+  `.notFileBacked`, `.idle` or an empty value ([USAGE.md section 10](USAGE.md#10-watchos)).
 
 The module is not yet consumed by the rest of the SDK, and it is not exported as a library product
 (section 10).
@@ -68,7 +69,8 @@ Sources/
     ├── ProfilingEngine.swift           (start / stop / pause / retrieve / flush / finalize)
     ├── ProfilingRecovery.swift         (recoverableSessions / recover / delete + their types)
     ├── ProfilingConfiguration.swift
-    ├── ProfilingSample.swift           (ProfilingSample, ProfilingResult, ThreadState)
+    ├── ProfilingStorage.swift          (ProfilingSessionID, ProfilingStorage)
+    ├── ProfilingSample.swift           (ProfilingSample, StackFrames, ProfilingResult)
     ├── ARCHITECTURE.md
     ├── DECISIONS.md
     └── USAGE.md
@@ -100,7 +102,7 @@ the private `source/emb_profiling_internal.h`.
                     │       ProfilingEngine       │  Swift, public API
                     │  (singleton, CAS gate)      │
                     └───────┬─────────────┬───────┘
-          in-memory start   │             │  start(directory:)
+          in-memory start   │             │  start(storage: .file(...))
                             │             ▼
                             │   ┌─────────────────────┐
                             │   │  emb_profile_store  │  C: owns the file, the mappings,
@@ -208,22 +210,23 @@ frame buffer.
 The main thread's Mach port is cached by a `__attribute__((constructor))` when the library loads on
 the main thread (the common case for statically linked SwiftPM targets). If it loaded elsewhere
 (for example `dlopen` on a background thread), `emb_sampler_start` resolves it on the first call
-made from the main thread and returns an error until then, which the engine reports as
-`.samplerStartFailed`.
+made from the main thread and returns `NO_MAIN_THREAD` until then, which the engine reports as
+`.samplerStartFailed(.noMainThread)`.
 
 The worker runs at `QOS_CLASS_USER_INITIATED`, one tier below the main thread's user-interactive
 class: prompt enough to keep the suspend window short, not competing with the main thread.
 
 Per tick, while the state is `RUNNING`:
 
-1. If paused, skip to the sleep (step 8).
+1. If paused, skip to the sleep at the end of the tick.
 2. Resolve the main thread's stack bounds.
 3. Call `thread_info(THREAD_BASIC_INFO)` for the run state and the idle/swapped flags. This is a
    `mach_msg` RPC, so it runs before the suspend ([PROFILING-THREAD-STATE.md](../EmbraceProfilingSampler/PROFILING-THREAD-STATE.md)
    section 2).
 4. `thread_suspend(main)`.
 5. Take the timestamp, run `emb_stack_walk`, and if the walk yielded fewer than `min_frames` and a
-   fallback walker is configured, run it.
+   fallback walker is configured, run it. A fallback result of 0 or less drops the sample: it replaces
+   even the frames the primary walk had captured.
 6. `thread_resume(main)`.
 7. If at least one frame was captured, `emb_ring_buffer_write` with the thread state and flags
    (`IDLE`, `SWAPPED`, `TRUNCATED`).
@@ -243,35 +246,48 @@ Described in sections 5 and 6.
 ### 4.5 `ProfilingEngine` — the Swift façade
 
 A singleton (`ProfilingEngine.shared`). It owns the backing (ring buffer or store), a read-side
-scratch buffer the same size as the ring, the active configuration, and in file-backed mode the
+scratch buffer the same size as the ring, the active session (`ActiveSession`: the configuration, the
+storage and the `paused` argument the running session was started with), and in file-backed mode the
 active session's file name. All of that mutable state is protected by an atomic-bool CAS gate, not a
 kernel-aware lock (section 8).
 
 State queries are deliberately overlapping:
 
+- `state`: one read of the C state machine as a `ProfilingEngine.State`: `.idle`, `.starting`,
+  `.running(paused:)`, `.stopping` (`STOPPING`, `ZOMBIE` and `REAPING`) or `.faulted(reason:)`. The pause
+  flag is carried only by `.running`, so a stale flag is never visible. It never reaps.
 - `isCapturing`: `RUNNING` and not paused. Samples are flowing right now.
 - `isActive`: `STARTING`, `RUNNING` or `STOPPING`. The worker may still touch the buffer, so it must
-  not be freed. Polling it also reaps a finished worker (joins the thread and moves `ZOMBIE` to
-  `STOPPED`).
-- `isPaused`: the pause flag, reported only while `RUNNING` or `STARTING`.
-- `isFaulted` / `faultReason`: the terminal error state and its description.
+  not be freed. Polling it also reaps a finished worker: in `ZOMBIE` it joins the thread on the polling
+  thread and moves the sampler to `STOPPED` before it answers. It is `false` in `REAPING` (another
+  thread is mid-join) and in `FAULTED`.
+- `waitUntilInactive(timeout:)`: polls `isActive` every millisecond until it is `false` or the timeout
+  passes. It blocks, so not on the main thread.
 
 `retrieveSamples` copies the matching records out of the ring into the scratch buffer with
 `emb_ring_buffer_read_range`, then parses them in two passes: the first sums frame counts, the
-second fills one flat `[UInt]` and a parallel `[ProfilingSample]` whose `frameRange` indexes into it.
-That is two heap allocations per call regardless of sample count. Because the scratch buffer is as
-large as the ring, a read never truncates.
+second fills one flat `[UInt]` and a `[ProfilingSample]` whose `frames` are `StackFrames` views into it.
+No sample allocates its own frames; the cost is those two arrays plus a short-lived array of pending
+records, whatever the sample count. Because the scratch buffer is as large as the ring, a read never
+truncates.
 
 ### 4.6 Value types
 
 - `ProfilingConfiguration`: an immutable, validated value. Its defaults, valid ranges and the validation
   rules are in [USAGE.md section 3](USAGE.md#3-configuration).
-- `ProfilingSample`: `timestamp`, a `frameRange` into the flat frames array, `threadState`, and `flags`
-  (`ProfilingSample.Flags`, an `OptionSet` of `.idle`, `.swapped` and `.truncated`).
-- `ThreadState`: the Swift mirror of Mach's `TH_STATE_*`; any unrecognized stored byte maps to `.unknown`
+- `ProfilingSample`: `timestamp`, `frames` (a `StackFrames`), `threadState`, and `flags`
+  (`ProfilingSample.Flags`, an `OptionSet` of `.idle`, `.swapped` and `.truncated`). Equality compares
+  the addresses, not where they sit in a result's array.
+- `StackFrames`: a zero-based `RandomAccessCollection` of `UInt` over the result's shared frame array,
+  so `frames[0]` is that sample's first frame and building one copies nothing.
+- `ProfilingSample.ThreadState`: the Swift mirror of Mach's `TH_STATE_*`, nested in `ProfilingSample`;
+  `.unknown` stands for "not captured" and for any stored byte this build does not recognize
   (cases and raw values: [PROFILING-THREAD-STATE.md](../EmbraceProfilingSampler/PROFILING-THREAD-STATE.md)
   section 3).
-- `ProfilingResult`: `[ProfilingSample]` plus the shared `[UInt]` frames, with `frames(for:)`.
+- `ProfilingResult`: `[ProfilingSample]` plus the shared `[UInt]` frames the samples view.
+- `ProfilingSessionID` and `ProfilingStorage`: a session's identity (a wrapper over a `UUID`, whose
+  32-digit hex string names the file) and where it keeps its samples (`.inMemory` or
+  `.file(directory:sessionId:)`).
 
 ### 4.7 Per-sample thread state and flags
 
@@ -285,7 +301,7 @@ Swift API, from `retrieveSamples` and from recovery alike, as `ProfilingSample.t
 
 ## 5. File-backed persistence
 
-Passing a `directory` to `start` makes the session file-backed. The sampler writes into mapped file
+Passing `storage: .file(directory:sessionId:)` to `start` makes the session file-backed. The sampler writes into mapped file
 memory exactly as it writes into anonymous memory, with no I/O on the hot path, and the kernel owns the
 dirty `MAP_SHARED` pages, so when the process dies for any reason they still reach the file. The format
 is specified in [PROFILING-DISK-FORMAT.md](../EmbraceProfilingSampler/PROFILING-DISK-FORMAT.md): layout,
@@ -295,7 +311,7 @@ section covers only how the engine and the store drive it.
 
 ### 5.1 What `emb_profile_store_create` builds
 
-- The file is `<directory>/<session-id as 32 hex chars>.embprof`, opened `O_CREAT | O_TRUNC |
+- The file is `<directory>/<sessionId.hexString>.embprof` (32 lowercase hex digits), opened `O_CREAT | O_TRUNC |
   O_NOFOLLOW`, mode 0600, and pre-sized once with `ftruncate` to `data_capacity + footer_bytes`. It is
   never appended to.
 - One anonymous `PROT_NONE` reservation of `2 x data_capacity + guard + footer` bytes is carved up with
@@ -316,31 +332,34 @@ section covers only how the engine and the store drive it.
 
 - A file-backed `start` always creates a new file. It first tears down any previous backing (the
   earlier store is unmapped, not finalized and not deleted), then builds the store. `O_TRUNC` means
-  reusing a `sessionId` truncates the earlier file.
+  reusing a `sessionId` truncates the earlier session's file, whose samples are gone.
 - A same-capacity in-memory restart reuses the existing buffer and resets it. A file-backed restart
   does not reset or reuse a file, and the engine never calls `emb_profile_store_reset` (it exists
   only for tests, declared in the test-support target).
-- Setup failures (`mkdir`, a `sessionId` that is not 16 bytes, `open`/`ftruncate`/`mmap`, the
-  read-buffer allocation) return `.storageSetupFailed(reason:)` and leave the engine with no backing.
-  If the store was built but a later step fails (the read-buffer allocation, or the sampler refusing to
-  start), the engine tears the new backing down and removes the file this call created, which holds no
-  samples but would otherwise be listed as recoverable. Only that file: the previous session's file,
-  torn down earlier in the same call, stays on disk. A failure inside `emb_profile_store_create` itself
-  (`ftruncate`, `mmap`, or an allocation after `open`) unlinks the file it opened.
+- A directory that cannot be created returns `.storageSetupFailed(.createDirectory)`. A failure inside
+  `emb_profile_store_create` returns `.storageSetupFailed(.createStore(stage:errno:))`, where `stage` is
+  the C `emb_profile_store_stage_t` (open, protection, ftruncate, reserve, map or alloc), and the store
+  has unlinked the file it opened. A read buffer that cannot be allocated returns
+  `.resourceAllocationFailed(.readBuffer)`, and a store without a ring buffer
+  `.storageSetupFailed(.storeBufferUnavailable)`. Each leaves the engine with no backing. If the store
+  was built but the sampler then refuses to start, the engine tears the new backing down and removes
+  the file this call created, which holds no samples but would otherwise be listed as recoverable. Only
+  that file: the previous session's file, torn down earlier in the same call, stays on disk.
 - After `stop()` the store stays mapped, so `retrieveSamples`, `flush` and `finalizeStorage` keep
   working on the stopped session. It is released by the next `start`.
-- `start(directory:)` does synchronous filesystem work (`createDirectory`, `open`, `ftruncate`,
+- A file-backed `start` does synchronous filesystem work (`createDirectory`, `open`, `ftruncate`,
   `mmap`) on the calling thread and holds the engine gate while it does. Call it off the main
   thread.
 
 ### 5.3 `flush` and `finalizeStorage`
 
-Both take the engine gate (section 8), do nothing in in-memory mode, and do nothing silently if the gate is
-contended. `flush()` issues `msync(MS_ASYNC)` over the data region and the footer. It runs concurrently
+Both take the engine gate (section 8). In in-memory mode both return `.notFileBacked`, and if the gate is
+contended both return `.busy` and do nothing. `flush()` returns `.flushed` after it issues `msync(MS_ASYNC)` over the data region and the footer. It runs concurrently
 with the live writer by design: a page flushed mid-write is flushed again later, and recovery discards a
 partial record. `finalizeStorage()` writes the version-0 tombstone into the identity, which marks the
-whole file "disregard", and refuses while `emb_sampler_is_active()` is true or the sampler is `FAULTED`
-(`retrieveSamples` cannot read a faulted session, so its file is left for recovery). When to call them,
+whole file "disregard", and refuses while `emb_sampler_is_active()` is true (`.stillActive`) or the
+sampler is `FAULTED` (`.faulted`: `retrieveSamples` cannot read a faulted session, so its file is left
+for recovery). It returns `.finalized` only when it wrote the tombstone. When to call them,
 and the ordering that makes them safe (wait for `!isActive`, retrieve first), is in
 [USAGE.md sections 7.2 and 7.3](USAGE.md#72-flushing). Why `flush` is only a best-effort narrowing of the
 power-loss window is in PROFILING-DISK-FORMAT.md section 1 and DECISIONS PS-8.
@@ -360,14 +379,15 @@ tombstone rules and torn-tail rules are specified in
    │
    ▼
  recoverableSessions(in: dir)           cheap: directory listing + 16-byte identity peek per file
-   │   skips the active session's file, files without the .embprof extension, and anything
-   │   NOT_OURS or INDETERMINATE;  sorted oldest-first by modification time
+   │   skips the active session's file, files without the .embprof extension or whose stem is not a
+   │   session id, and anything NOT_OURS or INDETERMINATE; sorted oldest-first by modification time;
+   │   throws RecoveryListError (.busy, .ioError) instead of listing when it cannot be sure
    ▼
  [RecoverableSession]   status: .recoverable | .finalized
    │
-   ├─ recover(session) ───▶ SessionRecoveryResult    .recovered(ProfilingResult) | .finalized
-   │                                                 | .unreadable(RecoveryFailure) | .notSupported
-   └─ delete(session) ────▶ Bool   removes the file; refuses the active session's file
+   ├─ recover(session) ───▶ SessionRecoveryResult    .recovered(ProfilingResult, isComplete:) | .finalized
+   │                                                 | .unreadable(RecoveryFailure)
+   └─ delete(session) ────▶ DeleteResult   removes the file; refuses the active session's file
 ```
 
 ### 6.1 Peek, then recover
@@ -394,18 +414,19 @@ ran: an interrupted create leaves a zeroed identity, which peek reports as `NOT_
 `emb_profile_store_reset`, but the engine never calls that function (only tests do), so a crash mid-reset
 cannot reach the Swift API.
 
-### 6.3 Torn tails and partial recovery
+### 6.3 Early stops and partial recovery
 
 The record walk stops at the first untrustworthy record and returns OK with what came before it; the
 rules are in PROFILING-DISK-FORMAT.md section 6 and the reasoning (it never skips ahead, because a bad
 header means the stride to the next record is unknown) is DECISIONS PS-14. The walk reports whether it
 reached `write_pos` (`stopped_early_out`), and `recover(_:)` passes that on as
-`ProfilingResult.recoveryStoppedEarly`, so a partial recovery is distinguishable from a complete one.
+`isComplete: false` in `.recovered`, so a partial recovery is distinguishable from a complete one.
 
 After an ordinary process death, the span between `oldest_pos` and `write_pos` contains only sealed
-records, because `write_pos` advances after the record is sealed. The torn-tail checks matter when
-the footer reached disk ahead of the data pages (for example after the device lost power with a
-partial writeback): before the ring first wraps, an un-flushed data page is still the zero fill from
+records, because `write_pos` advances after the record is sealed: a record a crash interrupts lies past
+`write_pos`, so an ordinary crash reports `isComplete: true`. An early stop means damage inside the
+committed span. The usual cause is the footer reaching disk ahead of the data pages (for example after
+the device lost power with a partial writeback): before the ring first wraps, an un-flushed data page is still the zero fill from
 `ftruncate`, so the walk sees `frame_count == 0` and stops cleanly. After a wrap such a page holds the
 previous lap's records, and the walk stops at the first record whose timestamp is older than the one
 before it (or than the file's creation time).
@@ -466,9 +487,10 @@ caller wins a `start` and exactly one wins the reap.
 - **FAULTED.** A failed suspend or resume means the main thread's port is dead or the thread is gone,
   a failed ring write or detected corruption means the buffer is untrustworthy, and a state-machine
   violation means a bug. In each case the sampler stores `FAULTED` and abandons the worker rather
-  than joining a thread that may be stuck. Production treats it as permanent for the process: `start`
-  returns `.faulted(reason:)`, `retrieveSamples` returns `.faulted(reason:)`, `finalizeStorage()` does
-  nothing, and the samples in a file-backed buffer are still on disk for recovery next launch. Only the
+  than joining a thread that may be stuck. Production treats it as permanent for the process: `state`
+  reports `.faulted(reason:)` (with the Mach error when a suspend or resume failed), `start` and
+  `retrieveSamples` return `.faulted(reason:)`, `finalizeStorage()` returns `.faulted` and does nothing,
+  and the samples in a file-backed buffer are still on disk for recovery next launch. Only the
   test-support API can reset it.
 
 ### 7.1 Start semantics in the engine
@@ -477,8 +499,8 @@ caller wins a `start` and exactly one wins the reap.
 
 | Situation | What happens |
 |---|---|
-| Sampler already active | Backing left untouched (the worker may be writing), and a `directory` passed now is ignored. Running or starting: `.alreadyActive`, or `.configMismatch` for a different configuration. Stopping, not yet reaped, or being reaped by another thread: `.samplerBusy`, checked before the backing is touched. Faulted: `.faulted`. |
-| Not active, `directory` given | Tear down any prior backing, create a **new file**, attach it. |
+| Sampler already active | Backing left untouched (the worker may be writing), and a `storage` passed now is ignored. Running: `.alreadyActive(ActiveSession)` for the same configuration and `paused`, `.configMismatch(active:)` otherwise. Starting (an earlier `start`'s worker has not reached `RUNNING`): `.alreadyActive`, whatever the arguments. Stopping, not yet reaped, or being reaped by another thread: `.previousSessionStopping`, checked before the backing is touched. |
+| Not active, `.file` storage given | Tear down any prior backing, create a **new file**, attach it. |
 | Not active, in-memory, same capacity as before | Reuse the buffer and **reset it**: earlier samples are gone. |
 | Not active, in-memory, first start or different capacity | Allocate a new buffer. |
 | Not active, in-memory, previous backing was file-backed | Unmap the store, then allocate a new buffer. |
@@ -489,8 +511,8 @@ holds until the engine itself starts the sampler, because every engine call to `
 the gate. "Active" can end at any moment, because the worker moves `STOPPING -> ZOMBIE` on its own and any
 `is_active()` call reaps it. So after an "active" snapshot `emb_sampler_start` can still return `OK`: the
 old worker exited and a fresh session now runs on the kept backing, which is the previous session's
-buffer or file rather than the `directory` and `sessionId` passed now. The engine stops that session at
-once and returns `.samplerBusy`, as it would have had the worker not finished yet; before stopping, a
+buffer or file rather than the `storage` passed now. The engine stops that session at
+once and returns `.previousSessionStopping`, as it would have had the worker not finished yet; before stopping, a
 worker that already reached `RUNNING` can add about one sample to the kept backing. A retry once
 `isActive` is `false` sets up the backing the caller asked for.
 
@@ -512,12 +534,13 @@ cadence.
 
 **Why a flag and not a state.** With a `PAUSED` state, `resume` would wake the worker mid-wait and
 sample immediately, so rapid pause/resume could suspend the main thread much faster than the
-configured interval. With a flag, the interval stays a hard cap on suspension frequency however fast
-callers toggle.
+configured interval. With a flag, toggling cannot raise the suspension rate however fast callers do it:
+the worker wakes only on its own schedule. That schedule is the configured interval, except that
+drift recovery after a slow tick can shorten a gap, down to `minSamplingIntervalMs`.
 
 - Pause and resume bypass the engine gate: one relaxed atomic store, safe to call at high frequency.
 - Both accept `RUNNING` and `STARTING`, so `start(); pause()` works synchronously, and return `false` in
-  any other state. `isPaused` reports `false` outside those two states, so a stale flag is never visible.
+  any other state. `state` carries the flag only in `.running(paused:)`, so a stale flag is never visible.
 
 ---
 
@@ -527,7 +550,7 @@ Four independent layers protect four different things:
 
 | Layer | Protects | Mechanism |
 |---|---|---|
-| Swift gate | `ringBuffer`, `readBuffer`, `readBufferSize`, `store`, `activeSessionFileName`, `activeConfiguration` | Atomic-bool CAS with a sleep-spin, giving up after 10 ms |
+| Swift gate | `ringBuffer`, `readBuffer`, `readBufferSize`, `store`, `activeSessionFileName`, `activeSession` | Atomic-bool CAS with a sleep-spin, giving up after 10 ms (250 ms for the recovery calls) |
 | C state machine | Sampler lifecycle; one worker at a time | CAS over `_Atomic int g_state` |
 | Pause flag | Whether the worker captures this tick | `_Atomic bool g_paused`, relaxed (section 7.2) |
 | Ring-buffer protocol | Sample data | `oldest_pos` eviction check, advisory seqlock, `seq_cst` fence |
@@ -536,20 +559,27 @@ What goes through the gate and what happens when it cannot be taken:
 
 | Call | Gate | If the gate times out |
 |---|---|---|
-| `start` | yes | `.operationInProgress` |
+| `start` | yes (after a check for a fault) | `.busy` |
 | `retrieveSamples` | yes | `.busy` |
-| `flush`, `finalizeStorage` | yes | silently does nothing |
-| `recoverableSessions` | briefly, to read the active file name | returns `[]` |
-| `delete` | briefly, same reason | returns `false` (never risks deleting the live file) |
-| `recover`, `stop`, `pause`, `resume`, the state queries | no | n/a |
+| `flush` | yes | `.busy` |
+| `finalizeStorage` | yes | `.busy` |
+| `recoverableSessions` | briefly, to read the active file name | throws `RecoveryListError.busy` |
+| `delete` | briefly, same reason | `.busy` (never risks deleting the live file) |
+| `recover`, `stop`, `pause`, `resume`, `state`, `isCapturing`, `isActive`, `waitUntilInactive` | no | n/a |
+
+`recoverableSessions` and `delete` wait up to 250 ms instead of 10 ms: they run off the main thread at
+launch, where waiting out a concurrent `start` beats failing.
 
 **Why a CAS gate and not `os_unfair_lock`.** This is the most load-bearing choice in the Swift layer.
-`os_unfair_lock` is kernel-tracked: a waiter blocks until the kernel says the owner released it. The
-sampler suspends the main thread, which may be holding any lock, including one of ours. With a
-tracked lock, a waiter would block on an owner that the sampler has suspended. With a plain atomic
-bool, a waiter spins briefly, times out and returns an error. The gate protects only Swift-side
-bookkeeping; sample data is protected by the ring-buffer protocol, so the writer and the readers
-never block each other. Do not replace the gate with a kernel-ownership-tracking lock.
+`os_unfair_lock` is kernel-tracked: a waiter blocks until the owner releases it. The sampler suspends
+the main thread, which may be holding any lock, including one of ours, so a waiter on a tracked lock
+can sit behind an owner the sampler has suspended. That is not a deadlock in the ordinary case: the
+suspension lasts microseconds and the waiter then proceeds. But the waiter has no bound, so it waits
+out the whole suspension, and for as long as it takes if the main thread is left suspended, which is
+what a failed `thread_resume` does before the sampler faults. With a plain atomic bool, a waiter spins
+briefly, gives up after 10 ms and returns `.busy`. The gate protects only Swift-side bookkeeping;
+sample data is protected by the ring-buffer protocol, so the writer and the readers never block each
+other. Do not replace the gate with a kernel-ownership-tracking lock.
 
 **Async-safe invariants.** Inside the suspend/resume window the sampler must not allocate, take locks,
 log, call libc that can block, or call into Swift or Objective-C. Stack bounds and `thread_info` are
@@ -571,18 +601,22 @@ correctness comes from the `oldest_pos` protocol and the fences.
 Everything is on `ProfilingEngine.shared` unless noted. [USAGE.md](USAGE.md) owns the signatures, the
 per-case result tables and the examples; this is only the map.
 
-- **Start and stop:** `start(configuration:directory:sessionId:)` (a `directory` makes it file-backed) and
-  `stop()` (non-blocking; poll `isActive`). Result cases: [USAGE.md section 4](USAGE.md#4-in-memory-lifecycle).
+- **Start and stop:** `start(configuration:storage:paused:)` (`storage: .file(directory:sessionId:)` makes it
+  file-backed) and `stop()` (non-blocking; poll `isActive` or call `waitUntilInactive(timeout:)`). Result
+  cases: [USAGE.md section 4](USAGE.md#4-in-memory-lifecycle).
 - **Capture gate:** `pause()` and `resume()` (section 7.2; [USAGE.md section 5](USAGE.md#5-pause-and-resume-event-driven-capture)).
 - **Read:** `retrieveSamples(from:through:)`, a `CLOCK_MONOTONIC_RAW` nanosecond range, valid while running
   or stopped ([USAGE.md section 6](USAGE.md#6-reading-samples)).
-- **Persistence:** `flush()` and `finalizeStorage()` (section 5.3).
-- **Recovery:** `recoverableSessions(in:)`, `recover(_:)` and `delete(_:)` (section 6;
+- **Persistence:** `flush()` and `finalizeStorage()` (section 5.3), returning `FlushResult` and
+  `FinalizeResult`.
+- **Recovery:** `recoverableSessions(in:)` (throws `RecoveryListError`), `recover(_:)` and `delete(_:)`
+  (returns `DeleteResult`) (section 6;
   [USAGE.md section 7.4](USAGE.md#74-recovering-at-the-next-launch), which has the `RecoverableSession`,
-  `SessionRecoveryResult` and `RecoveryFailure` cases and the intended reaction to each).
-- **State queries:** `isCapturing`, `isActive`, `isPaused`, `isFaulted`, `faultReason` (section 4.5).
-- **Value types:** `ProfilingConfiguration`, `ProfilingSample`, `ProfilingResult`, `ThreadState`
-  (section 4.6).
+  `SessionRecoveryResult`, `RecoveryFailure`, `RecoveryListError` and `DeleteResult` cases and the
+  intended reaction to each).
+- **State queries:** `state`, `isCapturing`, `isActive` and `waitUntilInactive(timeout:)` (section 4.5).
+- **Value types:** `ProfilingConfiguration`, `ProfilingSessionID`, `ProfilingStorage`, `ProfilingSample`
+  (with its nested `ThreadState` and `Flags`), `StackFrames` and `ProfilingResult` (section 4.6).
 
 ---
 
@@ -619,7 +653,7 @@ A short list. [DECISIONS.md](DECISIONS.md) has the reasoning, the alternatives a
 - **Terminal `FAULTED` with deliberate leaks.** `pthread_join` on a worker that may be stuck is worse
   than leaking a few KB.
 - **Thread state captured before the suspend**, to keep the suspended window short.
-- **Flat-frame `ProfilingResult`**: two allocations per retrieve.
+- **Flat-frame `ProfilingResult`**: samples view one shared frame array, with no per-sample allocation.
 - **`CLOCK_MONOTONIC_RAW` timestamps**, consistent with the rest of the SDK.
 - **A fallback-walker hook in C** with a signature matching KSCrash's
   `ksbt_captureBacktraceFromSuspendedMachThread`, left unwired.
@@ -658,5 +692,5 @@ A short list. [DECISIONS.md](DECISIONS.md) has the reasoning, the alternatives a
 
 [DECISIONS.md section 8](DECISIONS.md#8-open-issues-and-follow-ups) is the single list of open issues,
 follow-ups and unanswered review questions. The ones that most shape today's behavior: the fallback walker
-is not wired (`minFramesPerSample` has no effect). What a caller should do about it is in
+is not wired (the threshold that would trigger it is internal and has no effect). What a caller should do about it is in
 [USAGE.md section 11](USAGE.md#11-pitfalls).
