@@ -653,7 +653,9 @@
         func test_start_immediatelyAfterStop_handlesGracefully() {
             // Start, then immediately stop + start again. The second start
             // should get either .started (if shutdown completed) or
-            // .samplerBusy (if still shutting down). Never an error.
+            // .samplerBusy (if still shutting down, including when the worker
+            // exits mid-call). Never an error, and never .alreadyActive: the
+            // previous session is stopping and nothing runs for the caller.
             let config = ProfilingConfiguration(
                 samplingIntervalMs: 50, minSamplingIntervalMs: 10)
 
@@ -665,7 +667,7 @@
                 // Don't wait for full stop. Immediately try to start again.
                 let result = engine.start(configuration: config)
                 switch result {
-                case .started, .samplerBusy, .operationInProgress, .alreadyActive:
+                case .started, .samplerBusy, .operationInProgress:
                     break // All acceptable outcomes during shutdown race.
                 default:
                     XCTFail("Unexpected result during shutdown race: \(result)")

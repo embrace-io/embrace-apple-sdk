@@ -45,8 +45,8 @@
             let queue = DispatchQueue(
                 label: "test.concurrent.start", attributes: .concurrent)
             var okCount = 0
-            var busyCount = 0
-            var errorCount = 0
+            var joinedCount = 0
+            var otherCount = 0
             let lock = NSLock()
 
             let threadCount = 10
@@ -57,8 +57,8 @@
                     lock.lock()
                     switch result {
                     case EMB_SAMPLER_START_OK: okCount += 1
-                    case EMB_SAMPLER_START_BUSY: busyCount += 1
-                    default: errorCount += 1
+                    case EMB_SAMPLER_START_ALREADY_RUNNING, EMB_SAMPLER_START_IN_PROGRESS: joinedCount += 1
+                    default: otherCount += 1
                     }
                     lock.unlock()
                     group.leave()
@@ -67,12 +67,14 @@
 
             group.wait()
 
-            XCTAssertGreaterThanOrEqual(okCount, 1,
-                "At least one concurrent start should succeed")
-            XCTAssertEqual(errorCount, 0,
-                "No starts should return ERROR from a clean state")
-            XCTAssertEqual(okCount + busyCount, threadCount,
-                "All calls should be OK or BUSY (same config is idempotent)")
+            // Nothing stops the sampler, so exactly one call wins STOPPED -> STARTING and gets OK. The
+            // others find it STARTING (IN_PROGRESS) or RUNNING with the same config (ALREADY_RUNNING).
+            XCTAssertEqual(okCount, 1,
+                "Exactly one concurrent start should start a fresh session")
+            XCTAssertEqual(otherCount, 0,
+                "No start should return BUSY, CONFIG_MISMATCH or ERROR from a clean state")
+            XCTAssertEqual(okCount + joinedCount, threadCount,
+                "All calls should be OK, ALREADY_RUNNING or IN_PROGRESS (same config is idempotent)")
 
             emb_sampler_stop()
             _ = waitForSamplerToStop()

@@ -275,6 +275,53 @@
             XCTAssertEqual(Array(result.frames), [0xAA])
         }
 
+        /// `start` while the previous session is still stopping reports `.samplerBusy`, never
+        /// `.alreadyActive`, and does not create the caller's file; a retry once the worker is gone
+        /// starts the caller's session in the caller's file.
+        ///
+        /// A paused worker with a 1 s interval sleeps after its first tick and only sees the stop when it
+        /// wakes, which holds STOPPING open for about a second. A stop that lands in the microseconds
+        /// before that sleep ends STOPPING at once instead, and the start then returns `.started`; such a
+        /// cycle is stopped and retried with a new session id. `.samplerBusy` also covers the case where
+        /// the worker exits mid-call: start then stops the fresh session it got on the kept backing.
+        func test_start_whileStopping_returnsSamplerBusy_thenRetryUsesCallersSession() throws {
+            let engine = ProfilingEngine.shared
+            let config = ProfilingConfiguration(samplingIntervalMs: 1_000, minSamplingIntervalMs: 10, startPaused: true)
+            let first = [UInt8](repeating: 0xB0, count: 16)
+            func path(of sid: [UInt8]) -> String {
+                dir.appendingPathComponent(sid.map { String(format: "%02x", $0) }.joined() + ".embprof").path
+            }
+
+            var busySessionId: [UInt8]?
+            for attempt in 0..<5 where busySessionId == nil {
+                let second = [UInt8](repeating: 0xC0 | UInt8(attempt), count: 16)
+                XCTAssertEqual(engine.start(configuration: config, directory: dir, sessionId: first), .started)
+                var deadline = Date().addingTimeInterval(2)
+                while emb_sampler_get_state() != EMB_SAMPLER_RUNNING && Date() < deadline { usleep(1000) }
+
+                engine.stop()
+                let result = engine.start(configuration: config, directory: dir, sessionId: second)
+                switch result {
+                case .samplerBusy:
+                    busySessionId = second
+                    XCTAssertFalse(FileManager.default.fileExists(atPath: path(of: second)),
+                                   "a busy start must not set up the caller's file")
+                case .started:
+                    engine.stop()  // the worker had already exited, so this was a fresh start
+                default:
+                    XCTFail("expected .samplerBusy (or .started if the worker had already exited), got \(result)")
+                }
+
+                deadline = Date().addingTimeInterval(5)
+                while engine.isActive && Date() < deadline { usleep(1000) }
+                XCTAssertFalse(engine.isActive)
+            }
+            let second = try XCTUnwrap(busySessionId, "start never caught the sampler stopping")
+
+            XCTAssertEqual(engine.start(configuration: config, directory: dir, sessionId: second), .started)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: path(of: second)))
+        }
+
         /// Forces `emb_sampler_start` to fail after the engine has created the session file: with the
         /// cached main-thread port cleared, a start from a background thread cannot resolve the main
         /// thread, so the C layer reverts to STOPPED and returns ERROR (`.samplerStartFailed`).

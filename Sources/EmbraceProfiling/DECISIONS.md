@@ -307,7 +307,10 @@ on write failure, `STARTING` to `FAULTED` on a state violation).
 poll, and if it failed (already stopping, faulted) the state is already observable, so a return value
 adds nothing. A state violation does not overwrite an existing, more specific fault reason.
 
-**Status.** In effect. Source: [#579 body](https://github.com/embrace-io/embrace-apple-sdk/pull/579),
+**Status.** In effect. Since #909 `emb_sampler_stop` retries its CAS while the state it lost to is still
+`RUNNING` or `STARTING`: trying `RUNNING` then `STARTING` once each could miss a worker moving
+`STARTING -> RUNNING` between the two attempts and lose the stop, and the engine now stops a session
+right after starting it (EN-2). Source: [#579 body](https://github.com/embrace-io/embrace-apple-sdk/pull/579),
 [#579 r3179091716](https://github.com/embrace-io/embrace-apple-sdk/pull/579#discussion_r3179091716),
 [#579 r3189122691](https://github.com/embrace-io/embrace-apple-sdk/pull/579#discussion_r3189122691),
 [#579 r3179078687](https://github.com/embrace-io/embrace-apple-sdk/pull/579#discussion_r3179078687),
@@ -376,14 +379,20 @@ synchronous `start(); pause()` work.
 
 ### SA-7. `start` is idempotent; configs are compared field by field after clamping
 
-**Decision.** A second `start` with the same buffer and config returns `OK`; a different one returns
-`CONFIG_MISMATCH`. `max_frames` is clamped to 1024 before the comparison. Equality is a field-by-field
-function guarded by a `_Static_assert` on the struct size, not `memcmp`.
+**Decision.** A second `start` with the same buffer and config returns `ALREADY_RUNNING`; a different one
+returns `CONFIG_MISMATCH`. `OK` is returned only by the call that started a fresh session, and a `start`
+that finds another call's `STARTING` returns `IN_PROGRESS` without comparing. `max_frames` is clamped to
+1024 before the comparison. Equality is a field-by-field function guarded by a `_Static_assert` on the
+struct size, not `memcmp`.
 
 **Why.** Clamping after the check made a repeat call with the same original config look different.
-`memcmp` is unsafe because the struct has padding the caller may not have zeroed.
+`memcmp` is unsafe because the struct has padding the caller may not have zeroed. A distinct
+`ALREADY_RUNNING` lets a caller that chose its buffer from an earlier state snapshot (the Swift engine,
+see EN-2) tell a fresh session apart from one that was already there. `STARTING` is not compared
+because its owner may still be writing `g_config` and `g_buffer`, which are plain stores.
 
-**Status.** In effect (the `memcmp` in the thread was replaced). Source:
+**Status.** In effect (the `memcmp` in the thread was replaced). Until #909 the idempotent call returned
+`OK` and `STARTING` returned `BUSY`. Source:
 [#579 r3179068877](https://github.com/embrace-io/embrace-apple-sdk/pull/579#discussion_r3179068877),
 [#579 r3189106860](https://github.com/embrace-io/embrace-apple-sdk/pull/579#discussion_r3189106860).
 
@@ -471,12 +480,19 @@ once the gate's 10 ms wait runs out, instead of blocking.
 `.storageSetupFailed`, contention) is an expected condition, so callers switch over a value.
 
 **Alternatives.** Copilot suggested mapping the C `start` result directly when the sampler is active;
-the code now always calls `emb_sampler_start` and maps its result, using an `is_active` snapshot for
-the `.alreadyActive` versus `.started` distinction (see the open race below).
+the code always calls `emb_sampler_start` and maps its result. An `is_active` snapshot taken under the
+gate only chooses whether to keep the current backing. Until #909 it also chose between `.alreadyActive`
+and `.started`, so a worker that exited after the snapshot made a fresh session report `.alreadyActive`
+on the old backing, dropping a file-backed caller's `directory` and `sessionId`, and a `start` while
+`STOPPING` reported `.alreadyActive`. Now `OK` from C always means a fresh session: after an "active"
+snapshot the engine stops that session and returns `.samplerBusy`, and `BUSY` maps to `.samplerBusy`
+(the reasoning is in [ARCHITECTURE.md section 7.1](ARCHITECTURE.md#71-start-semantics-in-the-engine)).
 
 **Status.** In effect. Source: [#579 body](https://github.com/embrace-io/embrace-apple-sdk/pull/579),
 [#579 r3138152961](https://github.com/embrace-io/embrace-apple-sdk/pull/579#discussion_r3138152961),
-[#579 r3179180439](https://github.com/embrace-io/embrace-apple-sdk/pull/579#discussion_r3179180439).
+[#579 r3179180439](https://github.com/embrace-io/embrace-apple-sdk/pull/579#discussion_r3179180439),
+[#652 r3525362562](https://github.com/embrace-io/embrace-apple-sdk/pull/652#discussion_r3525362562)
+(the race).
 
 ### EN-3. Retrieval builds one flat frame array
 
@@ -996,13 +1012,6 @@ Agreed but not done:
   [#579 r3189094123](https://github.com/embrace-io/embrace-apple-sdk/pull/579#discussion_r3189094123),
   [#538 r3158740021](https://github.com/embrace-io/embrace-apple-sdk/pull/538#discussion_r3158740021),
   [#538 r3162012424](https://github.com/embrace-io/embrace-apple-sdk/pull/538#discussion_r3162012424).
-- **`wasActive` race in `start`.** `is_active()` is sampled under the gate, but the worker can finish
-  afterwards, so a genuine new session can report `.alreadyActive` and, in file-backed mode, skip
-  setup and drop the caller's session id. The code comment says the real fix is for the C layer to
-  say whether it started fresh, "tracked as a follow-up". Related: `start` while the sampler is `STOPPING`
-  also reports `.alreadyActive`.
-  [#652 r3525362562](https://github.com/embrace-io/embrace-apple-sdk/pull/652#discussion_r3525362562),
-  [#579 r3138152961](https://github.com/embrace-io/embrace-apple-sdk/pull/579#discussion_r3138152961).
 - **Sleep-free tests.** Danger flagged dozens of warnings about fixed sleeps in #718; the stated
   preference is to wait on a condition. See TS-2.
   [#538 r3159009827](https://github.com/embrace-io/embrace-apple-sdk/pull/538#discussion_r3159009827),

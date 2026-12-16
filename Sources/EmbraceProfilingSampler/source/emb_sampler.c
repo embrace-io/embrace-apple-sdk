@@ -387,13 +387,19 @@ emb_sampler_start_result_t emb_sampler_start(emb_ring_buffer_t *buffer, emb_samp
             atomic_store_explicit(&g_paused, config.start_paused, memory_order_relaxed);
             break;
         case EMB_SAMPLER_RUNNING:  // Already running; check if config+buffer match.
+            // Distinct from OK so a caller can tell "a session was already there" from "this call
+            // started one". A caller that picked its buffer from an earlier state snapshot needs that:
+            // only OK means a new worker is now writing to the buffer it passed.
             if (buffer == g_buffer && sampler_configs_equal(&config, &g_config)) {
-                return EMB_SAMPLER_START_OK;
+                return EMB_SAMPLER_START_ALREADY_RUNNING;
             }
             return EMB_SAMPLER_START_CONFIG_MISMATCH;
         case EMB_SAMPLER_FAULTED:  // We're permanently broken.
             return EMB_SAMPLER_START_ERROR;
         case EMB_SAMPLER_STARTING: // Someone else is starting.
+            // Not BUSY: a session is coming up, not going away. g_buffer/g_config are not compared,
+            // because the STARTING owner may still be writing them (they are plain, non-atomic stores).
+            return EMB_SAMPLER_START_IN_PROGRESS;
         case EMB_SAMPLER_STOPPING: // We haven't finished stopping yet.
         case EMB_SAMPLER_ZOMBIE:   // We haven't finished stopping yet.
         case EMB_SAMPLER_REAPING:  // We haven't finished stopping yet.
@@ -468,7 +474,18 @@ emb_sampler_start_result_t emb_sampler_start(emb_ring_buffer_t *buffer, emb_samp
 }
 
 void emb_sampler_stop(void) {
-    sampler_cas_multi(EMB_SAMPLER_RUNNING | EMB_SAMPLER_STARTING,  EMB_SAMPLER_STOPPING);
+    // sampler_cas_multi tries RUNNING first, then STARTING. If the worker moves STARTING -> RUNNING
+    // between those two attempts, both fail and a single pass loses the stop, leaving the session
+    // RUNNING. That window is exactly where a caller stops a session it has just started (the Swift
+    // engine does so when emb_sampler_start returns OK on a backing it kept), so retry while the state
+    // that defeated the CAS is still stoppable. Every retry needs another thread to have changed the
+    // state; the worker's STARTING -> RUNNING is one-way, so without a concurrent start this loops at
+    // most twice. Any other state (already STOPPING, ZOMBIE, FAULTED, ...) ends the loop as before.
+    const int stoppable = EMB_SAMPLER_RUNNING | EMB_SAMPLER_STARTING;
+    int actual;
+    do {
+        actual = sampler_cas_multi(stoppable, EMB_SAMPLER_STOPPING);
+    } while (actual != CAS_SUCCESS && (actual & stoppable) != 0);
 }
 
 bool emb_sampler_pause(void) {

@@ -125,13 +125,13 @@ on for at most 10 ms). With `directory == nil` it does no filesystem I/O.
 
 | Result | Meaning | What to do |
 |---|---|---|
-| `.started` | A fresh session began. The worker reaches `RUNNING` asynchronously, so `isCapturing` can be `false` for a moment; `pause()` and `resume()` already work. | Nothing. |
-| `.alreadyActive` | The sampler is active with the same configuration and buffer. `directory` and `sessionId` were **ignored**. Also returned if you call `start` while a previous session is still `STOPPING`. | Treat as success if you did not stop first. If you did, poll `isActive` until `false` and call `start` again. |
+| `.started` | This call began a fresh session. The worker reaches `RUNNING` asynchronously, so `isCapturing` can be `false` for a moment; `pause()` and `resume()` already work. | Nothing. |
+| `.alreadyActive` | A session is already running with the same configuration, or a previous `start`'s session is still coming up (its configuration is not compared then). Nothing changed: `directory`, `sessionId` and `bufferCapacityBytes` were **ignored**. Never returned while the previous session is stopping. | Treat as success. |
 | `.operationInProgress` | Another thread holds the internal gate (a concurrent `start`, `retrieveSamples`, `flush`, `finalizeStorage` or `recoverableSessions`/`delete`) for more than 10 ms. | Retry shortly. |
 | `.bufferCreationFailed` | In-memory only: the ring buffer or the read buffer could not be allocated. | Treat as memory pressure; try a smaller `bufferCapacityBytes` later, not in a loop. |
 | `.invalidConfiguration` | Fails the rules in section 3. | Fix the configuration. |
 | `.samplerStartFailed` | The C sampler refused: thread creation failed, or the main thread's Mach port is not known (section 8). | Log it. Do not loop. |
-| `.samplerBusy` | The previous session is still being stopped and reaped, or an in-memory restart could not reset the buffer because a reader was inside it. | Poll `isActive` until `false`, then retry once. |
+| `.samplerBusy` | The previous session is still being stopped and reaped (`STOPPING` or later), or an in-memory restart could not reset the buffer because a reader was inside it. Nothing was started and no backing was set up for this call. | Poll `isActive` until `false`, then retry once. |
 | `.configMismatch` | The sampler is running with a different configuration. | `stop()`, wait until `!isActive`, start again. |
 | `.faulted(reason:)` | The sampler is permanently faulted (section 9). | Stop trying for this process. |
 | `.storageSetupFailed(reason:)` | File-backed only: mkdir failed, `sessionId` was not 16 bytes, the store could not be created (the reason carries `errno`), or the read buffer could not be allocated. The engine is left with **no backing**. | Fix the cause (disk full, bad path) before retrying. Do not loop. |
@@ -338,7 +338,9 @@ DispatchQueue.global(qos: .utility).async {                  // never on the mai
   pass one. It is ignored in in-memory mode.
 - **`start` does blocking filesystem work on the calling thread** (`createDirectory`, `open`, `ftruncate`,
   `mmap`, `mprotect`) and never hops to another queue. Call it off the main thread.
-- A `start` on an already-active engine returns `.alreadyActive` and ignores `directory` and `sessionId`.
+- A `start` on a running engine returns `.alreadyActive` (or `.configMismatch`) and ignores `directory` and
+  `sessionId`. On an engine that is still stopping it returns `.samplerBusy` and creates no file; start
+  again once `isActive` is `false`.
 - A file-backed `start` that fails after creating its session file (for example `.samplerStartFailed`)
   removes that file, so it is not listed as recoverable next launch. It never removes an earlier
   session's file.
@@ -556,7 +558,7 @@ tracked in [DECISIONS.md section 8](DECISIONS.md#8-open-issues-and-follow-ups).
 
 1. **`stop()` is not "stopped".** Wait for `isActive == false` before restarting, finalizing or assuming the
    buffer is quiet; `isCapturing == false` is not enough, and `start` right after `stop` can return
-   `.alreadyActive`, `.samplerBusy` or `.started` depending on timing (section 4).
+   `.samplerBusy` or `.started` depending on timing (section 4).
 2. **Retrieve before any successful `start`.** A restart discards the previous samples, and a failed
    file-backed `start` has already torn down the old backing (section 4).
 3. **Finalize last, and only after retrieving.** `finalizeStorage()` discards the on-disk samples, and is a

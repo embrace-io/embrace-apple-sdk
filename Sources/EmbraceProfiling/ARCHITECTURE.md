@@ -435,10 +435,12 @@ caller wins a `start` and exactly one wins the reap.
    violation. The worker thread and the frame buffer are leaked on purpose.
 ```
 
-- **Start.** `start` first reaps a finished previous session, then CASes `STOPPED -> STARTING`. In
-  `RUNNING` it returns OK if the buffer and config are identical (idempotent) and `CONFIG_MISMATCH`
-  otherwise; in `STARTING`, `STOPPING`, `ZOMBIE` or `REAPING` it returns `BUSY`; in `FAULTED` it
-  returns an error.
+- **Start.** `start` first reaps a finished previous session, then CASes `STOPPED -> STARTING`. Only
+  the call that wins that CAS (and creates the worker) returns `OK`. In `RUNNING` it returns
+  `ALREADY_RUNNING` if the buffer and config are identical (idempotent) and `CONFIG_MISMATCH`
+  otherwise; in `STARTING` it returns `IN_PROGRESS` without comparing (the owner may still be writing
+  the config); in `STOPPING`, `ZOMBIE` or `REAPING` it returns `BUSY`; in `FAULTED` it returns an
+  error.
 - **Setup-failure reverts.** After winning the CAS, `start` validates the buffer pointer, the
   config, and the main thread port, allocates the frame buffer and creates the thread. Any failure
   reverts to `STOPPED` (from `STARTING`, or from `STOPPING` if a `stop()` slipped in) and returns
@@ -465,11 +467,22 @@ caller wins a `start` and exactly one wins the reap.
 
 | Situation | What happens |
 |---|---|
-| Sampler already active | Backing left untouched (the worker may be writing). Result is `.alreadyActive`, or `.configMismatch` for different arguments. A `directory` passed now is ignored. |
+| Sampler already active | Backing left untouched (the worker may be writing), and a `directory` passed now is ignored. Running or starting: `.alreadyActive`, or `.configMismatch` for a different configuration. Stopping or not yet reaped: `.samplerBusy`. |
 | Not active, `directory` given | Tear down any prior backing, create a **new file**, attach it. |
 | Not active, in-memory, same capacity as before | Reuse the buffer and **reset it**: earlier samples are gone. |
 | Not active, in-memory, first start or different capacity | Allocate a new buffer. |
 | Not active, in-memory, previous backing was file-backed | Unmap the store, then allocate a new buffer. |
+
+"Already active" is an `emb_sampler_is_active()` snapshot taken under the gate, and it only chooses the
+backing; the result is mapped from `emb_sampler_start`'s return. The snapshot is one-sided. "Inactive"
+holds until the engine itself starts the sampler, because every engine call to `emb_sampler_start` holds
+the gate. "Active" can end at any moment, because the worker moves `STOPPING -> ZOMBIE` on its own and any
+`is_active()` call reaps it. So after an "active" snapshot `emb_sampler_start` can still return `OK`: the
+old worker exited and a fresh session now runs on the kept backing, which is the previous session's
+buffer or file rather than the `directory` and `sessionId` passed now. The engine stops that session at
+once and returns `.samplerBusy`, as it would have had the worker not finished yet; before stopping, a
+worker that already reached `RUNNING` can add about one sample to the kept backing. A retry once
+`isActive` is `false` sets up the backing the caller asked for.
 
 Samples never persist across a `start`, and a restart whose sampler start then fails has already reset or
 replaced the old buffer. What that means for callers is in
@@ -629,5 +642,5 @@ A short list. [DECISIONS.md](DECISIONS.md) has the reasoning, the alternatives a
 
 [DECISIONS.md section 8](DECISIONS.md#8-open-issues-and-follow-ups) is the single list of open issues,
 follow-ups and unanswered review questions. The ones that most shape today's behavior: the fallback walker
-is not wired (`minFramesPerSample` has no effect), and `start` has a race that can report `.alreadyActive`
-for a new session. What a caller should do about them is in [USAGE.md section 11](USAGE.md#11-pitfalls).
+is not wired (`minFramesPerSample` has no effect). What a caller should do about it is in
+[USAGE.md section 11](USAGE.md#11-pitfalls).

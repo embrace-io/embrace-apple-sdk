@@ -149,11 +149,20 @@ typedef struct {
 } emb_sampler_config_t;
 
 /// Result of an emb_sampler_start() call.
+///
+/// OK means this call started a fresh session; it is never returned for a session that was already
+/// there. A caller that chose its buffer from an earlier snapshot of the state (e.g. it kept the old
+/// buffer because emb_sampler_is_active() said a worker might still write to it) can rely on that:
+/// OK means the old worker exited after the snapshot and a new one now writes to the buffer it passed.
 typedef enum {
-    EMB_SAMPLER_START_OK,              // Sampler successfully started, or already running with same config+buffer.
+    EMB_SAMPLER_START_OK,              // This call won STOPPED -> STARTING and created a fresh worker.
     EMB_SAMPLER_START_BUSY,            // A previous session is still stopping/being reaped. Retry later.
     EMB_SAMPLER_START_CONFIG_MISMATCH, // Already running with a different config or buffer.
     EMB_SAMPLER_START_ERROR,           // Permanent failure (invalid config, null buffer, faulted, etc).
+    EMB_SAMPLER_START_ALREADY_RUNNING, // Already RUNNING with the same config+buffer. Nothing was changed.
+    EMB_SAMPLER_START_IN_PROGRESS,     // Another start owns STARTING; its worker has not reached RUNNING
+                                       // yet. Config and buffer are not compared (the owner may still be
+                                       // writing them).
 } emb_sampler_start_result_t;
 
 /// Start sampling the main thread into the given ring buffer.
@@ -171,7 +180,10 @@ typedef enum {
 /// emb_sampler_is_active() returns true).
 ///
 /// Idempotent for the same config+buffer: if the sampler is already
-/// running with identical arguments, returns OK without changing anything.
+/// running with identical arguments, returns ALREADY_RUNNING without changing
+/// anything. OK is returned only by the call that started a fresh session.
+///
+/// If another call is still starting a session (STARTING), returns IN_PROGRESS.
 ///
 /// If a previous session is still shutting down or being reaped, returns
 /// BUSY without blocking. Callers should retry later.
@@ -191,7 +203,8 @@ emb_sampler_start_result_t emb_sampler_start(emb_ring_buffer_t *buffer, emb_samp
 /// emb_sampler_is_active() to determine when the worker has actually exited.
 ///
 /// Idempotent: safe to call when already stopped or already stopping.
-/// No-op if the sampler is not in RUNNING or STARTING state.
+/// No-op if the sampler is not in RUNNING or STARTING state. A stop that races
+/// the worker's STARTING -> RUNNING step still lands (it retries the CAS).
 void emb_sampler_stop(void);
 
 /// Pause the sampler.

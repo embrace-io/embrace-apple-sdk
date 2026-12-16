@@ -116,7 +116,7 @@
             XCTAssertFalse(emb_sampler_is_active())
         }
 
-        func test_start_whenAlreadyRunning_sameConfig_returnsOK() {
+        func test_start_whenAlreadyRunning_sameConfig_returnsAlreadyRunning() {
             let buf = makeBuffer()
             defer { emb_ring_buffer_destroy(buf) }
 
@@ -128,8 +128,9 @@
             XCTAssertTrue(waitForSamplerRunning(),
                 "Sampler should reach RUNNING state")
 
-            // Idempotent: same config+buffer returns OK.
-            XCTAssertEqual(emb_sampler_start(buf, config), EMB_SAMPLER_START_OK)
+            // Idempotent: same config+buffer changes nothing, and says so with ALREADY_RUNNING rather
+            // than OK, which only a call that started a fresh session returns.
+            XCTAssertEqual(emb_sampler_start(buf, config), EMB_SAMPLER_START_ALREADY_RUNNING)
             XCTAssertTrue(emb_sampler_is_active())
 
             emb_sampler_stop()
@@ -177,6 +178,46 @@
 
             emb_sampler_stop()
             _ = waitForSamplerToStop()
+        }
+
+        /// A start while the previous session is STOPPING returns BUSY, never ALREADY_RUNNING, and once
+        /// the worker is reaped the next start is a fresh session and returns OK.
+        ///
+        /// A paused worker with a 1 s interval sleeps in mach_wait_until after its first tick and only
+        /// sees the stop when it wakes, which holds STOPPING open for about a second. A stop that lands in
+        /// the microseconds between that first tick and the sleep ends STOPPING at once instead, and the
+        /// start then wins a fresh session (OK); such a cycle is stopped and retried.
+        func test_start_whileStopping_returnsBusy_thenOKOnceReaped() {
+            let buf = makeBuffer()
+            defer { emb_ring_buffer_destroy(buf) }
+
+            let config = emb_sampler_config_t(
+                sampling_interval_ms: 1000, min_sampling_interval_ms: 10,
+                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: true)
+
+            var sawBusy = false
+            for _ in 0..<5 where !sawBusy {
+                XCTAssertEqual(emb_sampler_start(buf, config), EMB_SAMPLER_START_OK)
+                XCTAssertTrue(waitForSamplerRunning())
+
+                emb_sampler_stop()
+                let result = emb_sampler_start(buf, config)
+                switch result {
+                case EMB_SAMPLER_START_BUSY:
+                    sawBusy = true
+                case EMB_SAMPLER_START_OK:
+                    emb_sampler_stop()  // the worker had already exited, so this started a fresh session
+                default:
+                    XCTFail("Expected BUSY (or OK if the worker had already exited), got \(result.rawValue)")
+                }
+                XCTAssertTrue(waitForSamplerToStop(timeout: 5.0))
+            }
+            XCTAssertTrue(sawBusy, "start never caught the sampler in STOPPING")
+
+            XCTAssertEqual(emb_sampler_start(buf, config), EMB_SAMPLER_START_OK)
+
+            emb_sampler_stop()
+            XCTAssertTrue(waitForSamplerToStop(timeout: 5.0))
         }
 
         func test_stop_whenNotRunning_isNoop() {

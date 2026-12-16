@@ -38,9 +38,12 @@ public final class ProfilingEngine: @unchecked Sendable {
 
     /// Result of calling ``start(configuration:directory:sessionId:)``.
     public enum StartResult: Equatable, Sendable {
-        /// Successfully started the sampler.
+        /// This call started a fresh session.
         case started
-        /// Was already running.
+        /// The sampler is already running with the same sampler configuration, or a previous start's
+        /// session is still coming up (its configuration is not compared then). Nothing was changed:
+        /// `directory`, `sessionId` and `bufferCapacityBytes` were ignored. Never returned for a session
+        /// this call started, nor while a previous session is stopping (that is ``samplerBusy``).
         case alreadyActive
         /// Another caller is currently starting.
         case operationInProgress
@@ -50,7 +53,9 @@ public final class ProfilingEngine: @unchecked Sendable {
         case invalidConfiguration
         /// The underlying C sampler failed to start.
         case samplerStartFailed
-        /// A previous sampler session is still shutting down. Try again later.
+        /// A previous sampler session is still shutting down (stopping, or not yet reaped), or a same-capacity
+        /// in-memory restart could not reset the buffer because a reader was inside it. Nothing was started
+        /// for the caller. Poll ``isActive`` until `false`, then try again.
         case samplerBusy
         /// The sampler is already running with a different configuration.
         case configMismatch
@@ -228,23 +233,22 @@ public final class ProfilingEngine: @unchecked Sendable {
             }
             defer { releaseBackingGate() }
 
-            let wasActive = emb_sampler_is_active()
+            // Decide the backing. If a worker may still be writing to the current one, keep it untouched
+            // and let emb_sampler_start() report the state.
+            //
+            // This snapshot only picks the backing; the result comes from emb_sampler_start()'s return
+            // below, never from the snapshot. It is one-sided: while we hold the gate, "inactive" stays
+            // inactive (only emb_sampler_start leaves STOPPED, and every Swift call to it holds the gate),
+            // but "active" can end at any moment, because the gate does not stop the worker's own
+            // STOPPING -> ZOMBIE step or anyone's is_active() reaping it. So with backingInUse true,
+            // emb_sampler_start() may still win a fresh session on the kept backing; see the OK case.
+            let backingInUse = emb_sampler_is_active()
 
-            // KNOWN RACE (dormant; no production caller of start() yet): is_active() is true for
-            // STOPPING, and this Swift gate doesn't block the C worker's autonomous STOPPING→ZOMBIE
-            // transition. If the worker finishes here, emb_sampler_start() below reaps the zombie and
-            // wins a fresh CAS, so a genuinely new session reports .alreadyActive — and in file-backed
-            // mode skips the setUpFileBackedBuffer branch, dropping the caller's sessionId. The real fix
-            // is to have the C layer distinguish "fresh start" from "already running" in its return
-            // instead of re-reading is_active() here; tracked as a follow-up.
-
-            // Decide the backing. If the sampler is already active, leave it untouched (the worker
-            // may be writing) and let emb_sampler_start() report the accurate state.
             let createdNewBacking: Bool
             // The session file this call created, if any. Only this file may be removed when the start
             // fails below: the previous session's file was torn down, never deleted, and stays on disk.
             var createdSessionFile: URL?
-            if wasActive {
+            if backingInUse {
                 createdNewBacking = false
             } else if let directory {
                 // FILE-BACKED: a new session is a new file — always fresh, no reuse. Drop any prior
@@ -303,14 +307,35 @@ public final class ProfilingEngine: @unchecked Sendable {
 
             switch startResult {
             case EMB_SAMPLER_START_OK:
-                activeConfiguration = configuration
-                return wasActive ? .alreadyActive : .started
+                // OK always means this call started a fresh session.
+                guard backingInUse else {
+                    activeConfiguration = configuration
+                    return .started
+                }
+                // The worker we saw as active exited after the snapshot, so the fresh session is running
+                // on the kept backing: the previous session's buffer or file, not the directory and
+                // sessionId the caller asked for. Stop it rather than report it as theirs. A worker still
+                // in STARTING sees STOPPING and exits without sampling; one that already reached RUNNING
+                // can write about one sample into the kept backing before it sees the stop. The backing
+                // stays as it is (its new worker is alive), and activeConfiguration still describes it.
+                // From the caller's side the sampler was stopping when they called, so report busy:
+                // a retry once isActive is false sets up the backing they asked for.
+                emb_sampler_stop()
+                return .samplerBusy
+            case EMB_SAMPLER_START_ALREADY_RUNNING:
+                // Same sampler config and buffer. activeConfiguration is left alone: it describes the
+                // running session's backing, and the caller's bufferCapacityBytes was not applied.
+                return .alreadyActive
+            case EMB_SAMPLER_START_IN_PROGRESS:
+                // STARTING. Swift starts hold the gate until emb_sampler_start() returns, so this is a
+                // previous start that already returned .started and whose worker has not reached RUNNING
+                // yet. The C layer cannot compare configs in this state, so a different configuration
+                // also reports .alreadyActive here rather than .configMismatch.
+                return .alreadyActive
             case EMB_SAMPLER_START_BUSY:
-                // If the sampler was already active when we entered, BUSY means
-                // it's in a transitional active state (STARTING/STOPPING), report
-                // as already active. If it wasn't active, BUSY means a previous
-                // session is still being reaped, so report as busy.
-                return wasActive ? .alreadyActive : .samplerBusy
+                // STOPPING, ZOMBIE or REAPING: a previous session is going away, nothing runs for the
+                // caller. With backingInUse false this is a reap another thread had not finished.
+                return .samplerBusy
             case EMB_SAMPLER_START_CONFIG_MISMATCH:
                 return .configMismatch
             default:
@@ -565,8 +590,10 @@ public final class ProfilingEngine: @unchecked Sendable {
     /// ``start(configuration:directory:sessionId:)`` that finds the sampler inactive: an in-memory
     /// restart with the same capacity resets the existing buffer, any other start replaces it, and a
     /// file-backed start always creates a new session file. This happens even if that start then
-    /// fails. A start that returns `.alreadyActive` leaves the samples alone. Retrieve what you need
-    /// before starting again.
+    /// fails. A start that finds the sampler still active (it returns `.alreadyActive`, `.configMismatch`
+    /// or `.samplerBusy`) leaves the samples alone, though in the rare `.samplerBusy` case where the old
+    /// worker exits mid-call, about one sample of a session that start stops at once can be added.
+    /// Retrieve what you need before starting again.
     ///
     /// - Note: This method acquires an internal gate using a sleep-based
     ///   spin loop (up to 10ms under contention). It is not suitable for
