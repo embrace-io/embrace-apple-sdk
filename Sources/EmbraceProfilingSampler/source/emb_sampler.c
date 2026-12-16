@@ -78,10 +78,20 @@ static inline emb_sampler_state_t sampler_get_state(void) {
 
 /// Returns CAS_SUCCESS (0) on success, or the actual state on failure.
 /// Enum values are all non-zero (power-of-2), so 0 is unambiguous.
+///
+/// MEMORY ORDERING: a successful CAS is acq_rel. Each transition hands the
+/// non-atomic globals (g_worker, g_stack_frames, g_buffer, g_config, ...) from
+/// one owner to the next, so the winner must both publish its own writes
+/// (release) and see the previous owner's (acquire). With release alone, the
+/// start that wins STOPPED -> STARTING was not ordered after the reaper's
+/// REAPING -> STOPPED, so its g_stack_frames / g_buffer writes could race the
+/// reaper's free and NULL stores, and the reaper's ZOMBIE -> REAPING did not
+/// see the worker's and starter's writes before it joined g_worker. A failed
+/// CAS is acquire, so the returned state can be acted on.
 static inline int sampler_cas_state(emb_sampler_state_t expected, emb_sampler_state_t desired) {
     int e = expected;
     if (atomic_compare_exchange_strong_explicit(&g_state, &e, desired,
-                                                memory_order_release,
+                                                memory_order_acq_rel,
                                                 memory_order_acquire)) {
         return CAS_SUCCESS;
     }
