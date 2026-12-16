@@ -334,6 +334,136 @@
             XCTAssertEqual(status, EMB_PROFILE_RECOVER_UNSUPPORTED)
         }
 
+        // MARK: - Failure classification (C level)
+
+        /// A directory is not a session file: NOT_OURS, which a caller may skip.
+        func test_recover_directory_returnsNotOurs() throws {
+            let path = tempPath(); defer { try? FileManager.default.removeItem(atPath: path) }
+            try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: false)
+            let (status, recs) = recoverAll(path)
+            XCTAssertEqual(status, EMB_PROFILE_RECOVER_NOT_OURS)
+            XCTAssertEqual(recs.count, 0)
+        }
+
+        /// Recovery opens with O_NOFOLLOW: a symlink, even to a valid session file, is an I/O error
+        /// carrying ELOOP, and its target is never read.
+        func test_recover_symlink_returnsIOErrorWithELOOP() throws {
+            let target = tempPath(); defer { try? FileManager.default.removeItem(atPath: target) }
+            let link = tempPath(); defer { try? FileManager.default.removeItem(atPath: link) }
+            makeTwoRecordFile(target)
+            try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: target)
+
+            let (status, recs, errnoOut) = recoverAllWithErrno(link)
+            XCTAssertEqual(status, EMB_PROFILE_RECOVER_IO_ERROR)
+            XCTAssertEqual(errnoOut, ELOOP)
+            XCTAssertEqual(recs.count, 0)
+        }
+
+        /// A file too small to hold the trailer and identity (48 bytes) is CORRUPT, even when its last
+        /// 16 bytes are a valid identity.
+        func test_recover_fileSmallerThanTrailerAndIdentity_returnsCorrupt() throws {
+            let path = tempPath(); defer { try? FileManager.default.removeItem(atPath: path) }
+            let identity = leBytes(EMB_PROFILE_FILE_MAGIC) + leBytes(UInt64(1))
+            try Data(identity).write(to: URL(fileURLWithPath: path))
+
+            let (status, recs) = recoverAll(path)
+            XCTAssertEqual(status, EMB_PROFILE_RECOVER_CORRUPT)
+            XCTAssertEqual(recs.count, 0)
+        }
+
+        /// oldest_pos past write_pos cannot come from the writer: CORRUPT.
+        func test_recover_oldestPosAfterWritePos_returnsCorrupt() {
+            let path = tempPath(); defer { try? FileManager.default.removeItem(atPath: path) }
+            makeTwoRecordFile(path)  // write_pos 48, oldest_pos 0
+            let dataCapacity = 256 * 1024
+            patch(path, dataCapacity + 8, leBytes(UInt64(72)))  // control block: oldest_pos@8
+            let (status, recs) = recoverAll(path)
+            XCTAssertEqual(status, EMB_PROFILE_RECOVER_CORRUPT)
+            XCTAssertEqual(recs.count, 0)
+        }
+
+        /// A file written with another pointer size is unreadable here, not damaged: UNSUPPORTED.
+        func test_recover_wrongPointerSize_returnsUnsupported() {
+            let path = tempPath(); defer { try? FileManager.default.removeItem(atPath: path) }
+            makeTwoRecordFile(path)
+            let fileSize = 256 * 1024 + 2 * Int(getpagesize())
+            // pointer_bytes sits after footer_offset(8) + data_capacity(8) + page_size(4) +
+            // record_header_bytes(2) in the 32-byte v1 trailer, which the 16-byte identity follows.
+            let pointerBytesOffset = fileSize - 16 - 32 + 22
+            patch(path, pointerBytesOffset, leBytes(UInt16(4)))
+            let (status, recs) = recoverAll(path)
+            XCTAssertEqual(status, EMB_PROFILE_RECOVER_UNSUPPORTED)
+            XCTAssertEqual(recs.count, 0)
+        }
+
+        // MARK: - Wrapped ring
+
+        /// A session that wrapped its ring: recovery returns the records that survived eviction, oldest
+        /// first and complete, including the one whose bytes run past the end of the data region and
+        /// continue at its start. The live read through the store's buffer returns the same records.
+        func test_recover_wrappedRing_returnsSurvivorsInOrderIncludingStraddlingRecord() throws {
+            let path = tempPath(); defer { try? FileManager.default.removeItem(atPath: path) }
+            let dataCapacity = 256 * 1024  // a multiple of both 4 KB and 16 KB pages
+            let framesPerRecord = 1000
+            let recordBytes = 16 + 8 * framesPerRecord
+            let recordCount = 60
+
+            func frames(_ i: Int) -> [UInt] { (0..<framesPerRecord).map { UInt(i << 16 | $0) + 1 } }
+
+            // The writer's eviction rule: before writing at `write`, drop the oldest record while
+            // oldest + capacity < write + recordBytes.
+            var oldest = 0
+            for i in 0..<recordCount {
+                while oldest + dataCapacity < i * recordBytes + recordBytes { oldest += recordBytes }
+            }
+            let firstSurvivor = oldest / recordBytes
+            let survivors = Array(firstSurvivor..<recordCount)
+            let straddling = survivors.filter { ($0 * recordBytes) % dataCapacity + recordBytes > dataCapacity }
+            XCTAssertGreaterThan(firstSurvivor, 0, "the ring must have wrapped")
+            XCTAssertFalse(straddling.isEmpty, "some survivor must straddle the end of the data region")
+
+            var err: Int32 = 0
+            let created = emb_profile_store_create(path, dataCapacity, storeSessionId, &err, nil)
+            let store = try XCTUnwrap(created, "create failed, errno=\(err)")
+            let buf = try XCTUnwrap(emb_profile_store_buffer(store))
+            XCTAssertEqual(emb_ring_buffer_capacity(buf), dataCapacity)
+            let base = nowNs()
+            for i in 0..<recordCount {
+                XCTAssertEqual(ringWrite(buf, base + UInt64(i + 1) * 1_000, frames(i), framesPerRecord, 1, 0),
+                               EMB_RING_WRITE_OK)
+            }
+
+            // Live read before the "crash".
+            let output = UnsafeMutablePointer<UInt8>.allocate(capacity: dataCapacity)
+            defer { output.deallocate() }
+            let live = emb_ring_buffer_read_range(buf, 0, UINT64_MAX, output, dataCapacity)
+            XCTAssertEqual(live.status, EMB_RING_READ_OK)
+            XCTAssertFalse(live.stopped_early)
+            let liveRecords = parseRecords(output, live)
+            XCTAssertEqual(liveRecords.map { $0.timestamp_ns }, survivors.map { base + UInt64($0 + 1) * 1_000 })
+            for (record, i) in zip(liveRecords, survivors) {
+                XCTAssertEqual(record.frames, frames(i), "live record \(i)")
+            }
+
+            emb_profile_store_destroy(store)  // crash-like: version stays 1
+
+            // oldest_pos (control block @ data_capacity + 8) moved off 0 as the ring evicted.
+            let fh = try XCTUnwrap(FileHandle(forReadingAtPath: path))
+            try fh.seek(toOffset: UInt64(dataCapacity + 8))
+            let oldestBytes = fh.readData(ofLength: 8)
+            try fh.close()
+            let oldestOnDisk = oldestBytes.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }
+            XCTAssertEqual(UInt64(littleEndian: oldestOnDisk), UInt64(oldest))
+
+            let (status, recs, stoppedEarly) = recoverAllWithStoppedEarly(path)
+            XCTAssertEqual(status, EMB_PROFILE_RECOVER_OK)
+            XCTAssertFalse(stoppedEarly, "every surviving record was read")
+            XCTAssertEqual(recs.map { $0.ts }, survivors.map { base + UInt64($0 + 1) * 1_000 })
+            for (rec, i) in zip(recs, survivors) {
+                XCTAssertEqual(rec.frames, frames(i), "recovered record \(i)")
+            }
+        }
+
         /// Regression for the record-walk overflow: write_pos/oldest_pos are absolute monotonic byte
         /// counters, and a crafted file can place write_pos within one record of UInt64.max. The OLD
         /// overrun guard `pos + rsize > write_pos` overflowed and wrongly ACCEPTED an over-long record
