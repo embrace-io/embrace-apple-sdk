@@ -630,7 +630,8 @@ A short list. [DECISIONS.md](DECISIONS.md) has the reasoning, the alternatives a
   wrap-around, edge cases and concurrency; the sampler state machine, validation, fault injection,
   the fallback hook and concurrent start/stop; the stack walker (cycle detection, arch-specific PC/FP
   capture); and the store (create, reset, the persisted layout, peek, recovery, torn tails, a zeroed
-  page, a corrupt control block, a wrong page size, and the near-`UINT64_MAX` overflow guard).
+  page, a corrupt control block, a wrong page size (unsupported, not corrupt), and the near-`UINT64_MAX`
+  overflow guard).
 - `EmbraceProfilingTests` covers the engine: lifecycle and fault paths, deterministic synthetic writes,
   real-sampler integration, retrieve while running, pause/resume, the singleton, thread state, and
   file-backed start, finalize, list, recover and delete.

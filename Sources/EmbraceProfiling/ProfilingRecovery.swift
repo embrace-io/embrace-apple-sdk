@@ -43,7 +43,8 @@ public struct RecoverableSession: Sendable, Equatable {
 public enum RecoveryFailure: Sendable, CustomStringConvertible {
     /// The file exists but isn't one of ours (magic mismatch).
     case notOurs
-    /// Ours, but written by a newer format version this build doesn't understand.
+    /// Ours, but written by a newer format version this build doesn't understand, or under another
+    /// page size or pointer size than this process has. Not damaged: keep it.
     case unsupportedVersion
     /// Ours and the right version, but failed structural validation.
     case corrupt

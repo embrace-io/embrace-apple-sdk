@@ -146,7 +146,8 @@ typedef enum {
     EMB_PROFILE_RECOVER_OK = 0,        // parsed; `emit` was invoked once per recovered record
     EMB_PROFILE_RECOVER_FINALIZED,     // cleanly finalized (format_version 0) — nothing to recover
     EMB_PROFILE_RECOVER_NOT_OURS,      // magic mismatch — not one of our files
-    EMB_PROFILE_RECOVER_UNSUPPORTED,   // format_version this build doesn't understand
+    EMB_PROFILE_RECOVER_UNSUPPORTED,   // format_version this build doesn't understand, or a file written
+                                       // under another page size or pointer size; keep it
     EMB_PROFILE_RECOVER_CORRUPT,       // trailer / control-block validation failed → discard
     EMB_PROFILE_RECOVER_IO_ERROR,      // open / fstat / read / mmap failed
 } emb_profile_recover_status_t;
@@ -163,9 +164,9 @@ typedef void (*emb_profile_record_cb)(void *ctx,
 
 /// Recover a previous session's file. **Strictly read-only** — never writes, tombstones, or
 /// deletes the file (Embrace owns deletion). Reads the frozen identity (version gate: 0 →
-/// FINALIZED, unknown → NOT_OURS/UNSUPPORTED), validates the v1 trailer and control block
-/// (discard on inconsistency), then double-maps the data region and walks records from
-/// oldest_pos to write_pos — stopping on a torn tail (odd seq), a zeroed/unflushed page
+/// FINALIZED, unknown → NOT_OURS/UNSUPPORTED), validates the v1 trailer (another page size or
+/// pointer size → UNSUPPORTED; an inconsistency → CORRUPT) and the control block, then
+/// double-maps the data region and walks records from oldest_pos to write_pos — stopping on a torn tail (odd seq), a zeroed/unflushed page
 /// (frame_count == 0), garbage (frame_count > MAX), a record overrunning committed data, or a
 /// timestamp older than the record before it or than the descriptor's created_uptime_ns (an
 /// unflushed page after the ring wrapped holds the previous lap's bytes).

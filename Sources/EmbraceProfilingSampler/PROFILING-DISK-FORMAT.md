@@ -181,9 +181,11 @@ the hot path. The sequence:
 1. `open` (with `O_NOFOLLOW`) + `fstat`; reject non-regular files.
 2. Read `emb_profile_ident_t` at `EOF − 16`; validate `magic`; dispatch on `format_version` (§5).
 3. For v1, read `emb_profile_trailer_v1_t` immediately before the identity and validate it:
-   `page_size`, `record_header_bytes`, `pointer_bytes` must match this build; `data_capacity` must be
-   non-zero, page-aligned, and consistent with the real file size (`data_capacity + footer_bytes ==
-   file_size`). Any mismatch → the file is treated as corrupt and discarded.
+   `page_size` and `pointer_bytes` must match this build, or the file is reported unsupported (kept,
+   not parsed: it was written under another environment, such as a 4 KB-page simulator, and is not
+   damaged). `record_header_bytes` must match; `data_capacity` must be non-zero, page-aligned, and
+   consistent with the real file size (`data_capacity + footer_bytes == file_size`). Any of those
+   mismatches → the file is treated as corrupt and discarded.
 4. Read `write_pos` / `oldest_pos` from the control block and validate them
    (`oldest_pos <= write_pos` and `write_pos − oldest_pos <= data_capacity`). Inconsistent → discard.
 5. Walk records from `oldest_pos` toward `write_pos`, emitting each valid record.

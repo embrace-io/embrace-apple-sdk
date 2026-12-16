@@ -313,7 +313,9 @@
             XCTAssertEqual(recs.count, 0)
         }
 
-        func test_recover_wrongPageSize_returnsCorrupt() {
+        /// A file from another page size is not damaged, only unreadable here: UNSUPPORTED (keep it),
+        /// not CORRUPT (which a caller may delete).
+        func test_recover_wrongPageSize_returnsUnsupported() {
             let path = tempPath(); defer { try? FileManager.default.removeItem(atPath: path) }
             makeTwoRecordFile(path)
             let page = Int(getpagesize())
@@ -324,7 +326,7 @@
             let pageSizeOffset = fileSize - identSize - trailerSize + 16
             patch(path, pageSizeOffset, leBytes(UInt32(0xDEAD)))
             let (status, _) = recoverAll(path)
-            XCTAssertEqual(status, EMB_PROFILE_RECOVER_CORRUPT)
+            XCTAssertEqual(status, EMB_PROFILE_RECOVER_UNSUPPORTED)
         }
 
         /// Regression for the record-walk overflow: write_pos/oldest_pos are absolute monotonic byte

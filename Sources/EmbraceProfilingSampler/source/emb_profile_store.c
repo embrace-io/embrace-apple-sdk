@@ -381,16 +381,21 @@ emb_profile_recover_status_t emb_profile_recover(const char *path,
     if (!pread_exact(fd, &tr, sizeof(tr), trailer_off)) {
         *errno_out = errno; status = EMB_PROFILE_RECOVER_IO_ERROR; goto done;
     }
-    if (tr.page_size != (uint32_t)vm_page_size ||
-        tr.record_header_bytes != (uint16_t)sizeof(emb_ring_record_header_t) ||
-        tr.pointer_bytes != (uint16_t)sizeof(uintptr_t) ||
+    // A file written under a different page size or pointer size is not damaged: this process just
+    // cannot map or parse it (a 4 KB-page simulator file read on a 16 KB-page host, say). Report it as
+    // UNSUPPORTED, which callers keep, rather than CORRUPT, which they may discard.
+    if (tr.page_size != (uint32_t)vm_page_size || tr.pointer_bytes != (uint16_t)sizeof(uintptr_t)) {
+        status = EMB_PROFILE_RECOVER_UNSUPPORTED;
+        goto done;
+    }
+    if (tr.record_header_bytes != (uint16_t)sizeof(emb_ring_record_header_t) ||
         tr.data_capacity == 0 ||
         (tr.data_capacity % (uint64_t)vm_page_size) != 0 ||        // must be page-aligned
         tr.data_capacity > (uint64_t)file_size ||                  // can't exceed the real file (anti-overflow)
         tr.footer_bytes < 2 * (uint64_t)vm_page_size ||            // at least control + metadata page
         tr.footer_offset != tr.data_capacity ||
         (off_t)(tr.data_capacity + tr.footer_bytes) != file_size) {
-        goto done;  // mismatch → CORRUPT (page-size / record-size / endian / out-of-range rejected here)
+        goto done;  // mismatch → CORRUPT (record-size / out-of-range rejected here)
     }
     const size_t data_capacity = (size_t)tr.data_capacity;
 
