@@ -66,8 +66,8 @@ public struct ProfilingConfiguration: Hashable, Sendable {
     public let maxFramesPerSample: UInt32
 
     /// Ring buffer capacity in bytes (rounded up to a page boundary). Above 128 KiB (131,072 itself is
-    /// rejected) and at most 10 MiB. Also the size of the session file in file-backed mode.
-    /// Recommend: 1-5 MB.
+    /// rejected) and at most 10 MiB. In file-backed mode also the size of the session file's data region;
+    /// the file adds a two-page footer. Recommend: 1-5 MB.
     public let bufferCapacityBytes: UInt32
 
     /// Minimum frame count before the C sampler would invoke a fallback stack walker: 3, or

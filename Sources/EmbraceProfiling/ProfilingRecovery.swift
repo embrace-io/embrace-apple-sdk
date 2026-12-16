@@ -18,16 +18,21 @@ public struct RecoverableSession: Hashable, Sendable {
     public enum Status: Hashable, Sendable {
         /// Has (or may have) un-reported samples — worth recovering.
         case recoverable
-        /// Nothing to recover, safe to delete. Reached by a clean stop (`finalize`), and — because
-        /// both write a 0 version marker — also by a crash mid-`reset`. Not a proof of normal shutdown.
+        /// Nothing to recover, safe to delete. Reached by ``ProfilingEngine/finalizeStorage()``, which writes
+        /// the 0 version marker. The marker records that the host finalized the session, not that the
+        /// process shut down normally.
         case finalized
     }
 
     /// The id the session was started with (its file name's stem).
     public let sessionId: ProfilingSessionID
-    /// When the file was last written (its most recent sample or the finalize tombstone).
+    /// The file's modification time, as the filesystem reports it (`.distantPast` if it could not be
+    /// read). Samples are written through a memory mapping, which updates it only when the kernel writes
+    /// the pages back, so it can lag the session's last sample. It is not a sample or session timestamp;
+    /// the listing sorts by it.
     public let lastModified: Date
-    /// On-disk size in bytes.
+    /// The file's size in bytes (0 if it could not be read). The file is sized once, at creation, to the
+    /// buffer capacity plus a footer, so this does not grow with samples and is not a count of them.
     public let byteSize: Int
     /// Whether this session has data to recover or was cleanly finalized.
     public let status: Status
@@ -67,7 +72,7 @@ public enum RecoveryFailure: Hashable, Sendable, CustomStringConvertible {
 /// Outcome of recovering a single ``RecoverableSession``.
 public enum SessionRecoveryResult: Equatable, Sendable {
     /// Parsed successfully; the (possibly empty) samples for this session, oldest first. `isComplete` is
-    /// `false` when the walk stopped at an untrustworthy record (torn, zeroed or garbage) before the end
+    /// `false` when the walk stopped at an untrustworthy record (unsealed, zeroed or garbage) before the end
     /// of the session's committed data, so the records after it were dropped; the samples here are still
     /// valid.
     ///

@@ -17,19 +17,24 @@ import Foundation  // URL / FileManager / String(format:) — used in the public
 /// and samples can be retrieved after the engine has stopped.
 ///
 /// - Note: On watchOS this is a no-op; Mach thread APIs are unavailable.
-/// Concurrency contract: all mutable state (`ringBuffer`, `readBuffer`,
-/// `readBufferSize`, `activeSession`, `store`, `activeSessionFileName`) is
-/// protected by `gate` (atomic CAS flag). The C sampler
-/// manages its own thread safety via atomic state machine transitions.
 ///
-/// **IMPORTANT:** Do NOT replace the gate with `os_unfair_lock` or any lock
-/// with kernel ownership tracking. The sampler worker thread calls
-/// `thread_suspend` on the main thread. If the main thread holds an
-/// `os_unfair_lock` when suspended, any thread that tries to acquire that
-/// lock will deadlock. The kernel knows the owner is suspended and will
-/// never schedule the waiter. With a plain atomic CAS gate, waiters spin
-/// briefly and time out, avoiding deadlock. This two-layer design (Swift
-/// atomic gate + C atomic state machine + ring buffer seqlock) is intentional.
+/// Concurrency contract: four independent layers protect four different things.
+/// The Swift gate (an atomic CAS flag, `gateIsAcquired`) protects the engine's mutable state
+/// (`ringBuffer`, `readBuffer`, `readBufferSize`, `activeSession`, `store`, `activeSessionFileName`).
+/// The C sampler's atomic state machine protects the sampler lifecycle. A relaxed atomic pause flag
+/// decides whether the worker captures a tick. The ring buffer's own protocol (the `oldest_pos`
+/// eviction check, with an advisory seqlock and fences) protects the sample data, so the writer and
+/// readers never block each other. `start`, `retrieveSamples`, `flush`, `finalizeStorage`,
+/// `recoverableSessions` and `delete` take the gate; `stop`, `pause`, `resume`, `recover` and the state
+/// queries do not.
+///
+/// **IMPORTANT:** Do not replace the gate with `os_unfair_lock` or any lock with kernel ownership
+/// tracking. The sampler worker thread calls `thread_suspend` on the main thread, which may be
+/// holding the lock at that moment. A waiter on a tracked lock then blocks until the owner is resumed:
+/// normally that waits out one suspension window, but if the worker faults between suspend and
+/// resume the main thread stays suspended and the waiter blocks forever. The CAS gate's waiters sleep
+/// in short steps and give up after about 10 ms (the call returns `.busy` or does nothing), so a
+/// suspended owner costs a failed call, never a hang.
 public final class ProfilingEngine: @unchecked Sendable {
     public static let shared = ProfilingEngine()
 
@@ -267,11 +272,14 @@ public final class ProfilingEngine: @unchecked Sendable {
         #endif
     }
 
-    /// Returns `true` if the sampler is in any active state (STARTING, RUNNING, or STOPPING).
+    /// Returns `true` if the sampler is STARTING, RUNNING or STOPPING.
     ///
     /// While `isActive` returns `true`, the worker thread may still be writing to the ring buffer.
     /// Use this (not ``isCapturing``) to determine when it is safe to destroy the ring buffer.
-    /// Polling `isActive` also triggers background cleanup (thread join) when the worker exits.
+    /// It is `false` in the stopped, faulted, ZOMBIE (worker exited, not yet reaped) and REAPING states.
+    /// Polling `isActive` reaps an exited worker synchronously on the calling thread: it joins the
+    /// thread and frees the sampler's frame buffer before returning `false`. A thread that finds
+    /// another one mid-reap also gets `false`, without waiting for that reap to finish.
     public var isActive: Bool {
         #if os(watchOS)
             return false
@@ -281,8 +289,10 @@ public final class ProfilingEngine: @unchecked Sendable {
     }
 
     /// Blocks the calling thread until ``isActive`` is `false` or `timeout` seconds have passed, polling
-    /// every millisecond. Polling reaps the exited worker, so `true` means the worker is gone and joined:
-    /// the backing is quiet, and it is safe to finalize, to retrieve a finished session, or to start again.
+    /// every millisecond. Polling reaps the exited worker, so `true` means the worker has exited (joined
+    /// here, or by another thread that is finishing the reap): the backing is quiet, and it is safe to
+    /// finalize or to retrieve a finished session. A `start` right after may still return
+    /// ``StartResult/previousSessionStopping`` if another thread has not finished that reap.
     ///
     /// - Important: This blocks. Do not call it on the main thread: a stopping worker can take up to one
     ///   sampling interval to exit.
@@ -674,14 +684,16 @@ public final class ProfilingEngine: @unchecked Sendable {
     ///   ``FlushResult/busy`` if the engine's gate was contended (e.g. a concurrent
     ///   `start`/`retrieveSamples`) and nothing was done.
     /// - Note: `msync` runs concurrently with the live sampler writing the same mapping — this is by
-    ///   design. A page captured mid-write is just re-flushed later, and recovery's seqlock/torn-tail
-    ///   handling discards any partial record, so a torn flush is never observable as corruption.
+    ///   design. A page captured mid-write is just re-flushed later. After a power loss the control page
+    ///   can be on disk ahead of the data pages; recovery then stops at the first record it cannot trust
+    ///   (a zeroed page, or one whose timestamp runs backwards after the ring wrapped) and reports
+    ///   `isComplete` false, so such a flush never surfaces as a corrupt sample.
     @discardableResult
     public func flush() -> FlushResult {
         #if os(watchOS)
             return .notFileBacked
         #else
-            // Gate-protected: `store` is torn down (destroyed + niled) under the gate by start()/reset.
+            // Gate-protected: `store` is torn down (destroyed + niled) under the gate by start().
             // Without this, a background/terminate-thread flush could msync a freed/unmapped store.
             guard acquireBackingGate() else { return .busy }
             defer { releaseBackingGate() }
@@ -758,9 +770,10 @@ public final class ProfilingEngine: @unchecked Sendable {
     ///
     /// Observation latency is bounded by the sampling interval: the worker
     /// observes the pause flag at the top of each loop iteration. A pause
-    /// request mid-sleep takes effect at the next wake-up, which guarantees
-    /// the configured sampling interval is also a hard cap on main-thread
-    /// suspension frequency.
+    /// request mid-sleep takes effect at the next wake-up. The wake cadence does not depend on the
+    /// flag, so pause/resume cycles cannot raise the sampling rate: the worker suspends the main thread
+    /// at most once per wake-up. The interval is the target gap, not a hard floor: after a slow tick the
+    /// worker catches up with shorter sleeps, never below ``ProfilingConfiguration/minSamplingIntervalMs``.
     ///
     /// Idempotent: pausing an already-paused engine returns `true`. Safe to
     /// call synchronously after ``start(configuration:storage:paused:)`` (the underlying C
@@ -809,10 +822,12 @@ public final class ProfilingEngine: @unchecked Sendable {
     ///
     /// Samples are returned in chronological order. The engine does not need to be running.
     /// Samples persist after ``stop()`` is called, until the next
-    /// ``start(configuration:storage:paused:)`` that finds the sampler inactive: an in-memory
-    /// restart with the same capacity resets the existing buffer, any other start replaces it, and a
-    /// file-backed start always creates a new session file. This happens even if that start then
-    /// fails. A start that finds the sampler still active (it returns `.alreadyActive`, `.configMismatch`
+    /// ``start(configuration:storage:paused:)`` that finds the sampler inactive and gets as far as
+    /// setting up its backing: an in-memory restart with the same capacity resets the existing buffer,
+    /// any other start replaces it, and a file-backed start always creates a new session file. This
+    /// happens even if that start then fails (for example `.samplerStartFailed`). A start that returns
+    /// before touching the backing (`.busy`, `.faulted`, or `.previousSessionStopping` for a worker
+    /// that is not yet reaped) leaves the samples alone. A start that finds the sampler still active (it returns `.alreadyActive`, `.configMismatch`
     /// or `.previousSessionStopping`) leaves the samples alone, though in the rare `.previousSessionStopping`
     /// case where the old worker exits mid-call, about one sample of a session that start stops at once can
     /// be added.
@@ -932,8 +947,9 @@ public final class ProfilingEngine: @unchecked Sendable {
     // If changed to non-singleton, deinit would need to:
     //   1. Call emb_sampler_stop(), then poll emb_sampler_is_active() until
     //      false (with a timeout to avoid unbounded blocking).
-    //   2. Destroy the ring buffer: emb_ring_buffer_destroy(ringBuffer)
-    //   3. Deallocate readBuffer: if let ptr = readBuffer { free(ptr) }
-    //   4. Deallocate the atomic gate:
+    //   2. Call tearDownBacking(), which destroys the store or the in-memory ring buffer (never call
+    //      emb_ring_buffer_destroy on a file-backed ring: the store owns it and would free it again)
+    //      and frees readBuffer.
+    //   3. Deallocate the atomic gate:
     //      gateIsAcquired.deallocate()
 }
