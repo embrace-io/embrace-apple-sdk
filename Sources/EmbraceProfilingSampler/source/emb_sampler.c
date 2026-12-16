@@ -498,8 +498,17 @@ emb_sampler_start_result_t emb_sampler_start(emb_ring_buffer_t *buffer, emb_samp
     }
 
     // Compute intervals in mach absolute time ticks.
-    mach_timebase_info_data_t timebase;
-    mach_timebase_info(&timebase);
+    //
+    // mach_timebase_info is not expected to fail, but an uninitialized or zero numer would divide by
+    // zero below. Fall back to 1:1 then. That is the real ratio on Intel and the x86_64 simulator; on
+    // Apple silicon (125:3, ~41.7 ns per tick) it makes every interval about 41x longer than asked,
+    // so the sampler suspends the main thread less often, never more. Logged as an error.
+    mach_timebase_info_data_t timebase = { 0, 0 };
+    if (mach_timebase_info(&timebase) != KERN_SUCCESS || timebase.numer == 0 || timebase.denom == 0) {
+        os_log_error(emb_profiling_log(), "mach_timebase_info failed or returned zero; assuming 1:1 ticks");
+        timebase.numer = 1;
+        timebase.denom = 1;
+    }
     g_interval_ticks =
         ((uint64_t)config.sampling_interval_ms * NS_PER_MS * timebase.denom)
         / timebase.numer;
