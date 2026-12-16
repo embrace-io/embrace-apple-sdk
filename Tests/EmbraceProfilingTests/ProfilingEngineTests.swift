@@ -176,12 +176,7 @@
         func test_start_whenFaulted_returnsFaultedWithReason() {
             _injectFault("test engine fault")
 
-            let result = engine.start()
-            if case .faulted(let reason) = result {
-                XCTAssertEqual(reason, "test engine fault")
-            } else {
-                XCTFail("Expected .faulted, got \(result)")
-            }
+            XCTAssertEqual(engine.start(), .faulted(reason: "test engine fault"))
         }
 
         func test_retrieveSamples_whenFaulted_returnsFaulted() {
@@ -192,12 +187,8 @@
 
             _injectFault("retrieve fault test")
 
-            let result = engine.retrieveSamples(from: 0, through: UInt64.max)
-            if case .faulted(let reason) = result {
-                XCTAssertEqual(reason, "retrieve fault test")
-            } else {
-                XCTFail("Expected .faulted, got \(result)")
-            }
+            XCTAssertEqual(engine.retrieveSamples(from: 0, through: UInt64.max),
+                .faulted(reason: "retrieve fault test"))
         }
 
         func test_resetForTesting_clearsFaultedState() {
@@ -301,12 +292,7 @@
 
         func test_retrieveSamples_beforeStart_returnsNotStarted() {
             // No buffer, no start. Should return notStarted.
-            let result = engine.retrieveSamples(from: 0, through: UInt64.max)
-            if case .notStarted = result {
-                // expected
-            } else {
-                XCTFail("Expected .notStarted, got \(result)")
-            }
+            XCTAssertEqual(engine.retrieveSamples(from: 0, through: UInt64.max), .notStarted)
         }
 
         func test_retrieveSamples_sampleFrames_areEachSamplesOwn() {
@@ -378,11 +364,11 @@
                 timestamp: 100, frames: [0xAAAA]))
 
             // Verify the synthetic data is readable.
-            if case .success(let before, _) = engine.retrieveSamples(
-                from: 100, through: 100)
-            {
-                XCTAssertEqual(before.samples.count, 1)
+            let beforeResult = engine.retrieveSamples(from: 100, through: 100)
+            guard case .success(let before, _) = beforeResult else {
+                return XCTFail("Expected .success, got \(beforeResult)")
             }
+            XCTAssertEqual(before.samples.count, 1)
 
             // Start with same default capacity (1MB). This resets the buffer.
             let config = try ProfilingConfiguration(
@@ -393,10 +379,11 @@
 
             // The old synthetic sample (ts=100) should be gone.
             let result = engine.retrieveSamples(from: 100, through: 100)
-            if case .success(let after, _) = result {
-                XCTAssertEqual(after.samples.count, 0,
-                    "Old samples should be cleared after restart with same capacity")
+            guard case .success(let after, _) = result else {
+                return XCTFail("Expected .success, got \(result)")
             }
+            XCTAssertEqual(after.samples.count, 0,
+                "Old samples should be cleared after restart with same capacity")
         }
 
         func test_start_differentCapacity_succeeds() throws {
@@ -1067,12 +1054,7 @@
             XCTAssertEqual(engine.state, .faulted(reason: "no reason given"))
 
             // start should return faulted with the fallback reason.
-            let result = engine.start()
-            if case .faulted(let r) = result {
-                XCTAssertEqual(r, "no reason given")
-            } else {
-                XCTFail("Expected .faulted, got \(result)")
-            }
+            XCTAssertEqual(engine.start(), .faulted(reason: "no reason given"))
         }
 
         // MARK: Non-Main-Thread Start
@@ -1097,24 +1079,23 @@
                 "Starting from non-main thread without cached info should fail")
         }
 
-        // MARK: Buffer Reset Retry Under Contention
+        // MARK: Start Under Gate Contention
 
-        func test_start_sameCapacity_whileReaderActive_handlesGracefully() throws {
-            // Exercise the retry loop in start() that retries ring buffer
-            // reset up to 3 times when a concurrent reader blocks the Dekker
-            // protocol. The outcome should be either .started (reset succeeded)
-            // or .busy (all retries failed, or the gate was contended). Never a crash or fault.
+        // retrieveSamples holds the backing gate for its whole read, so from Swift a start that races it either
+        // gets the gate (and resets the idle ring, since no reader can be inside it) or times out on the gate.
+        // The ring-level reset retry for a reader inside the ring cannot be reached from here; the ring tests
+        // cover reset against a held reader.
+        func test_start_sameCapacity_whileRetrieveLoopRuns_returnsStartedOrBusy() throws {
             let config = try ProfilingConfiguration(
                 samplingIntervalMs: 50, minSamplingIntervalMs: 10)
 
-            // Allocate buffer and write data so there's something to read.
+            // Allocate buffer and write data so each retrieve has something to read.
             XCTAssertTrue(engine.allocateBufferForTesting(configuration: config))
             for ts: UInt64 in stride(from: 100, through: 5000, by: 100) {
                 XCTAssertTrue(engine.writeSampleForTesting(
                     timestamp: ts, frames: Array(repeating: UInt(ts), count: 20)))
             }
 
-            // Spawn a reader that continuously retrieves while we try to start.
             final class StopFlag: @unchecked Sendable {
                 private let lock = NSLock()
                 private var _stop = false
@@ -1140,85 +1121,53 @@
                 group.leave()
             }
 
-            // Try to start (which resets the existing same-capacity buffer).
-            // The reader may block the reset, exercising the retry path.
-            var startedCount = 0
-            var busyCount = 0
             for _ in 0..<10 {
                 let result = engine.start(configuration: config)
                 switch result {
                 case .started:
-                    startedCount += 1
                     engine.stop()
                     XCTAssertTrue(waitForFullStop())
-                case .busy, .previousSessionStopping:
-                    busyCount += 1
+                case .busy:
+                    break
                 default:
-                    XCTFail("Unexpected result during reset contention: \(result)")
+                    XCTFail("Expected .started or .busy while a retrieve loop runs, got \(result)")
                 }
             }
 
             stop.set()
             group.wait()
 
-            XCTAssertEqual(startedCount + busyCount, 10,
-                "All attempts should return .started or .busy")
+            // With the reader gone the gate is free, so a start must succeed.
+            XCTAssertEqual(engine.start(configuration: config), .started)
+            engine.stop()
+            XCTAssertTrue(waitForFullStop())
             XCTAssertFalse(engine.isFaultedForTesting,
-                "Engine should not fault during reset contention")
+                "Engine should not fault during gate contention")
         }
 
         // MARK: Corrupted frame_count Defense-in-Depth
 
-        func test_retrieveSamples_corruptedFrameCount_stopsParsingGracefully() {
+        // The ring stores up to UInt16.max frames a record, but the engine caps a sample at EMB_MAX_STACK_FRAMES.
+        // A record above the cap stops the parse there: the samples before it come back, nothing after it does,
+        // and the result says it is incomplete.
+        func test_retrieveSamples_recordAboveFrameCap_returnsEarlierSamplesIncomplete() {
             XCTAssertTrue(engine.allocateBufferForTesting())
 
-            // Write two valid samples.
             XCTAssertTrue(engine.writeSampleForTesting(
                 timestamp: 100, frames: [0xAAAA, 0xBBBB]))
             XCTAssertTrue(engine.writeSampleForTesting(
-                timestamp: 200, frames: [0xCCCC, 0xDDDD]))
+                timestamp: 200, frames: Array(repeating: 0xCCCC, count: Int(EMB_MAX_STACK_FRAMES) + 1)))
+            XCTAssertTrue(engine.writeSampleForTesting(
+                timestamp: 300, frames: [0xDDDD]))
 
-            // Verify both are readable before corruption.
-            let before = engine.retrieveSamples(from: 0, through: UInt64.max)
-            guard case .success(let prBefore, _) = before else {
-                XCTFail("Expected .success, got \(before)")
-                return
+            let result = engine.retrieveSamples(from: 0, through: UInt64.max)
+            guard case .success(let pr, let isComplete) = result else {
+                return XCTFail("Expected .success, got \(result)")
             }
-            XCTAssertEqual(prBefore.samples.count, 2)
-
-            // Corrupt the second record's frame_count by writing directly to
-            // the ring buffer. The record header's frame_count field is at
-            // offset 4 (after the 4-byte seq field).
-            guard let ringBuffer = engine.ringBuffer else {
-                XCTFail("ringBuffer should exist")
-                return
-            }
-
-            // Find the second record's position. First record: header(16) + 2 frames(16) = 32 bytes.
-            let firstRecordSize = 16 + 2 * 8  // 32 bytes
-            let secondHeaderOffset = firstRecordSize
-            let frameCountOffset = secondHeaderOffset + 4  // Skip seq field
-
-            // Write an impossibly large frame_count (> EMB_MAX_STACK_FRAMES). frame_count is a
-            // uint16 at offset 4, so 0xFFFF (65535) is well above the 1024 cap.
-            let data = emb_ring_buffer_data_for_testing(ringBuffer)!
-            data.advanced(by: frameCountOffset).withMemoryRebound(
-                to: UInt16.self, capacity: 1
-            ) { ptr in
-                ptr.pointee = 0xFFFF  // 65535, way above 1024
-            }
-
-            // retrieveSamples should stop parsing at the corrupted record.
-            let after = engine.retrieveSamples(from: 0, through: UInt64.max)
-            guard case .success(let prAfter, _) = after else {
-                XCTFail("Expected .success even with corruption, got \(after)")
-                return
-            }
-
-            // Should get at most 1 sample (the first valid one). The corrupted
-            // second record should be skipped, not cause a crash.
-            XCTAssertLessThanOrEqual(prAfter.samples.count, 1,
-                "Should stop parsing at corrupted frame_count")
+            XCTAssertFalse(isComplete, "a parse that stopped short must not report complete")
+            XCTAssertEqual(pr.samples.count, 1)
+            XCTAssertEqual(pr.samples.first?.timestamp, 100)
+            XCTAssertEqual(pr.samples.first.map { Array($0.frames) }, [0xAAAA, 0xBBBB])
         }
 
         // MARK: Minimum Valid Configuration Boundaries

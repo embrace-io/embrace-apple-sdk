@@ -246,12 +246,12 @@
 
         // MARK: - Edge cases
 
-        func test_write_withNilBuffer_returnsFalse() {
+        func test_write_withNilBuffer_returnsBadArgs() {
             let frames: [UInt] = [0x1000, 0x2000]
-            XCTAssertNotEqual(ringWrite(nil, 123, frames, 2), EMB_RING_WRITE_OK)
+            XCTAssertEqual(ringWrite(nil, 123, frames, 2), EMB_RING_WRITE_BAD_ARGS)
         }
 
-        func test_write_withNilFrames_returnsFalse() {
+        func test_write_withNilFrames_returnsBadArgs() {
             let buf = emb_ring_buffer_create(1024 * 1024, nil)
             guard let buf = buf else {
                 XCTFail("emb_ring_buffer_create should succeed")
@@ -259,7 +259,7 @@
             }
             defer { emb_ring_buffer_destroy(buf) }
 
-            XCTAssertNotEqual(ringWrite(buf, 123, nil, 10), EMB_RING_WRITE_OK)
+            XCTAssertEqual(ringWrite(buf, 123, nil, 10), EMB_RING_WRITE_BAD_ARGS)
         }
 
         func test_write_recordTooLarge_returnsRecordTooLarge() {
@@ -324,9 +324,10 @@
             XCTAssertEqual(testReadRange(buf, 0, UINT64_MAX).count, 0)
         }
 
-        func test_readRange_withNilBuffer_returnsEmpty() {
+        func test_readRange_withNilBuffer_returnsBadArgs() {
             var output = [UInt8](repeating: 0, count: 16)
             let result = emb_ring_buffer_read_range(nil, 0, UINT64_MAX, &output, output.count)
+            XCTAssertEqual(result.status, EMB_RING_READ_BAD_ARGS)
             XCTAssertEqual(result.record_count, 0)
         }
 

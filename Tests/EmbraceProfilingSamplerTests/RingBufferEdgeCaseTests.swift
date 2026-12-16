@@ -651,9 +651,10 @@
             XCTAssertEqual(records[0].frames[0], 11)
         }
 
-        func test_readRange_nilBuffer_returnsEmptyResult() {
+        func test_readRange_nilBuffer_returnsBadArgs() {
             var output = [UInt8](repeating: 0, count: 16)
             let result = emb_ring_buffer_read_range(nil, 0, UINT64_MAX, &output, output.count)
+            XCTAssertEqual(result.status, EMB_RING_READ_BAD_ARGS)
             XCTAssertEqual(result.record_count, 0)
         }
 
@@ -835,7 +836,7 @@
 
         // MARK: - Record size vs capacity
 
-        func test_write_recordExceedingCapacity_returnsFalse() {
+        func test_write_recordExceedingCapacity_returnsRecordTooLarge() {
             let page = Int(getpagesize())
             let buf = emb_ring_buffer_create(page, nil)!
             defer { emb_ring_buffer_destroy(buf) }
@@ -845,7 +846,7 @@
             let frameCount = (page / RingBufferEdgeCaseTests.frameSize) + 1
             let frames = [UInt](repeating: 0xDEAD, count: frameCount)
 
-            XCTAssertNotEqual(ringWrite(buf, 1_000, frames, frameCount), EMB_RING_WRITE_OK,
+            XCTAssertEqual(ringWrite(buf, 1_000, frames, frameCount), EMB_RING_WRITE_RECORD_TOO_LARGE,
                 "Write should fail when record size exceeds buffer capacity")
 
             // Buffer should remain empty and functional.
@@ -945,7 +946,7 @@
             }
         }
 
-        func test_readRange_zeroSizeOutput_returnsEmpty() {
+        func test_readRange_zeroSizeOutput_returnsBadArgs() {
             let buf = emb_ring_buffer_create(1024 * 1024, nil)!
             defer { emb_ring_buffer_destroy(buf) }
 
@@ -957,11 +958,12 @@
             defer { output.deallocate() }
 
             let result = emb_ring_buffer_read_range(buf, 0, UINT64_MAX, output, 0)
+            XCTAssertEqual(result.status, EMB_RING_READ_BAD_ARGS)
             XCTAssertEqual(result.record_count, 0)
             XCTAssertEqual(result.total_bytes, 0)
         }
 
-        func test_readRange_nilOutput_returnsEmpty() {
+        func test_readRange_nilOutput_returnsBadArgs() {
             let buf = emb_ring_buffer_create(1024 * 1024, nil)!
             defer { emb_ring_buffer_destroy(buf) }
 
@@ -969,6 +971,7 @@
             ringWrite(buf, 1_000, f, 1)
 
             let result = emb_ring_buffer_read_range(buf, 0, UINT64_MAX, nil, 1024)
+            XCTAssertEqual(result.status, EMB_RING_READ_BAD_ARGS)
             XCTAssertEqual(result.record_count, 0)
             XCTAssertEqual(result.total_bytes, 0)
         }
@@ -1034,7 +1037,10 @@
             XCTAssertEqual(testReadRange(buf, 0, UINT64_MAX).count, 1, "reads succeed once the flag clears")
         }
 
-        func test_reset_whileReadersActive_returnsFalse() {
+        // Readers racing resets: a reset may or may not catch a reader, so no single reset's result is asserted
+        // here (test_reset_whileReaderHeld_returnsFalseAndKeepsRecords pins the false case). What must hold is
+        // that nothing crashes and that the first reset after the readers stop succeeds and empties the ring.
+        func test_reset_racingReaders_succeedsOnceReadersStop() {
             let buf = emb_ring_buffer_create(1024 * 1024, nil)!
             defer { emb_ring_buffer_destroy(buf) }
 
@@ -1081,24 +1087,18 @@
                 }
             }
 
-            // Try reset many times while readers are active.
-            // The reset checks active_readers and should return false
-            // when it catches a reader mid-read.
-            var sawResetFail = false
+            // Reset many times while the readers run; each either succeeds or backs off for a reader.
             for _ in 0..<10_000 {
-                if !emb_ring_buffer_reset(buf) {
-                    sawResetFail = true
-                    break
-                }
+                _ = emb_ring_buffer_reset(buf)
             }
-            _ = sawResetFail  // Probabilistic; primary goal is no-crash.
 
             state.stop()
             readersDone.wait()
 
-            // After all readers stop, reset must succeed.
+            // After all readers stop, reset must succeed and leave nothing to read.
             XCTAssertTrue(emb_ring_buffer_reset(buf),
                 "reset should succeed once all readers finish")
+            XCTAssertEqual(testReadRange(buf, 0, UINT64_MAX).count, 0)
         }
 
         func test_reset_withConcurrentReaderStarts_noCorruption() {

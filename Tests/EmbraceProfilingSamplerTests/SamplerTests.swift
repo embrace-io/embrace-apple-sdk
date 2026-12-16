@@ -34,14 +34,14 @@
 
         // MARK: - Validation tests
 
-        func test_start_withNullBuffer_returnsFalse() {
+        func test_start_withNullBuffer_returnsInvalidArgs() {
             let config = emb_sampler_config_t(
                 sampling_interval_ms: 100, min_sampling_interval_ms: 10,
                 max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false)
             XCTAssertEqual(emb_sampler_start(nil, config, nil), EMB_SAMPLER_START_INVALID_ARGS)
         }
 
-        func test_start_withZeroInterval_returnsFalse() {
+        func test_start_withZeroInterval_returnsInvalidArgs() {
             let buf = makeBuffer()
             defer { emb_ring_buffer_destroy(buf) }
 
@@ -51,7 +51,7 @@
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_INVALID_ARGS)
         }
 
-        func test_start_withZeroMaxFrames_returnsFalse() {
+        func test_start_withZeroMaxFrames_returnsInvalidArgs() {
             let buf = makeBuffer()
             defer { emb_ring_buffer_destroy(buf) }
 
@@ -61,7 +61,7 @@
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_INVALID_ARGS)
         }
 
-        func test_start_minIntervalExceedsInterval_returnsError() {
+        func test_start_minIntervalExceedsInterval_returnsInvalidArgs() {
             let buf = makeBuffer()
             defer { emb_ring_buffer_destroy(buf) }
 
@@ -71,7 +71,7 @@
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_INVALID_ARGS)
         }
 
-        func test_start_zeroMinInterval_returnsError() {
+        func test_start_zeroMinInterval_returnsInvalidArgs() {
             let buf = makeBuffer()
             defer { emb_ring_buffer_destroy(buf) }
 
@@ -130,10 +130,19 @@
             defer { emb_ring_buffer_destroy(buf) }
 
             // C layer clamps max_frames to EMB_MAX_STACK_FRAMES (1024).
-            let config = emb_sampler_config_t(
-                sampling_interval_ms: 100, min_sampling_interval_ms: 10,
-                max_frames: 2000, min_frames: 0, fallback_walker: nil, start_paused: false)
-            XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
+            func config(maxFrames: UInt32) -> emb_sampler_config_t {
+                emb_sampler_config_t(
+                    sampling_interval_ms: 100, min_sampling_interval_ms: 10,
+                    max_frames: maxFrames, min_frames: 0, fallback_walker: nil, start_paused: false)
+            }
+            XCTAssertEqual(emb_sampler_start(buf, config(maxFrames: 2000), nil), EMB_SAMPLER_START_OK)
+            XCTAssertTrue(waitForSamplerRunning())
+
+            // The running session's stored config compares equal to 1024 and to any request it clamps to 1024,
+            // and unequal to anything below the limit.
+            XCTAssertEqual(emb_sampler_start(buf, config(maxFrames: 1024), nil), EMB_SAMPLER_START_ALREADY_RUNNING)
+            XCTAssertEqual(emb_sampler_start(buf, config(maxFrames: 2000), nil), EMB_SAMPLER_START_ALREADY_RUNNING)
+            XCTAssertEqual(emb_sampler_start(buf, config(maxFrames: 1023), nil), EMB_SAMPLER_START_CONFIG_MISMATCH)
 
             // Stop before defer destroys the buffer while the worker is still running.
             emb_sampler_stop()
@@ -392,7 +401,7 @@
             XCTAssertEqual(String(cString: reason!), "no reason given")
         }
 
-        func test_start_whenFaulted_returnsError() {
+        func test_start_whenFaulted_returnsFaulted() {
             let buf = makeBuffer()
             defer { emb_ring_buffer_destroy(buf) }
 
@@ -410,12 +419,6 @@
             emb_sampler_stop()
             XCTAssertEqual(emb_sampler_get_state(), EMB_SAMPLER_FAULTED,
                 "stop() on a faulted sampler must not change state")
-        }
-
-        func test_isCapturing_falseWhenFaulted() {
-            emb_sampler_inject_fault_for_testing("injected")
-            XCTAssertFalse(emb_sampler_is_active(),
-                "is_active() must return false for FAULTED state")
         }
 
         func test_isActive_falseWhenFaulted() {
@@ -547,8 +550,8 @@
             emb_sampler_set_main_thread_for_testing(0, nil)
 
             let records = testReadRange(buf, 0, UInt64.max)
-            XCTAssertGreaterThanOrEqual(records.count, 1,
-                "Should have captured at least 1 sample from the test thread")
+            XCTAssertGreaterThanOrEqual(records.count, 2,
+                "Should keep the 2 samples waited for above")
             for record in records {
                 XCTAssertGreaterThanOrEqual(record.frame_count, 15,
                     "Samples redirected to the 20-deep test thread should have ≥15 frames")
@@ -736,7 +739,7 @@
             _ = waitForSamplerToStop()
         }
 
-        func test_start_fromNonMainThread_withoutCache_returnsError() {
+        func test_start_fromNonMainThread_withoutCache_returnsNoMainThread() {
             let buf = makeBuffer()
             defer { emb_ring_buffer_destroy(buf) }
 
