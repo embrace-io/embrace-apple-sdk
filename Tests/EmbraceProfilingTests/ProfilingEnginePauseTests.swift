@@ -17,28 +17,31 @@
 
         private func waitForCapturing(
             _ expected: Bool,
-            timeout: TimeInterval = 2.0
+            timeout: TimeInterval = 5
         ) -> Bool {
-            let deadline = Date().addingTimeInterval(timeout)
-            while engine.isCapturing != expected {
-                if Date() >= deadline { return false }
-                Thread.sleep(forTimeInterval: 0.001)
-            }
-            return true
+            waitUntil(timeout: timeout) { engine.isCapturing == expected }
         }
 
         /// Wait until the C sampler has fully exited (state is no longer active).
         /// `waitForCapturing(false)` succeeds the moment isCapturing flips false,
         /// which can be true while paused — use this when we want to wait for the
         /// worker thread to actually exit (e.g. after stop-from-paused).
-        private func waitForFullStop(timeout: TimeInterval = 2.0) -> Bool {
-            let deadline = Date().addingTimeInterval(timeout)
-            while emb_sampler_is_active() {
-                if Date() >= deadline { return false }
-                Thread.sleep(forTimeInterval: 0.001)
-            }
-            return true
+        private func waitForFullStop(timeout: TimeInterval = 5) -> Bool {
+            waitUntil(timeout: timeout) { !emb_sampler_is_active() }
         }
+
+        /// Poll until a full-range retrieve returns at least `count` samples.
+        private func waitForSamples(atLeast count: Int) -> Bool {
+            waitUntil { currentSampleCount() >= count }
+        }
+
+        /// How long a window that must see no new sample lasts: four sampling intervals of ``fastConfig``.
+        private static let quietWindow: TimeInterval = 0.2
+
+        /// How long to let a sample that raced `pause()` land before taking a baseline: the worker
+        /// checks the pause flag once per tick, so at most one sample can follow the call, within one
+        /// sampling interval.
+        private static let pauseSettleWindow: TimeInterval = 0.1
 
         /// Configuration used throughout: 50ms cadence with 5ms drift floor.
         /// Fast enough for tests to observe sample growth in a few hundred ms,
@@ -149,19 +152,17 @@
             XCTAssertEqual(engine.start(configuration: Self.fastConfig), .started)
             XCTAssertTrue(waitForCapturing(true))
 
-            // Let samples accumulate.
-            Thread.sleep(forTimeInterval: 0.15)
+            XCTAssertTrue(waitForSamples(atLeast: 2))
             XCTAssertTrue(engine.pause())
 
-            // Wait one cycle for the worker to observe the pause flag, then
-            // freeze a baseline.
-            Thread.sleep(forTimeInterval: 0.1)
+            // timed-wait: lets a sample that raced pause() land before the baseline is taken.
+            Thread.sleep(forTimeInterval: Self.pauseSettleWindow)
             let baseline = currentSampleCount()
             XCTAssertGreaterThan(baseline, 0,
                 "Expected samples to have accumulated before pause")
 
-            // After more time, sample count must not have grown.
-            Thread.sleep(forTimeInterval: 0.2)
+            // timed-wait: a window in which no sample may be written.
+            Thread.sleep(forTimeInterval: Self.quietWindow)
             let afterPause = currentSampleCount()
             XCTAssertEqual(afterPause, baseline,
                 "Sample count must not grow while paused")
@@ -175,14 +176,11 @@
             XCTAssertTrue(waitForCapturing(true))
 
             XCTAssertTrue(engine.pause())
-            Thread.sleep(forTimeInterval: 0.1)
             let beforeResume = currentSampleCount()
 
             XCTAssertTrue(engine.resume())
-            Thread.sleep(forTimeInterval: 0.2)
-            let afterResume = currentSampleCount()
-
-            XCTAssertGreaterThan(afterResume, beforeResume,
+            // Two new samples, not one: a single sample that raced pause() could land after the baseline.
+            XCTAssertTrue(waitForSamples(atLeast: beforeResume + 2),
                 "Sample count must grow after resume")
 
             engine.stop()
@@ -196,18 +194,18 @@
             for _ in 0..<5 {
                 XCTAssertTrue(engine.pause())
                 XCTAssertEqual(engine.state, .running(paused: true))
+                // timed-wait: lets the worker see the pause on a tick; nothing is asserted about the window.
                 Thread.sleep(forTimeInterval: 0.05)
 
                 XCTAssertTrue(engine.resume())
                 XCTAssertEqual(engine.state, .running(paused: false))
+                // timed-wait: lets the worker see the resume on a tick; nothing is asserted about the window.
                 Thread.sleep(forTimeInterval: 0.05)
             }
 
             // After all cycles, sampling should still be functional.
             let countA = currentSampleCount()
-            Thread.sleep(forTimeInterval: 0.1)
-            let countB = currentSampleCount()
-            XCTAssertGreaterThan(countB, countA,
+            XCTAssertTrue(waitForSamples(atLeast: countA + 1),
                 "Sampling should continue after repeated pause/resume cycles")
 
             engine.stop()
@@ -228,9 +226,10 @@
                 "pause() called immediately after start() must succeed even"
                 + " when the worker is still in STARTING")
 
-            Thread.sleep(forTimeInterval: 0.25)
-            XCTAssertEqual(engine.state, .running(paused: true))
+            XCTAssertTrue(waitUntil { engine.state == .running(paused: true) })
             XCTAssertFalse(engine.isCapturing)
+            // timed-wait: lets the one sample that can race pause() land before it is counted.
+            Thread.sleep(forTimeInterval: Self.pauseSettleWindow)
 
             // The worker samples immediately on reaching RUNNING (the cadence sleep is at the
             // end of its loop), so it can win the race against this pause() and land exactly
@@ -238,12 +237,13 @@
             // pins down — `paused: true` is the race-free way to begin at zero, covered
             // by test_resume_immediatelyAfterStartPaused_takesEffect. What must hold here is
             // that pause() is honoured rather than lost: at a 50ms cadence the 0.25s above
-            // would have produced ~5 samples if it were.
+            // would have produced several samples if it were.
             let afterPause = currentSampleCount()
             XCTAssertLessThanOrEqual(afterPause, 1,
                 "at most the single immediate sample may precede pause()")
 
-            Thread.sleep(forTimeInterval: 0.25)
+            // timed-wait: a window in which no sample may be written.
+            Thread.sleep(forTimeInterval: Self.quietWindow)
             XCTAssertEqual(currentSampleCount(), afterPause,
                 "pause() applied during STARTING must stop all further sampling")
 
@@ -260,10 +260,9 @@
                 "resume() called immediately after start(paused: true) must"
                 + " succeed even when the worker is still in STARTING")
 
-            Thread.sleep(forTimeInterval: 0.25)
-            XCTAssertEqual(engine.state, .running(paused: false))
-            XCTAssertGreaterThan(currentSampleCount(), 0,
+            XCTAssertTrue(waitForSamples(atLeast: 1),
                 "Samples should accumulate: resume was applied during STARTING")
+            XCTAssertEqual(engine.state, .running(paused: false))
 
             engine.stop()
             XCTAssertTrue(waitForFullStop())
@@ -277,8 +276,8 @@
                 "Pause flag is set in start() before pthread_create, so it's"
                 + " observable as soon as start returns")
 
-            // Wait long enough for many sample cycles to confirm none happen.
-            Thread.sleep(forTimeInterval: 0.25)
+            // timed-wait: a window of several sampling intervals in which no sample may be written.
+            Thread.sleep(forTimeInterval: Self.quietWindow)
 
             XCTAssertEqual(currentSampleCount(), 0,
                 "No samples should have been written while start-paused")
@@ -297,9 +296,8 @@
             XCTAssertEqual(currentSampleCount(), 0)
 
             XCTAssertTrue(engine.resume())
-            Thread.sleep(forTimeInterval: 0.2)
 
-            XCTAssertGreaterThan(currentSampleCount(), 0,
+            XCTAssertTrue(waitForSamples(atLeast: 1),
                 "Samples should accumulate after resume from start-paused")
 
             engine.stop()
@@ -311,12 +309,13 @@
         func test_buffer_persistsAcrossPause() {
             XCTAssertEqual(engine.start(configuration: Self.fastConfig), .started)
             XCTAssertTrue(waitForCapturing(true))
-            Thread.sleep(forTimeInterval: 0.15)
+            XCTAssertTrue(waitForSamples(atLeast: 2))
 
             // Pause first, then settle and snapshot the count: this avoids a
             // race where a sample lands between a pre-pause read and pause().
             XCTAssertTrue(engine.pause())
-            Thread.sleep(forTimeInterval: 0.1)
+            // timed-wait: lets a sample that raced pause() land before the baseline is taken.
+            Thread.sleep(forTimeInterval: Self.pauseSettleWindow)
 
             let baseline = currentSampleCount()
             XCTAssertGreaterThan(baseline, 0,
@@ -376,9 +375,7 @@
             XCTAssertTrue(waitForCapturing(false))
 
             // Wait for full stop so we can restart.
-            while emb_sampler_is_active() {
-                Thread.sleep(forTimeInterval: 0.001)
-            }
+            XCTAssertTrue(waitForFullStop())
 
             // Restart unpaused.
             XCTAssertEqual(engine.start(configuration: Self.fastConfig), .started)
@@ -404,7 +401,7 @@
                 XCTAssertEqual(self.engine.state, .running(paused: false))
                 expectation.fulfill()
             }
-            wait(for: [expectation], timeout: 2.0)
+            wait(for: [expectation], timeout: 5)
 
             engine.stop()
             XCTAssertTrue(waitForCapturing(false))
@@ -438,8 +435,8 @@
 
             // Settle on a known state and verify the engine still samples.
             XCTAssertTrue(engine.resume())
-            Thread.sleep(forTimeInterval: 0.1)
-            XCTAssertGreaterThan(currentSampleCount(), 0,
+            let afterChurn = currentSampleCount()
+            XCTAssertTrue(waitForSamples(atLeast: afterChurn + 1),
                 "Sampling should be functional after concurrent pause/resume churn")
 
             engine.stop()

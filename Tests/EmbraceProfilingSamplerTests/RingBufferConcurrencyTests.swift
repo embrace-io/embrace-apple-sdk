@@ -132,6 +132,7 @@
                     for i in 0..<writeCount {
                         let f = self.makeFrames(writeIndex: i, count: frameCount)
                         ringWrite(buf, UInt64(i) * intervalNs, f, frameCount)
+                        // timed-wait: paces the writer so the readers overlap it; nothing waits on it.
                         Thread.sleep(forTimeInterval: 0.001)
                     }
                 }
@@ -161,6 +162,7 @@
                     for i in 0..<10 {
                         let f: [UInt] = [UInt(i + 1)]
                         ringWrite(buf, UInt64(i + 1) * 100_000_000, f, 1)
+                        // timed-wait: paces the writer so the readers overlap it; nothing waits on it.
                         Thread.sleep(forTimeInterval: 0.001)
                     }
                 }
@@ -189,6 +191,7 @@
                         let fc = (i % 8) + 1
                         let f = self.makeFrames(writeIndex: i, count: fc)
                         ringWrite(buf, UInt64(i + 1) * 100_000_000, f, fc)
+                        // timed-wait: paces the writer so the readers overlap it; nothing waits on it.
                         Thread.sleep(forTimeInterval: 0.001)
                     }
                 }
@@ -216,6 +219,7 @@
                         let fc = (i % 12) + 1
                         let f = self.makeFrames(writeIndex: i, count: fc)
                         ringWrite(buf, UInt64(i + 1) * 100_000_000, f, fc)
+                        // timed-wait: paces the writer so the readers overlap it; nothing waits on it.
                         Thread.sleep(forTimeInterval: 0.001)
                     }
                 }
@@ -250,6 +254,7 @@
                     for i in 0..<40 {
                         let f = self.makeFrames(writeIndex: i, count: 10)
                         ringWrite(buf, UInt64(i + 1) * 100_000_000, f, 10)
+                        // timed-wait: paces the writer so the readers overlap it; nothing waits on it.
                         Thread.sleep(forTimeInterval: 0.001)
                     }
                 }
@@ -340,6 +345,7 @@
             for i in 0..<10 {
                 let f: [UInt] = [UInt(i + 1)]
                 ringWrite(buf, UInt64(i) * intervalNs, f, 1)
+                // timed-wait: paces the writer so the readers overlap it; nothing waits on it.
                 Thread.sleep(forTimeInterval: 0.001)
             }
             stop.set()
@@ -439,6 +445,7 @@
             for i in 0..<10 {
                 let f: [UInt] = [UInt(i + 1)]
                 ringWrite(buf, UInt64(i) * intervalNs, f, 1)
+                // timed-wait: paces the writer so the readers overlap it; nothing waits on it.
                 Thread.sleep(forTimeInterval: 0.001)
             }
             stop.set()

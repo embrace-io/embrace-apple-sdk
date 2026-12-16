@@ -77,24 +77,32 @@
         return records
     }
 
-    /// Wait for the C sampler to stop, polling at 1ms intervals.
-    func waitForSamplerToStop(timeout: TimeInterval = 2.0) -> Bool {
+    /// Polls `condition` every millisecond until it holds or `timeout` seconds pass, and returns whether
+    /// it held. For conditions only the sampler's worker thread can make true, which has no queue a test
+    /// could drain. A positive wait returns as soon as the condition holds, so the timeout is generous.
+    func waitUntil(timeout: TimeInterval = 5, _ condition: () -> Bool) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
-        while emb_sampler_is_active() {
-            if Date() >= deadline { return false }
-            Thread.sleep(forTimeInterval: 0.001)
+        while !condition() {
+            if Date() >= deadline { return condition() }
+            // timed-wait: the poll interval; the loop ends as soon as the condition holds.
+            usleep(1_000)
         }
         return true
     }
 
+    /// Wait for the C sampler to stop, polling at 1ms intervals. Polling is_active reaps the worker.
+    func waitForSamplerToStop(timeout: TimeInterval = 5) -> Bool {
+        waitUntil(timeout: timeout) { !emb_sampler_is_active() }
+    }
+
     /// Wait for the C sampler to reach RUNNING state, polling at 1ms intervals.
-    func waitForSamplerRunning(timeout: TimeInterval = 2.0) -> Bool {
-        let deadline = Date().addingTimeInterval(timeout)
-        while emb_sampler_get_state() != EMB_SAMPLER_RUNNING {
-            if Date() >= deadline { return false }
-            Thread.sleep(forTimeInterval: 0.001)
-        }
-        return true
+    func waitForSamplerRunning(timeout: TimeInterval = 5) -> Bool {
+        waitUntil(timeout: timeout) { emb_sampler_get_state() == EMB_SAMPLER_RUNNING }
+    }
+
+    /// Wait until `buf` holds at least `count` records, reading it while the sampler may write to it.
+    func waitForRecords(_ buf: OpaquePointer, atLeast count: Int, timeout: TimeInterval = 5) -> Bool {
+        waitUntil(timeout: timeout) { testReadRange(buf, 0, UInt64.max).count >= count }
     }
 
 #endif

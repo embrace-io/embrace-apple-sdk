@@ -61,7 +61,7 @@
             )
 
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
-            Thread.sleep(forTimeInterval: 0.3)
+            XCTAssertTrue(waitForRecords(buf, atLeast: 2))
             emb_sampler_stop()
             XCTAssertTrue(waitForSamplerToStop())
 
@@ -98,6 +98,8 @@
             )
 
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
+            // timed-wait: several sampling intervals in which no record may be written. The call count
+            // is the worker's, read only after it is joined, so it cannot be polled instead.
             Thread.sleep(forTimeInterval: 0.2)
             emb_sampler_stop()
             XCTAssertTrue(waitForSamplerToStop())
@@ -128,6 +130,8 @@
             )
 
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
+            // timed-wait: several sampling intervals in which no record may be written. The call count
+            // is the worker's, read only after it is joined, so it cannot be polled instead.
             Thread.sleep(forTimeInterval: 0.2)
             emb_sampler_stop()
             XCTAssertTrue(waitForSamplerToStop())
@@ -159,7 +163,7 @@
             )
 
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
-            Thread.sleep(forTimeInterval: 0.2)
+            XCTAssertTrue(waitForRecords(buf, atLeast: 3))
             emb_sampler_stop()
             XCTAssertTrue(waitForSamplerToStop())
 

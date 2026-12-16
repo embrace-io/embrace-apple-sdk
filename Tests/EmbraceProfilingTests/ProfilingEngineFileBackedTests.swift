@@ -247,8 +247,7 @@
             XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appendingPathComponent(sid.hexString + ".embprof").path))
 
             engine.stop()
-            let deadline = Date().addingTimeInterval(2)
-            while engine.isActive && Date() < deadline { usleep(1000) }
+            XCTAssertTrue(engine.waitUntilInactive(timeout: 5))
             XCTAssertEqual(engine.finalizeStorage(), .finalized)  // clean stop → version-0 tombstone
         }
 
@@ -268,8 +267,7 @@
             XCTAssertEqual(engine.finalizeStorage(), .stillActive)  // active → must leave the session recoverable
 
             engine.stop()
-            let deadline = Date().addingTimeInterval(2)
-            while engine.isActive && Date() < deadline { usleep(1000) }
+            XCTAssertTrue(engine.waitUntilInactive(timeout: 5))
             engine.resetForTesting()  // tears down the store (file persists, NOT finalized), clears active name
 
             // Still recoverable (version 1) → finalize while active was a no-op. Were it not, the file
@@ -297,10 +295,7 @@
             XCTAssertTrue(engine.writeSampleForTesting(timestamp: nowNs(), frames: [0xAA], threadState: 1))
 
             engine.stop()
-            let deadline = Date().addingTimeInterval(2)
-            // timed-wait: polls the sampler's worker thread, which has no queue to drain; bounded by the deadline.
-            while engine.isActive && Date() < deadline { usleep(1000) }
-            XCTAssertFalse(engine.isActive)
+            XCTAssertTrue(engine.waitUntilInactive(timeout: 5))
 
             emb_sampler_inject_fault_for_testing("finalize after fault")
             XCTAssertEqual(engine.state, .faulted(reason: "finalize after fault"))
@@ -338,9 +333,7 @@
             for attempt in 0..<5 where busySessionId == nil {
                 let second = sessionID(0xC0 | UInt8(attempt))
                 XCTAssertEqual(engine.start(configuration: config, storage: .file(directory: dir, sessionId: first), paused: true), .started)
-                var deadline = Date().addingTimeInterval(2)
-                // timed-wait: polls the sampler's worker thread, which has no queue to drain; bounded by the deadline.
-                while emb_sampler_get_state() != EMB_SAMPLER_RUNNING && Date() < deadline { usleep(1000) }
+                XCTAssertTrue(waitUntil { emb_sampler_get_state() == EMB_SAMPLER_RUNNING })
 
                 engine.stop()
                 let result = engine.start(configuration: config, storage: .file(directory: dir, sessionId: second), paused: true)
@@ -355,10 +348,7 @@
                     XCTFail("expected .previousSessionStopping (or .started if the worker had already exited), got \(result)")
                 }
 
-                deadline = Date().addingTimeInterval(5)
-                // timed-wait: polls the sampler's worker thread, which has no queue to drain; bounded by the deadline.
-                while engine.isActive && Date() < deadline { usleep(1000) }
-                XCTAssertFalse(engine.isActive)
+                XCTAssertTrue(engine.waitUntilInactive(timeout: 5))
             }
             let second = try XCTUnwrap(busySessionId, "start never caught the sampler stopping")
 
@@ -381,7 +371,7 @@
                 result = ProfilingEngine.shared.start(storage: .file(directory: directory, sessionId: sessionId))
                 done.fulfill()
             }
-            wait(for: [done], timeout: 2.0)
+            wait(for: [done], timeout: 5)
             return result
         }
 
@@ -413,10 +403,7 @@
             XCTAssertEqual(engine.start(storage: .file(directory: dir, sessionId: earlier), paused: true), .started)
             XCTAssertTrue(engine.writeSampleForTesting(timestamp: nowNs(), frames: [0xAA], threadState: 1))
             engine.stop()
-            let deadline = Date().addingTimeInterval(2)
-            // timed-wait: polls the sampler's worker thread, which has no queue to drain; bounded by the deadline.
-            while engine.isActive && Date() < deadline { usleep(1000) }
-            XCTAssertFalse(engine.isActive)
+            XCTAssertTrue(engine.waitUntilInactive(timeout: 5))
 
             XCTAssertEqual(startFileBackedWithoutMainThread(sessionId: failing), .samplerStartFailed(.noMainThread))
 

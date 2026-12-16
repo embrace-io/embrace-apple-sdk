@@ -286,10 +286,9 @@
             // Wait for the worker thread to exit (ZOMBIE state).
             // Poll get_state() directly. Do NOT use is_active(), which
             // would trigger cleanup and hide the ZOMBIE state.
-            let deadline = Date().addingTimeInterval(2.0)
-            while emb_sampler_get_state() != EMB_SAMPLER_ZOMBIE {
-                if Date() >= deadline { break }
-                Thread.sleep(forTimeInterval: 0.001)
+            _ = waitUntil {
+                let state = emb_sampler_get_state()
+                return state == EMB_SAMPLER_ZOMBIE || state == EMB_SAMPLER_STOPPED
             }
 
             // The state should be ZOMBIE (worker exited, not yet reaped).
@@ -446,11 +445,7 @@
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
 
             // Wait for the sampler to fault (worker hits thread_suspend failure).
-            let deadline = Date().addingTimeInterval(2.0)
-            while emb_sampler_get_state() != EMB_SAMPLER_FAULTED {
-                if Date() >= deadline { break }
-                Thread.sleep(forTimeInterval: 0.001)
-            }
+            XCTAssertTrue(waitUntil { emb_sampler_get_state() == EMB_SAMPLER_FAULTED })
 
             XCTAssertEqual(emb_sampler_get_state(), EMB_SAMPLER_FAULTED,
                 "Sampler should enter FAULTED state after thread_suspend fails")
@@ -544,7 +539,7 @@
                 max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false)
 
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
-            Thread.sleep(forTimeInterval: 0.15)
+            XCTAssertTrue(waitForRecords(buf, atLeast: 2))
             emb_sampler_stop()
             XCTAssertTrue(waitForSamplerToStop())
 
@@ -573,6 +568,7 @@
 
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
 
+            // timed-wait: the rate is the subject; a fixed second bounds the count from both sides.
             Thread.sleep(forTimeInterval: 1.0)
 
             emb_sampler_stop()
@@ -605,11 +601,13 @@
                 repeat {
                     result = emb_sampler_start(buf, config, nil)
                     if result == EMB_SAMPLER_START_BUSY {
+                        // timed-wait: retry interval while the previous session is reaped.
                         Thread.sleep(forTimeInterval: 0.001)
                     }
                 } while result == EMB_SAMPLER_START_BUSY
                 XCTAssertEqual(result, EMB_SAMPLER_START_OK)
 
+                // timed-wait: lets the worker run a tick or so; nothing is asserted about the window.
                 Thread.sleep(forTimeInterval: 0.01)
                 emb_sampler_stop()
                 XCTAssertTrue(waitForSamplerToStop())
@@ -622,21 +620,20 @@
             let buf = makeBuffer()
             defer { emb_ring_buffer_destroy(buf) }
 
-            // Run at 20 Hz for 5 seconds → expect ~100 samples.
+            // Run at 100 Hz until 100 samples are in, about a second.
             let config = emb_sampler_config_t(
-                sampling_interval_ms: 50, min_sampling_interval_ms: 10,
+                sampling_interval_ms: 10, min_sampling_interval_ms: 4,
                 max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false)
 
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
-            Thread.sleep(forTimeInterval: 5.0)
+            XCTAssertTrue(waitForRecords(buf, atLeast: 100, timeout: 10))
             emb_sampler_stop()
             XCTAssertTrue(waitForSamplerToStop())
 
             let records = testReadRange(buf, 0, UInt64.max)
 
-            // At 20 Hz for 5s, expect ~100 samples. Allow wide tolerance for CI.
-            XCTAssertGreaterThanOrEqual(records.count, 50,
-                "Expected at least 50 samples at 20 Hz over 5s, got \(records.count)")
+            XCTAssertGreaterThanOrEqual(records.count, 100,
+                "Expected at least the 100 samples seen while running, got \(records.count)")
 
             // Timestamps must be strictly increasing.
             for i in 1..<records.count {
@@ -677,13 +674,15 @@
                 repeat {
                     result = emb_sampler_start(buf, config, nil)
                     if result == EMB_SAMPLER_START_BUSY {
+                        // timed-wait: retry interval while the previous session is reaped.
                         Thread.sleep(forTimeInterval: 0.001)
                     }
                 } while result == EMB_SAMPLER_START_BUSY
                 XCTAssertEqual(result, EMB_SAMPLER_START_OK,
                     "Cycle \(cycle): start should succeed")
 
-                Thread.sleep(forTimeInterval: 0.2)
+                XCTAssertTrue(waitForRecords(buf, atLeast: 3),
+                    "Cycle \(cycle): should capture samples")
                 emb_sampler_stop()
                 XCTAssertTrue(waitForSamplerToStop(),
                     "Cycle \(cycle): stop should complete")
@@ -816,7 +815,7 @@
             XCTAssertTrue(waitForSamplerRunning())
             XCTAssertTrue(emb_sampler_is_paused())
 
-            // Wait long enough for many sample cycles.
+            // timed-wait: a window of several sampling intervals in which no record may be written.
             Thread.sleep(forTimeInterval: 0.25)
 
             let records = testReadRange(buf, 0, UInt64.max)
@@ -838,15 +837,15 @@
 
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
             XCTAssertTrue(waitForSamplerRunning())
-            Thread.sleep(forTimeInterval: 0.2)
+            XCTAssertTrue(waitForRecords(buf, atLeast: 2))
 
             XCTAssertTrue(emb_sampler_pause())
-            // Wait one cycle for the worker to observe the pause flag.
+            // timed-wait: one sampling interval, so a sample that raced the pause lands before the baseline.
             Thread.sleep(forTimeInterval: 0.1)
             let baseline = testReadRange(buf, 0, UInt64.max).count
             XCTAssertGreaterThan(baseline, 0)
 
-            // Sample count must not grow while paused.
+            // timed-wait: a window in which no record may be written.
             Thread.sleep(forTimeInterval: 0.25)
             let afterPause = testReadRange(buf, 0, UInt64.max).count
             XCTAssertEqual(afterPause, baseline,

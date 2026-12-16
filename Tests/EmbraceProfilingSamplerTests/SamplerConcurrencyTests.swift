@@ -101,6 +101,7 @@
                 repeat {
                     result = emb_sampler_start(buf, config, nil)
                     if result == EMB_SAMPLER_START_BUSY {
+                        // timed-wait: retry interval while the previous session is reaped.
                         Thread.sleep(forTimeInterval: 0.001)
                     }
                 } while result == EMB_SAMPLER_START_BUSY
@@ -145,9 +146,11 @@
                     for _ in 0..<20 {
                         let result = emb_sampler_start(buf, config, nil)
                         if result == EMB_SAMPLER_START_OK {
+                            // timed-wait: paces this thread against the others; nothing waits on it.
                             Thread.sleep(forTimeInterval: 0.001)
                             emb_sampler_stop()
                         }
+                        // timed-wait: paces this thread against the others; nothing waits on it.
                         Thread.sleep(forTimeInterval: 0.001)
                     }
                     group.leave()

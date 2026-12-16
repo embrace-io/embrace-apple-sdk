@@ -18,26 +18,27 @@
         /// Poll until `isCapturing` becomes the expected value, or time out.
         private func waitForCapturing(
             _ expected: Bool,
-            timeout: TimeInterval = 2.0
+            timeout: TimeInterval = 5
         ) -> Bool {
-            let deadline = Date().addingTimeInterval(timeout)
-            while engine.isCapturing != expected {
-                if Date() >= deadline { return false }
-                Thread.sleep(forTimeInterval: 0.001)
-            }
-            return true
+            waitUntil(timeout: timeout) { engine.isCapturing == expected }
         }
 
         /// Poll until `emb_sampler_is_active()` returns false, or time out.
         /// Unlike `waitForCapturing(false)`, this waits for STOPPING/ZOMBIE
         /// cleanup to complete (required before restarting the sampler).
-        private func waitForFullStop(timeout: TimeInterval = 2.0) -> Bool {
-            let deadline = Date().addingTimeInterval(timeout)
-            while emb_sampler_is_active() {
-                if Date() >= deadline { return false }
-                Thread.sleep(forTimeInterval: 0.001)
-            }
-            return true
+        private func waitForFullStop(timeout: TimeInterval = 5) -> Bool {
+            waitUntil(timeout: timeout) { !emb_sampler_is_active() }
+        }
+
+        /// The number of samples a full-range retrieve returns, or -1 if it does not succeed.
+        private func sampleCount() -> Int {
+            guard case .success(let result, _) = engine.retrieveSamples(from: 0, through: UInt64.max) else { return -1 }
+            return result.samples.count
+        }
+
+        /// Poll until a full-range retrieve returns at least `count` samples.
+        private func waitForSamples(atLeast count: Int) -> Bool {
+            waitUntil { sampleCount() >= count }
         }
 
         override func setUp() {
@@ -341,7 +342,7 @@
 
             XCTAssertEqual(engine.start(configuration: config), .started)
 
-            Thread.sleep(forTimeInterval: 0.25)
+            XCTAssertTrue(waitForSamples(atLeast: 3), "the sampler should capture samples at 20 Hz")
 
             engine.stop()
             XCTAssertTrue(waitForCapturing(false))
@@ -353,7 +354,7 @@
             }
 
             XCTAssertGreaterThanOrEqual(pr.samples.count, 3,
-                "Expected at least 3 samples at 20 Hz over 250ms, got \(pr.samples.count)")
+                "Expected at least the 3 samples seen while running, got \(pr.samples.count)")
 
             // Verify timestamps are strictly increasing.
             for i in 1..<pr.samples.count {
@@ -446,8 +447,7 @@
             XCTAssertEqual(engine.start(configuration: config), .started)
             XCTAssertTrue(waitForCapturing(true))
 
-            // Let samples accumulate.
-            Thread.sleep(forTimeInterval: 0.2)
+            XCTAssertTrue(waitForSamples(atLeast: 2))
 
             // Retrieve while the sampler is still actively writing.
             let result = engine.retrieveSamples(from: 0, through: UInt64.max)
@@ -625,8 +625,7 @@
             XCTAssertEqual(engine.start(configuration: config), .started)
             XCTAssertTrue(waitForCapturing(true))
 
-            // Let some samples accumulate.
-            Thread.sleep(forTimeInterval: 0.05)
+            XCTAssertTrue(waitForSamples(atLeast: 1))
 
             let group = DispatchGroup()
             let queue = DispatchQueue(
@@ -709,9 +708,7 @@
                 engine.stop()
                 XCTAssertTrue(waitForCapturing(false))
                 // Wait for full cleanup so next iteration starts clean.
-                while emb_sampler_is_active() {
-                    Thread.sleep(forTimeInterval: 0.001)
-                }
+                XCTAssertTrue(waitForFullStop())
             }
         }
 
@@ -793,7 +790,7 @@
             XCTAssertEqual(engine.start(configuration: config), .started)
             XCTAssertTrue(waitForCapturing(true))
 
-            Thread.sleep(forTimeInterval: 0.2)
+            XCTAssertTrue(waitForSamples(atLeast: 2))
 
             engine.stop()
             XCTAssertTrue(waitForCapturing(false))
@@ -841,6 +838,7 @@
                     lock.lock()
                     if case .faulted = result { faultSeen = true }
                     lock.unlock()
+                    // timed-wait: paces this thread's calls against the others; nothing waits on it.
                     Thread.sleep(forTimeInterval: 0.005)
                 }
                 group.leave()
@@ -851,6 +849,7 @@
             queue.async {
                 for _ in 0..<30 {
                     self.engine.stop()
+                    // timed-wait: paces this thread's calls against the others; nothing waits on it.
                     Thread.sleep(forTimeInterval: 0.005)
                 }
                 group.leave()
@@ -865,6 +864,7 @@
                     lock.lock()
                     if case .faulted = result { faultSeen = true }
                     lock.unlock()
+                    // timed-wait: paces this thread's calls against the others; nothing waits on it.
                     Thread.sleep(forTimeInterval: 0.005)
                 }
                 group.leave()
@@ -889,7 +889,7 @@
             XCTAssertEqual(engine.start(configuration: config), .started)
             XCTAssertTrue(waitForCapturing(true))
 
-            Thread.sleep(forTimeInterval: 0.2)
+            XCTAssertTrue(waitForSamples(atLeast: 2))
 
             engine.stop()
             XCTAssertTrue(waitForCapturing(false))
@@ -1006,8 +1006,7 @@
             XCTAssertEqual(engine.start(configuration: config), .started)
             XCTAssertTrue(waitForCapturing(true))
 
-            // Let some samples accumulate.
-            Thread.sleep(forTimeInterval: 0.05)
+            XCTAssertTrue(waitForSamples(atLeast: 1))
 
             // Hammer retrieve from multiple threads.
             let group = DispatchGroup()
@@ -1093,7 +1092,7 @@
                 expectation.fulfill()
             }
 
-            wait(for: [expectation], timeout: 2.0)
+            wait(for: [expectation], timeout: 5)
             XCTAssertEqual(result, .samplerStartFailed(.noMainThread),
                 "Starting from non-main thread without cached info should fail")
         }
@@ -1232,8 +1231,7 @@
             XCTAssertEqual(engine.start(configuration: config), .started)
             XCTAssertTrue(waitForCapturing(true))
 
-            // Let it run very briefly at 100 Hz.
-            Thread.sleep(forTimeInterval: 0.05)
+            XCTAssertTrue(waitForSamples(atLeast: 3), "the sampler should capture samples at 100 Hz")
 
             engine.stop()
             XCTAssertTrue(waitForCapturing(false))
@@ -1244,7 +1242,7 @@
                 return
             }
             XCTAssertGreaterThan(pr.samples.count, 0,
-                "Should capture samples even at minimum 1ms interval")
+                "Should capture samples at the minimum 10 ms interval")
         }
 
         func test_start_minimumMaxFrames_succeeds() throws {
@@ -1254,7 +1252,7 @@
             XCTAssertEqual(engine.start(configuration: config), .started)
             XCTAssertTrue(waitForCapturing(true))
 
-            Thread.sleep(forTimeInterval: 0.15)
+            XCTAssertTrue(waitForSamples(atLeast: 2))
 
             engine.stop()
             XCTAssertTrue(waitForCapturing(false))
@@ -1281,7 +1279,7 @@
             XCTAssertEqual(engine.start(configuration: config), .started)
             XCTAssertTrue(waitForCapturing(true))
 
-            Thread.sleep(forTimeInterval: 0.15)
+            XCTAssertTrue(waitForSamples(atLeast: 2))
 
             engine.stop()
             XCTAssertTrue(waitForCapturing(false))
@@ -1320,6 +1318,7 @@
                     lock.lock()
                     if case .faulted = result { faultSeen = true }
                     lock.unlock()
+                    // timed-wait: paces this thread's calls against the others; nothing waits on it.
                     Thread.sleep(forTimeInterval: 0.001)
                 }
                 group.leave()
@@ -1330,6 +1329,7 @@
             queue.async {
                 for _ in 0..<iterations {
                     self.engine.stop()
+                    // timed-wait: paces this thread's calls against the others; nothing waits on it.
                     Thread.sleep(forTimeInterval: 0.001)
                 }
                 group.leave()
@@ -1361,6 +1361,7 @@
                             }
                         }
                         lock.unlock()
+                        // timed-wait: paces this thread's calls against the others; nothing waits on it.
                         Thread.sleep(forTimeInterval: 0.001)
                     }
                     group.leave()

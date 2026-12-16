@@ -48,26 +48,16 @@
         // MARK: - Existing tests
 
         func test_stackWalk_capturesFramesFromSuspendedThread() throws {
-            var targetPthread: pthread_t?
-
-            // Spawn a thread that sleeps, giving it a non-trivial stack to walk.
-            let ret = pthread_create(
-                &targetPthread, nil,
-                { _ -> UnsafeMutableRawPointer? in
-                    Thread.sleep(forTimeInterval: 5.0)
-                    return nil
-                }, nil)
-            XCTAssertEqual(ret, 0, "pthread_create should succeed")
-            guard let targetPthread = targetPthread else {
-                XCTFail("Failed to create thread")
+            // A thread parked in a spin loop under a few frames gives a non-trivial stack to walk, and is
+            // ready as soon as emb_test_thread_create returns.
+            guard let testThread = emb_test_thread_create(5) else {
+                XCTFail("Failed to create test thread")
                 return
             }
-            defer { pthread_join(targetPthread, nil) }
+            defer { emb_test_thread_destroy(testThread) }
 
-            // Give the thread time to enter sleep.
-            Thread.sleep(forTimeInterval: 0.05)
-
-            let machThread = pthread_mach_thread_np(targetPthread)
+            let machThread = emb_test_thread_get_port(testThread)
+            let targetPthread = try XCTUnwrap(pthread_from_mach_thread_np(machThread))
             let bounds = stackBounds(for: targetPthread)
 
             // Suspend the target thread so we can safely walk its stack.
