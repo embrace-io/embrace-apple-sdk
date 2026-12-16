@@ -336,6 +336,7 @@ let package = Package(
         // profiling ----------------------------------------------------------------
         .target(
             name: "EmbraceProfilingSampler",
+            exclude: ["PROFILING-DISK-FORMAT.md", "PROFILING-THREAD-STATE.md"],
             publicHeadersPath: "include"
         ),
         .target(
