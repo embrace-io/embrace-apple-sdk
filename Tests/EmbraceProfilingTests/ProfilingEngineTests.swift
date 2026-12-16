@@ -5,6 +5,7 @@
 #if !os(watchOS)
 
     @testable import EmbraceProfiling
+    import Darwin
     import EmbraceProfilingSampler
     import EmbraceProfilingTestSupport
     import XCTest
@@ -132,6 +133,34 @@
 
             engine.stop()
             XCTAssertTrue(waitForCapturing(false))
+        }
+
+        /// A start whose sampling configuration differs from the running session's is refused and told
+        /// which session is running.
+        func test_start_differentConfigurationWhileRunning_returnsConfigMismatch() throws {
+            let config = try ProfilingConfiguration(samplingIntervalMs: 100, minSamplingIntervalMs: 10)
+            let other = try ProfilingConfiguration(samplingIntervalMs: 200, minSamplingIntervalMs: 10)
+            XCTAssertEqual(engine.start(configuration: config), .started)
+            XCTAssertTrue(waitUntil { self.engine.state == .running(paused: false) })
+
+            let active = ProfilingEngine.ActiveSession(configuration: config, storage: .inMemory, paused: false)
+            XCTAssertEqual(engine.start(configuration: other), .configMismatch(active: active))
+
+            engine.stop()
+            XCTAssertTrue(waitForFullStop())
+        }
+
+        /// `paused` is part of what a running session is compared against, like the configuration.
+        func test_start_differentPausedWhileRunning_returnsConfigMismatch() throws {
+            let config = try ProfilingConfiguration(samplingIntervalMs: 100, minSamplingIntervalMs: 10)
+            XCTAssertEqual(engine.start(configuration: config), .started)
+            XCTAssertTrue(waitUntil { self.engine.state == .running(paused: false) })
+
+            let active = ProfilingEngine.ActiveSession(configuration: config, storage: .inMemory, paused: false)
+            XCTAssertEqual(engine.start(configuration: config, paused: true), .configMismatch(active: active))
+
+            engine.stop()
+            XCTAssertTrue(waitForFullStop())
         }
 
         /// flush and finalizeStorage say when there is no file to act on.
@@ -1168,6 +1197,52 @@
             XCTAssertEqual(pr.samples.count, 1)
             XCTAssertEqual(pr.samples.first?.timestamp, 100)
             XCTAssertEqual(pr.samples.first.map { Array($0.frames) }, [0xAAAA, 0xBBBB])
+        }
+
+        // MARK: Flags and Thread State End to End
+
+        /// With one frame allowed, every real sample keeps only the PC and is flagged truncated, since the
+        /// sampled thread always has callers.
+        func test_realSampler_maxFramesOne_everySampleTruncated() throws {
+            let config = try ProfilingConfiguration(samplingIntervalMs: 10, minSamplingIntervalMs: 1, maxFramesPerSample: 1)
+            XCTAssertEqual(engine.start(configuration: config), .started)
+            XCTAssertTrue(waitForSamples(atLeast: 3))
+            engine.stop()
+            XCTAssertTrue(waitForFullStop())
+
+            let result = engine.retrieveSamples(from: 0, through: UInt64.max)
+            guard case .success(let pr, _) = result else {
+                return XCTFail("Expected .success, got \(result)")
+            }
+            XCTAssertGreaterThanOrEqual(pr.samples.count, 3)
+            for sample in pr.samples {
+                XCTAssertEqual(sample.frames.count, 1)
+                XCTAssertTrue(sample.flags.contains(.truncated), "sample at \(sample.timestamp) not flagged truncated")
+            }
+        }
+
+        /// A thread that spins on the CPU is sampled as running. The sampler targets a spinning test thread
+        /// in place of the main thread for this test.
+        func test_realSampler_spinningThread_samplesAreRunning() throws {
+            let thread = try XCTUnwrap(emb_test_thread_create(10))
+            defer { emb_test_thread_destroy(thread) }
+            let port = emb_test_thread_get_port(thread)
+            emb_sampler_set_main_thread_for_testing(port, try XCTUnwrap(pthread_from_mach_thread_np(port)))
+            defer { ProfilingEngine.recacheMainThreadForTesting() }
+
+            let config = try ProfilingConfiguration(samplingIntervalMs: 10, minSamplingIntervalMs: 1)
+            XCTAssertEqual(engine.start(configuration: config), .started)
+            XCTAssertTrue(waitForSamples(atLeast: 3))
+            // Stopped and reaped before the defers restore the main thread and end the test thread.
+            engine.stop()
+            XCTAssertTrue(waitForFullStop())
+
+            let result = engine.retrieveSamples(from: 0, through: UInt64.max)
+            guard case .success(let pr, _) = result else {
+                return XCTFail("Expected .success, got \(result)")
+            }
+            XCTAssertGreaterThanOrEqual(pr.samples.count, 3)
+            XCTAssertEqual(Set(pr.samples.map(\.threadState)), [.running])
         }
 
         // MARK: Minimum Valid Configuration Boundaries
