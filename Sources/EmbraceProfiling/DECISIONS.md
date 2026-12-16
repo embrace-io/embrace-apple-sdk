@@ -3,12 +3,12 @@
 This file records why the iOS profiling engine (`EmbraceProfiling` and the C layer
 `EmbraceProfilingSampler`) has the shape it has: the decisions made in the PR stack that built it
 (#538 stack walker, #555 ring buffer, #579 sampler, #652 file-backed persistence and recovery, #717
-watchOS test guard, #719 CocoaPods removal, all landing on `karl/profiling-engine-api`, which is PR
-#718), including the answers to review questions that explain the code. Each entry says what was
+watchOS test guard, #719 CocoaPods removal from the profiling targets, #906 CocoaPods removal from the
+whole SDK (merged in from `main`), #909 review fixes to the engine's start, stop, finalize and
+recovery paths, all landing on `karl/profiling-engine-api`, which is PR #718), including the answers to review questions that explain the code. Each entry says what was
 decided, why, what was rejected, and whether it still holds, and links the PR body or review comment
-it comes from. Entries were checked against the code on the branch this document was written on, plus
-the comment corrections that landed with it; where the code reversed or drifted from a decision, the entry
-says so. [ARCHITECTURE.md](ARCHITECTURE.md) gives the overview of
+it comes from. Where the code reversed or drifted from a decision, the entry says so; the commits that
+changed a decision are named by subject. [ARCHITECTURE.md](ARCHITECTURE.md) gives the overview of
 how the pieces fit together and [USAGE.md](USAGE.md) shows how to call the engine; both sit beside
 this file.
 
@@ -224,7 +224,7 @@ reset in progress; callers can now log or count them.
 **Decision.** The C ring buffer enforces only what its layout needs: a record must fit the capacity,
 and `frame_count` must fit the header's `uint16_t` (in #652 the count shrank from 32 to 16 bits to
 make room for `thread_state` and `flags` inside the same 16-byte header). The sampler clamps
-`max_frames` to `EMB_MAX_STACK_FRAMES` (1024), and Swift `ProfilingConfiguration.isValid` bounds the
+`max_frames` to `EMB_MAX_STACK_FRAMES` (1024), and Swift `ProfilingConfiguration`'s initializer bounds the
 capacity and the frame count (the limits and defaults are in [USAGE.md section 3](USAGE.md#3-configuration)).
 
 **Why.** `emb_ring_buffer_create` is a low-level interface whose callers are assumed to have checked
@@ -245,11 +245,12 @@ backs it.
 zero-length record, so the buffer cannot fill with empty stack reads.
 
 **Current code.** It rejects `frames == NULL` only when `frame_count > 0`, so zero-frame records are
-valid in-memory records. The sampler is now the guard (it writes only when `frame_count > 0`), and
+valid in-memory records. The sampler is the guard (it writes only when `frame_count > 0`), and
 recovery treats `frame_count == 0` as an unwritten slot and stops.
 
-**Status.** Superseded: the code contradicts the #555 answer. The header comment says "the sampler
-never writes 0". Source:
+**Status.** Superseded: the code contradicts the #555 answer. The comment in `emb_ring_buffer_write`
+says the generic ring stays general-purpose and "0-frame records remain valid for in-memory use", while
+the sampler, the only writer of a persisted ring, writes only when `frame_count > 0`. Source:
 [#555 r3008824407](https://github.com/embrace-io/embrace-apple-sdk/pull/555#discussion_r3008824407),
 [#555 r3008892638](https://github.com/embrace-io/embrace-apple-sdk/pull/555#discussion_r3008892638).
 
@@ -330,7 +331,7 @@ is cheaper.
 
 **Divergence.** In #579 the test-only reset was agreed to free `g_stack_frames` and clear
 `g_buffer`/`g_fault_reason` when recovering from `FAULTED`. The merged `emb_sampler_reset_for_testing`
-clears only the reason, pause flag and state, and its comment says the leaks are accepted. See
+clears only the reason, its `kern_return_t`, the pause flag and the state, and its comment says the leaks are accepted. See
 section 8.
 
 **Status.** In effect (production). Source:
@@ -356,12 +357,12 @@ forcing a live write to fail needs an injection point that was not added.
 ### SA-5. Drift recovery with a minimum-interval floor
 
 **Decision.** After an overrun the next sleep is shortened to catch up to the original cadence, but
-never below `min_sampling_interval_ms` and never above 2x the interval. `isValid` requires
-`minSamplingIntervalMs < samplingIntervalMs / 2` (about 10% is recommended).
+never below `min_sampling_interval_ms` and never above 2x the interval. The config must satisfy
+`0 < min_sampling_interval_ms < sampling_interval_ms / 2` (about 10% is recommended).
 
 **Why.** Catching up keeps the cadence; the floor stops recovery from becoming back-to-back sampling
 that would starve the main thread; the ceiling guards against a deadline miscalculation producing a
-huge sleep. The doc recommended about 10% without stating the enforced bound (50%); the comment now
+huge sleep. The doc recommended about 10% without stating the enforced bound (under 50%); the header comment
 states it.
 
 **Status.** In effect. Source: [#579 body](https://github.com/embrace-io/embrace-apple-sdk/pull/579),
@@ -371,11 +372,13 @@ states it.
 
 **Decision.** `pause`/`resume` toggle a relaxed atomic `g_paused` instead of adding a `PAUSED` state; the
 worker stays `RUNNING` and skips the suspend-walk-write block. Both calls are accepted in `STARTING` as
-well as `RUNNING`, and `startPaused` initialises the flag right after the CAS to `STARTING`.
+well as `RUNNING`, and `start_paused` (the engine's `paused:` argument) initialises the flag right after
+the CAS to `STARTING`.
 
-**Why.** A flag keeps the interval a hard cap on suspension frequency (the argument is in
-[ARCHITECTURE.md section 7.2](ARCHITECTURE.md#72-pause-and-resume)). Accepting `STARTING` makes a
-synchronous `start(); pause()` work.
+**Why.** The worker keeps its own cadence, so pause and resume cannot raise the suspension rate however
+often they are called; drift recovery can still shorten a gap down to `min_sampling_interval_ms` (the
+argument is in [ARCHITECTURE.md section 7.2](ARCHITECTURE.md#72-pause-and-resume)). Accepting `STARTING`
+makes a synchronous `start(); pause()` work.
 
 **Status.** In effect. Source: `emb_sampler.c` comments (no review thread).
 
@@ -416,14 +419,14 @@ thread. The header now documents the second case because the failure otherwise o
 
 **Decision.** The sampler calls an optional `fallback_walker` (signature matching KSCrash's
 `ksbt_captureBacktraceFromSuspendedMachThread`) when the frame-pointer walk returns fewer than
-`min_frames` (default 3), with the target still suspended. `min_frames` is configurable
-(`minFramesPerSample`). `ProfilingEngine` always passes `fallback_walker: nil`, so `minFramesPerSample`
-currently has no effect.
+`min_frames` (default 3), with the target still suspended. `min_frames` is a field of the C
+config. `ProfilingEngine` always passes `fallback_walker: nil` and fixes `min_frames` at 3 (the
+internal `minFramesPerSample`), so the threshold currently has no effect.
 
 **Why.** Three is the largest depth guaranteed useless on any thread: a failed walk yields the PC
 plus at most one bogus frame, and a bogus third in-range frame is effectively impossible. A negative
 return is a defensive guard (KSCrash's contract is `>= 0`); `<= 0` both mean "skip". KSCrash does not
-need updating for the engine to work; a newer version adds DWARF unwinding that the fallback could use.
+need updating for the engine to work; DWARF unwinding in a future version is what the fallback could use.
 The cost of the slower walk was unmeasured when the hook was added; if too slow it is simply not
 hooked in.
 
@@ -441,7 +444,7 @@ hooked in.
 
 **Decision.** Each record carries the main thread's `run_state` (from `thread_info`, not
 `thread_get_state`) in the header's `thread_state` byte, plus idle and swapped flags, all read before
-`thread_suspend`. The values mirror Mach `TH_STATE_*`; an unknown value maps to `ThreadState.unknown`
+`thread_suspend`. The values mirror Mach `TH_STATE_*`; an unknown value maps to `ProfilingSample.ThreadState.unknown`
 in Swift.
 
 **Why.** It lets a flame graph separate on-CPU work from blocked or idle stacks. The reasons for reading
@@ -458,12 +461,15 @@ it before the suspend (the `mach_msg` RPC, XNU's `run_state` on a suspended thre
 
 **Decision.** `ProfilingEngine` protects `ringBuffer`, `readBuffer`, `store` and the active session
 name with an atomic-bool CAS flag (`EmbraceAtomicsShim`), acquired with a sleep-spin that gives up
-after 10 ms. `pause()` and `resume()` bypass it.
+after 10 ms (250 ms for `recoverableSessions` and `delete`, which run off main at launch). `start`,
+`retrieveSamples`, `flush`, `finalizeStorage`, `recoverableSessions` and `delete` take it; `stop()`,
+`pause()` and `resume()` do not.
 
-**Why.** A kernel-tracked lock would block waiters behind a main thread the sampler has suspended, and a
-plain CAS flag lets them time out instead; the full explanation is in
+**Why.** Waiting on a kernel-tracked lock can stall behind a main thread the sampler has suspended, for
+as long as the suspension lasts (forever if main is left suspended after a fault), and a plain CAS flag
+lets waiters time out after a bounded wait instead; the full explanation is in
 [ARCHITECTURE.md section 8](ARCHITECTURE.md#8-concurrency-model). In #652 the gate became fail-closed for
-operations that could touch the live file (see PS-10), and the code now calls it the backing gate, named for
+operations that could touch the live file (see PS-10), and the code calls it the backing gate, named for
 the backing storage it guards rather than for sample capture: `acquireBackingGate` and
 `releaseBackingGate` in `ProfilingEngine.swift`.
 
@@ -475,8 +481,8 @@ a question with no reply in the thread; the outcome comes from the code, not fro
 ### EN-2. Results are fail-fast enums, not thrown errors
 
 **Decision.** `start` returns `StartResult` and `retrieveSamples` returns `RetrieveResult` (both
-`Equatable` and `Sendable`); neither throws. Contention returns `.operationInProgress` or `.busy`
-once the gate's 10 ms wait runs out, instead of blocking.
+`Equatable` and `Sendable`); neither throws. Contention returns `.busy` once the gate's 10 ms wait runs
+out, instead of blocking.
 
 **Why.** Review recorded only "fail-fast": every outcome (`.faulted`, `.notSupported`,
 `.storageSetupFailed`, contention) is an expected condition, so callers switch over a value.
@@ -485,9 +491,9 @@ once the gate's 10 ms wait runs out, instead of blocking.
 the code always calls `emb_sampler_start` and maps its result. An `is_active` snapshot taken under the
 gate only chooses whether to keep the current backing. Until #909 it also chose between `.alreadyActive`
 and `.started`, so a worker that exited after the snapshot made a fresh session report `.alreadyActive`
-on the old backing, dropping a file-backed caller's `directory` and `sessionId`, and a `start` while
+on the old backing, dropping a file-backed caller's directory and session id, and a `start` while
 `STOPPING` reported `.alreadyActive`. Now `OK` from C always means a fresh session: after an "active"
-snapshot the engine stops that session and returns `.samplerBusy`, and `BUSY` maps to `.samplerBusy`
+snapshot the engine stops that session and returns `.previousSessionStopping`, and `BUSY` maps to it
 (the reasoning is in [ARCHITECTURE.md section 7.1](ARCHITECTURE.md#71-start-semantics-in-the-engine)).
 
 **Status.** In effect. Source: [#579 body](https://github.com/embrace-io/embrace-apple-sdk/pull/579),
@@ -499,8 +505,8 @@ snapshot the engine stops that session and returns `.samplerBusy`, and `BUSY` ma
 ### EN-3. Retrieval builds one flat frame array
 
 **Decision.** `retrieveSamples` copies the matching ring range, then makes two passes: count frames,
-then allocate one `[UInt]` and one `[ProfilingSample]` whose `frameRange` indexes the flat array
-(`ProfilingResult.frames(for:)`).
+then allocate one `[UInt]` and one `[ProfilingSample]`, each of whose `frames` is a `StackFrames` view
+over a range of that flat array.
 
 **Why.** Two allocations per call regardless of sample count, with a stated 40-60% memory reduction
 against one array per sample.
@@ -510,11 +516,12 @@ against one array per sample.
 ### EN-4. The public surface is read-only
 
 **Decision.** `ProfilingSample.init` and `ProfilingResult.init` are internal; customers receive
-values and never build them. The value types (`ProfilingConfiguration`, `ProfilingSample`,
-`ProfilingResult`) are `Equatable`, `Hashable` and `Sendable`; `StartResult` and `RetrieveResult` are
-`Equatable` and `Sendable`; the recovery results (`SessionRecoveryResult`, `RecoveryFailure`) are
-`Sendable` only.
-`ProfilingConfiguration` is public, with defaults for every parameter.
+values and never build them. `ProfilingConfiguration`, `ProfilingSample`, `StackFrames` and
+`RecoverableSession` are `Hashable` and `Sendable`; `ProfilingResult` is `Equatable` and `Sendable`;
+`StartResult`, `RetrieveResult`, `State` and `SessionRecoveryResult` are `Equatable` and `Sendable`; the
+smaller outcome enums (`FlushResult`, `FinalizeResult`, `DeleteResult`, `RecoveryFailure`,
+`RecoveryListError`) are `Hashable` and `Sendable`. `ProfilingConfiguration` is public, with defaults
+for every parameter.
 
 **Why.** Tightening before release is cheap; making a public initializer internal afterwards is a
 source break. Tests use `@testable import`.
@@ -545,9 +552,9 @@ suspended on the main thread or about to write; destroying the buffer then would
 
 ### EN-6. Configuration is validated up front
 
-**Decision.** `ProfilingConfiguration.isValid` checks every parameter up front (the rules are in
-[USAGE.md section 3](USAGE.md#3-configuration)); invalid input returns `.invalidConfiguration`.
-`minFramesPerSample` is a real field (not hard-coded) for when a fallback walker is wired.
+**Decision.** `ProfilingConfiguration`'s initializer checks every parameter up front (the rules are in
+[USAGE.md section 3](USAGE.md#3-configuration)) and throws `ValidationError` for invalid input.
+`minFramesPerSample` is internal and fixed at 3 until a fallback walker is wired.
 
 **Why.** A bad config should fail at `start`, not as a fault later; below 128 KB the ring churns, above
 10 MB it wastes RAM. The doc minimum of 10 ms was not enforced at first.
@@ -579,12 +586,13 @@ committed identity and no samples, so the next launch listed it as recoverable.
 
 ### EN-8. A process-wide singleton; watchOS compiles to a no-op
 
-**Decision.** `ProfilingEngine.shared` is the only instance, and on watchOS every call returns
-`.notSupported`, `false`, `[]` or `nil` (the body is behind `#if os(watchOS)`).
+**Decision.** `ProfilingEngine.shared` is the only instance, and on watchOS every call returns a
+not-supported value: `.notSupported` from `start`, `.notStarted` from `retrieveSamples`,
+`.notFileBacked` from `flush` and `finalizeStorage`, `[]` from `recoverableSessions`, and an
+`ENOTSUP` failure from `recover` and `delete` (the body is behind `#if os(watchOS)`).
 
 **Why.** The C sampler holds process-global state (one worker, one main-thread port), so there is
-only ever one engine. `thread_suspend` and `thread_resume` are not part of watchOS's public API
-(early-May overview).
+only ever one engine. `thread_suspend` and `thread_resume` are unavailable on watchOS.
 
 **Status.** In effect. Source: [#652 body](https://github.com/embrace-io/embrace-apple-sdk/pull/652),
 [#717 body](https://github.com/embrace-io/embrace-apple-sdk/pull/717).
@@ -693,9 +701,8 @@ fnewberg gave; kstenerud confirmed it was already the design).
 
 ### PS-7. The session id is a caller-supplied opaque 16 bytes
 
-**Decision.** `start(configuration:directory:sessionId:)` takes `[UInt8]?`; it must be 16 bytes (a
-wrong length returns `.storageSetupFailed`), is fixed once the engine has started, and is random if
-nil. Recovery reports it back as a hex `String`.
+**Decision.** A file-backed session is `ProfilingStorage.file(directory:sessionId:)` with a
+`ProfilingSessionID`; recovery reports the same type back.
 
 **Why.** It names the file, so it cannot change mid-session; supplying it lets the caller tie a file
 back to the app session that produced it.
@@ -712,14 +719,15 @@ Open questions.
 ### PS-8. `flush()` is a best-effort `msync(MS_ASYNC)` for suspension-then-power-loss
 
 **Decision.** `flush()` schedules writeback of the data and footer (two `msync` calls, order
-irrelevant) and silently skips if the gate is contended. The host calls it on resign-active,
+irrelevant) and returns `.busy` if the gate is contended. The host calls it on resign-active,
 background and terminate. It is not on the sampling path.
 
 **Why.** The kernel flushes on process death, but it may not have flushed yet when the app is
 suspended; if the device then loses power or panics, those pages are lost. The author treats critical
 low-battery shutdown as the least-tested path and expects the worst. Order does not matter: if the
-footer commits a record whose data page never reached disk, the page is zero-fill, so the walk sees
-`frame_count == 0` and stops.
+footer commits a record whose data page never reached disk, the page is zero-fill before the ring
+first wraps, so the walk sees `frame_count == 0` and stops; after a wrap it holds the previous lap's
+bytes, and the walk's timestamp check stops there (PS-14).
 
 **Status.** In effect. `PROFILING-DISK-FORMAT.md` §1 keeps power loss and kernel panic out of scope
 for guaranteed recovery and names `flush` as the best-effort mitigation. Source:
@@ -730,7 +738,7 @@ for guaranteed recovery and names `flush` as the best-effort mitigation. Source:
 ### PS-9. `finalizeStorage()` discards the file's samples and is a no-op while active
 
 **Decision.** `finalizeStorage()` writes the version-0 tombstone and is a no-op while the worker is
-active or the sampler is `FAULTED`; the host sequences it after retrieving (the procedure is in
+active (it returns `.stillActive`) or the sampler is `FAULTED` (it returns `.faulted`); the host sequences it after retrieving (the procedure is in
 [USAGE.md section 7.3](USAGE.md#73-clean-stop-and-finalizestorage)). If never called, the session is
 listed as recoverable next launch.
 
@@ -746,8 +754,8 @@ false and finalize tombstoned a session that could not be read. Source:
 
 ### PS-10. Gate failure is fail-closed for list and delete
 
-**Decision.** If the gate cannot be acquired, `recoverableSessions` returns `[]` and `delete` returns
-`false`; `flush` and `finalizeStorage` skip.
+**Decision.** If the gate cannot be acquired, `recoverableSessions` throws `.busy`, and `delete`,
+`flush` and `finalizeStorage` return `.busy` without acting.
 
 **Why.** Without the gate the engine cannot say which file is live; a nil active name would list, or
 delete, the running session's file (data loss).
@@ -761,7 +769,7 @@ delete, the running session's file (data loss).
 ### PS-11. Files are opened with `O_NOFOLLOW`
 
 **Decision.** `emb_profile_store_create`, `emb_profile_recover` and `emb_profile_peek` all refuse to
-follow a symlink at the final path component. Create also uses `O_TRUNC`.
+follow a symlink at the final path component. Create also uses `O_TRUNC`, so a session id that is reused truncates the earlier session's file.
 
 **Why.** The directory is caller-provided and recovery treats it as untrusted; create must not
 truncate an unexpected target.
@@ -810,14 +818,16 @@ odd `seq`, `frame_count == 0`, `frame_count > 1024`, a record that overruns the 
 timestamp lower than the previous record's or the descriptor's `created_uptime_ns` (after a wrap, an
 unflushed page holds the previous lap's records rather than zero fill). It
 returns `OK` with whatever precedes it, and reports through `emb_profile_recover`'s `stopped_early_out`
-whether it stopped short of `write_pos`; Swift surfaces that as `ProfilingResult.recoveryStoppedEarly`
-on `.recovered`, so a session damaged inside its committed data can be told apart from a complete
-one. It is not a crash signal: a record a crash interrupts lies past `write_pos`, because the writer
-seals a record before advancing it, so an ordinary crash reports `false`.
+whether it stopped short of `write_pos`; Swift surfaces that as `isComplete: false` on `.recovered`,
+so a session damaged inside its committed data can be told apart from a complete one. It is not a crash
+signal: a record a crash interrupts lies past `write_pos`, because the writer seals a record before
+advancing it, so the walk of an ordinary crash covers `oldest_pos..write_pos` of sealed records and
+reports `isComplete: true`.
 
 **Why.** A bad `frame_count` or `seq` is the only way to find the next record's start, so there is no
-safe resync; skipping by a guess would emit misaligned frame pointers. This handles a crash-torn tail,
-not mid-stream corruption, which drops everything after it. The overrun test compares the remaining
+safe resync; skipping by a guess would emit misaligned frame pointers. An early stop therefore means
+damage inside the committed span (power loss with the control page written back ahead of the data
+pages, or corruption), and everything after it is dropped. The overrun test compares the remaining
 span by subtraction to avoid `uint64` overflow on a crafted file.
 
 **Status.** In effect. Source:
@@ -829,7 +839,7 @@ existing `switch` statements and `.recovered(let result)` patterns still compile
 
 ### PS-15. File-backed `start` does synchronous I/O on the caller's thread
 
-**Decision.** `start(directory:)` performs `createDirectory`, `ftruncate` and `mmap` inline and never
+**Decision.** A file-backed `start` performs `createDirectory`, `ftruncate` and `mmap` inline and never
 dispatches; the doc tells callers to use a background thread.
 
 **Why.** The thread records the behaviour and the doc note; no internal-dispatch alternative was
@@ -866,7 +876,7 @@ imports `EmbraceProfiling` yet.
 path from the type-safe API, as with `EmbraceObjCUtilsInternal`. `EmbraceAtomicsShim` was already in
 the repo and covers the one primitive needed, so no `swift-atomics` dependency.
 
-**Status.** In effect. Source: `Package.swift`; the early-May overview (not committed), §2 and §7.
+**Status.** In effect. Source: `Package.swift`.
 
 ### PB-2. Profiling is SwiftPM-only; the CocoaPods subspecs were dropped
 
@@ -887,7 +897,7 @@ Cocoapods support from SDK 7" (#906, merged into this branch). This supersedes t
 ### PB-3. watchOS is excluded in source, not in `Package.swift`
 
 **Decision.** The targets build on every platform. C files wrap their bodies in `#if
-!TARGET_OS_WATCH`, and Swift bodies in `#if os(watchOS)` returning `.notSupported` and friends.
+!TARGET_OS_WATCH`, and Swift bodies in `#if os(watchOS)` returning not-supported values (EN-8).
 
 **Why.** `thread_suspend`/`thread_resume` are unavailable on watchOS; `Package.swift` has no platform
 conditions for the profiling targets, so the guards are in the sources.
@@ -897,13 +907,13 @@ conditions for the profiling targets, so the guards are in the sources.
 
 ### PB-4. The engine does not depend on KSCrash
 
-**Decision.** KSCrash (`exact: "2.6.0"`) is imported only by the profiling test target
-(`FallbackBenchmarks`). The engine's C hook merely has a signature compatible with KSCrash's
-backtrace function.
+**Decision.** Of the profiling targets, only the test target (`FallbackBenchmarks`) depends on KSCrash
+(`exact: "2.6.0"` in `Package.swift`, which other SDK targets also use). The engine's C hook merely has
+a signature compatible with KSCrash's backtrace function.
 
-**Why.** The frame-pointer walker works on its own (about as well as KSCrash's crash-time capture
-today), so bumping KSCrash is not required for the engine; a newer KSCrash adds DWARF unwinding that a
-future fallback could use.
+**Why.** The frame-pointer walker works on its own: KSCrash's walker also follows frame-pointer chains
+today (`FallbackBenchmarks` notes it recovers no more from a frameless stack), so the engine needs no
+KSCrash change. A KSCrash that gained DWARF unwinding is what a future fallback could use.
 
 **Status.** In effect. Source:
 [#538 comment 4346709036](https://github.com/embrace-io/embrace-apple-sdk/pull/538#issuecomment-4346709036),
@@ -950,12 +960,11 @@ module (`emb_sampler.c`, `emb_ring_buffer.c`, `emb_profile_store.c`).
 **Why.** Faults and a controllable main thread are otherwise unreachable.
 
 **Status.** In effect (reset behaviour diverges; see SA-3). Source:
-[#579 r3138153052](https://github.com/embrace-io/embrace-apple-sdk/pull/579#discussion_r3138153052),
-early-May overview (not committed), §8.
+[#579 r3138153052](https://github.com/embrace-io/embrace-apple-sdk/pull/579#discussion_r3138153052).
 
 ### TS-4. The Swift and C thread-state enums are anchored to the Mach constants
 
-**Decision.** `ThreadStateTests` asserts that the Swift `ThreadState` raw values equal `TH_STATE_*`,
+**Decision.** `ThreadStateTests` asserts that the Swift `ProfilingSample.ThreadState` raw values equal `TH_STATE_*`,
 and a `_Static_assert` does the same for the C enum.
 
 **Why.** Both independently mirror the Mach values, so a drift would be silent otherwise.
@@ -1018,7 +1027,7 @@ Agreed but not done:
   [#538 r3046190564](https://github.com/embrace-io/embrace-apple-sdk/pull/538#discussion_r3046190564)
   (a failure case on the enum).
 - **Wire a fallback walker.** `ProfilingEngine` passes `fallback_walker: nil`, so
-  `minFramesPerSample` does nothing, although KSCrash 2.6.0 (the awaited release) is pinned. Measure
+  the fixed minimum frame count has no effect, although KSCrash 2.6.0 (the awaited release) is pinned. Measure
   the fast/slow cost when doing it; it was never quantified. See SA-9.
   [#579 r3189094123](https://github.com/embrace-io/embrace-apple-sdk/pull/579#discussion_r3189094123),
   [#538 r3158740021](https://github.com/embrace-io/embrace-apple-sdk/pull/538#discussion_r3158740021),
@@ -1064,7 +1073,7 @@ Unanswered design questions:
 - **Fleet-level fault telemetry.** fnewberg asked for a mechanism, such as a file read at next
   startup, to learn how often "should never happen" paths (ring corruption, a main thread that fails
   to resume) fire across millions of devices. The ring now returns `CORRUPTION_DETECTED`, and the
-  sampler records an in-process `faultReason` (and, for a failed `thread_suspend` or `thread_resume`,
+  sampler records an in-process fault reason (and, for a failed `thread_suspend` or `thread_resume`,
   its `kern_return_t` through `emb_sampler_get_fault_kern_return`), but nothing is persisted.
   [#555 r3179138094](https://github.com/embrace-io/embrace-apple-sdk/pull/555#discussion_r3179138094),
   [#538 r3158796036](https://github.com/embrace-io/embrace-apple-sdk/pull/538#discussion_r3158796036).
