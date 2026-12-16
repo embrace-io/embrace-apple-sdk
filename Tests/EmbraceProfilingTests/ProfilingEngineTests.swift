@@ -1081,7 +1081,9 @@
         func test_start_fromNonMainThread_withoutCachedMainThread_fails() {
             // Clear cached main thread info to simulate the case where the
             // constructor ran on a non-main thread (e.g. dlopen from background).
+            // Restored before the test ends, so no later test depends on this one's order.
             emb_sampler_set_main_thread_for_testing(0, nil)
+            defer { ProfilingEngine.recacheMainThreadForTesting() }
 
             let expectation = expectation(description: "start from background")
             var result: ProfilingEngine.StartResult?

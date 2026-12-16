@@ -371,13 +371,8 @@
         /// thread, so the C layer reverts to STOPPED and returns NO_MAIN_THREAD (`.samplerStartFailed(.noMainThread)`).
         private func startFileBackedWithoutMainThread(sessionId: ProfilingSessionID) -> ProfilingEngine.StartResult? {
             emb_sampler_set_main_thread_for_testing(0, nil)
-            defer {
-                // Restore the cached main thread so later tests can start from any thread.
-                if pthread_main_np() != 0 {
-                    let mainMach = pthread_mach_thread_np(pthread_self())
-                    emb_sampler_set_main_thread_for_testing(mainMach, pthread_self())
-                }
-            }
+            // Restore the cached main thread so later tests can start from any thread.
+            defer { ProfilingEngine.recacheMainThreadForTesting() }
 
             let directory: URL = dir
             let done = expectation(description: "file-backed start from a background thread")

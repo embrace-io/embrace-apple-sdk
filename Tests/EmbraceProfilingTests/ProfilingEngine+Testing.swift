@@ -6,6 +6,7 @@
     @testable import EmbraceProfiling
     import EmbraceProfilingSampler
     import EmbraceProfilingTestSupport
+    import Foundation
 
     extension ProfilingEngine {
 
@@ -59,7 +60,8 @@
 
         /// TEST-ONLY: Reset the engine to a clean initial state.
         /// Stops sampler if active (with polling wait), tears down the backing (ring buffer or
-        /// store, and the read buffer), resets C sampler state.
+        /// store, and the read buffer), resets C sampler state, and re-caches the real main thread
+        /// as the sampler's target (a test may have cleared it or pointed it at a test thread).
         /// Acquires the backing gate.
         func resetForTesting() {
             emb_sampler_stop()
@@ -81,9 +83,24 @@
             tearDownBacking()
 
             emb_sampler_reset_for_testing()
+            Self.recacheMainThreadForTesting()
 
             if gateAcquired {
                 releaseBackingGate()
+            }
+        }
+
+        /// TEST-ONLY: Point the sampler's cached main-thread port back at the real main thread,
+        /// resolving it on the main thread. Call only while the sampler is inactive.
+        static func recacheMainThreadForTesting() {
+            let recache = {
+                let main = pthread_self()
+                emb_sampler_set_main_thread_for_testing(pthread_mach_thread_np(main), main)
+            }
+            if Thread.isMainThread {
+                recache()
+            } else {
+                DispatchQueue.main.sync(execute: recache)
             }
         }
     }
