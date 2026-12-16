@@ -78,13 +78,20 @@ public struct ProfilingResult: Equatable, Hashable, Sendable {
     /// Flat buffer of return addresses shared across all samples.
     public let frames: [UInt]
 
+    /// `true` when ``ProfilingEngine/recover(_:)`` stopped at an untrustworthy record (torn, zeroed or
+    /// garbage, typically the record a crash interrupted) before the end of the session's committed data,
+    /// so the records after it were dropped. The samples here are still valid. `false` when recovery read
+    /// every committed record, and always `false` for ``ProfilingEngine/retrieveSamples(from:through:)``.
+    public let recoveryStoppedEarly: Bool
+
     /// Access the frame addresses for a specific sample.
     public func frames(for sample: ProfilingSample) -> ArraySlice<UInt> {
         frames[sample.frameRange]
     }
 
-    init(samples: [ProfilingSample], frames: [UInt]) {
+    init(samples: [ProfilingSample], frames: [UInt], recoveryStoppedEarly: Bool = false) {
         self.samples = samples
         self.frames = frames
+        self.recoveryStoppedEarly = recoveryStoppedEarly
     }
 }

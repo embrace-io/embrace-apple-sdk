@@ -40,8 +40,16 @@
             let sink = RecoverSink()
             var errnoOut: Int32 = 0
             let status = emb_profile_recover(
-                path, recoverCallback, Unmanaged.passUnretained(sink).toOpaque(), &errnoOut)
+                path, recoverCallback, Unmanaged.passUnretained(sink).toOpaque(), &errnoOut, nil)
             return (status, sink.records, errnoOut)
+        }
+
+        private func recoverAllWithStoppedEarly(_ path: String) -> (emb_profile_recover_status_t, [RecoverSink.Rec], Bool) {
+            let sink = RecoverSink()
+            var stoppedEarly = false
+            let status = emb_profile_recover(
+                path, recoverCallback, Unmanaged.passUnretained(sink).toOpaque(), nil, &stoppedEarly)
+            return (status, sink.records, stoppedEarly)
         }
 
         /// A store created + written + destroyed (but NOT finalized) is exactly a "crashed session"
@@ -60,8 +68,9 @@
             XCTAssertEqual(ringWrite(buf, 300, [0x31, 0x32, 0x33], 3, 1, 0), EMB_RING_WRITE_OK)
             emb_profile_store_destroy(store)  // simulate process death (version stays 1)
 
-            let (status, recs) = recoverAll(path)
+            let (status, recs, stoppedEarly) = recoverAllWithStoppedEarly(path)
             XCTAssertEqual(status, EMB_PROFILE_RECOVER_OK)
+            XCTAssertFalse(stoppedEarly, "a walk that reaches write_pos did not stop early")
             XCTAssertEqual(recs.count, 3)
             XCTAssertEqual(recs.map { $0.ts }, [100, 200, 300])
             XCTAssertEqual(recs.map { $0.state }, [1, 3, 1])
@@ -93,8 +102,9 @@
             guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err) else { return XCTFail() }
             emb_profile_store_destroy(store)  // never wrote anything
 
-            let (status, recs) = recoverAll(path)
+            let (status, recs, stoppedEarly) = recoverAllWithStoppedEarly(path)
             XCTAssertEqual(status, EMB_PROFILE_RECOVER_OK)
+            XCTAssertFalse(stoppedEarly, "an empty file has nothing to drop")
             XCTAssertEqual(recs.count, 0)
         }
 
@@ -226,8 +236,9 @@
             let path = tempPath(); defer { try? FileManager.default.removeItem(atPath: path) }
             makeTwoRecordFile(path)
             patch(path, 24, leBytes(UInt32(3)))  // rec1 seq → odd → torn
-            let (status, recs) = recoverAll(path)
+            let (status, recs, stoppedEarly) = recoverAllWithStoppedEarly(path)
             XCTAssertEqual(status, EMB_PROFILE_RECOVER_OK)
+            XCTAssertTrue(stoppedEarly, "the torn record sits before write_pos")
             XCTAssertEqual(recs.count, 1, "walk stops at the torn second record")
             XCTAssertEqual(recs.first?.ts, 100)
         }
@@ -236,9 +247,21 @@
             let path = tempPath(); defer { try? FileManager.default.removeItem(atPath: path) }
             makeTwoRecordFile(path)
             patch(path, 28, leBytes(UInt16(0)))  // rec1 frame_count (offset 24+4) → 0 (zeroed-page sentinel)
-            let (status, recs) = recoverAll(path)
+            let (status, recs, stoppedEarly) = recoverAllWithStoppedEarly(path)
             XCTAssertEqual(status, EMB_PROFILE_RECOVER_OK)
+            XCTAssertTrue(stoppedEarly, "the zeroed record sits before write_pos")
             XCTAssertEqual(recs.count, 1, "walk stops at the zeroed second record")
+            XCTAssertEqual(recs.first?.ts, 100)
+        }
+
+        func test_recover_garbageFrameCount_stopsAndReportsStoppedEarly() {
+            let path = tempPath(); defer { try? FileManager.default.removeItem(atPath: path) }
+            makeTwoRecordFile(path)
+            patch(path, 28, leBytes(UInt16(0xFFFF)))  // rec1 frame_count → above EMB_MAX_STACK_FRAMES (garbage)
+            let (status, recs, stoppedEarly) = recoverAllWithStoppedEarly(path)
+            XCTAssertEqual(status, EMB_PROFILE_RECOVER_OK)
+            XCTAssertTrue(stoppedEarly, "the garbage record sits before write_pos")
+            XCTAssertEqual(recs.count, 1, "walk stops at the garbage second record")
             XCTAssertEqual(recs.first?.ts, 100)
         }
 
@@ -289,8 +312,9 @@
             patch(path, recOffset, leBytes(UInt32(0)))             // seq = 0 (even → committed)
             patch(path, recOffset + 4, leBytes(UInt16(1024)))      // frame_count = EMB_MAX_STACK_FRAMES
 
-            let (status, recs) = recoverAll(path)
+            let (status, recs, stoppedEarly) = recoverAllWithStoppedEarly(path)
             XCTAssertEqual(status, EMB_PROFILE_RECOVER_OK)
+            XCTAssertTrue(stoppedEarly, "the rejected record leaves the walk short of write_pos")
             XCTAssertEqual(recs.count, 0, "an overrunning record near UInt64.max must be rejected, not accepted")
         }
     }

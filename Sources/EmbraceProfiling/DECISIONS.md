@@ -787,7 +787,9 @@ rationale is in a code comment, not a thread reply.
 
 **Decision.** The record walk runs `oldest_pos` to `write_pos` and `break`s (never `continue`s) at an
 odd `seq`, `frame_count == 0`, `frame_count > 1024`, or a record that overruns the committed span. It
-returns `OK` with whatever precedes it.
+returns `OK` with whatever precedes it, and reports through `emb_profile_recover`'s `stopped_early_out`
+whether it stopped short of `write_pos`; Swift surfaces that as `ProfilingResult.recoveryStoppedEarly`
+on `.recovered`, so a crash-torn session can be told apart from a complete one.
 
 **Why.** A bad `frame_count` or `seq` is the only way to find the next record's start, so there is no
 safe resync; skipping by a guess would emit misaligned frame pointers. This handles a crash-torn tail,
@@ -796,8 +798,10 @@ span by subtraction to avoid `uint64` overflow on a crafted file.
 
 **Status.** In effect. Source:
 [#652 r3526772720](https://github.com/embrace-io/embrace-apple-sdk/pull/652#discussion_r3526772720)
-(rationale is in the `emb_profile_recover` comment; no signal reaches the caller, see section 8),
-`PROFILING-DISK-FORMAT.md` §6.
+(rationale is in the `emb_profile_recover` comment), `PROFILING-DISK-FORMAT.md` §6. Until #909 no
+signal reached the caller, so a partial recovery looked the same as a complete one. The signal is a
+field on the existing result rather than a new `SessionRecoveryResult` case or associated value, so
+existing `switch` statements and `.recovered(let result)` patterns still compile.
 
 ### PS-15. File-backed `start` does synchronous I/O on the caller's thread
 
@@ -1030,11 +1034,9 @@ Unanswered design questions:
   was torn on whether the core SDK should own id generation.
   [#652 r3526855254](https://github.com/embrace-io/embrace-apple-sdk/pull/652#discussion_r3526855254).
 - **Recovery observability.** No logging for which check rejected a file, nor for failed `msync`,
-  `ftruncate` or similar calls; a partial recovery returns `OK` with no "truncated" signal, so a
-  crashed session, the case recovery exists for, looks the same as a complete one.
+  `ftruncate` or similar calls. (A partial recovery is now flagged; see PS-14.)
   [#652 r3526756391](https://github.com/embrace-io/embrace-apple-sdk/pull/652#discussion_r3526756391),
-  [#652 r3526862213](https://github.com/embrace-io/embrace-apple-sdk/pull/652#discussion_r3526862213),
-  [#652 r3526772720](https://github.com/embrace-io/embrace-apple-sdk/pull/652#discussion_r3526772720).
+  [#652 r3526862213](https://github.com/embrace-io/embrace-apple-sdk/pull/652#discussion_r3526862213).
 - **A dedicated "finalized" format version.** See PS-3, which also covers why `.finalized` cannot mean a
   crash mid-reset through the engine.
   [#652 r3526751646](https://github.com/embrace-io/embrace-apple-sdk/pull/652#discussion_r3526751646).

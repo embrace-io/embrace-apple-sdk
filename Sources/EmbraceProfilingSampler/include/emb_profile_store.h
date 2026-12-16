@@ -149,16 +149,22 @@ typedef void (*emb_profile_record_cb)(void *ctx,
 /// (discard on inconsistency), then double-maps the data region and walks records from
 /// oldest_pos to write_pos — stopping on a torn tail (odd seq), a zeroed/unflushed page
 /// (frame_count == 0), garbage (frame_count > MAX), or a record overrunning committed data.
-/// Each valid record is delivered via `emit`.
+/// Each valid record is delivered via `emit`. A walk that stops early still returns
+/// `EMB_PROFILE_RECOVER_OK` (the records before the stop are valid); `stopped_early_out` says so.
 ///
 /// @param errno_out On an `EMB_PROFILE_RECOVER_IO_ERROR` result, receives the `errno` that caused it,
 ///                   or 0 if the failure set none. 0 for every other result. May be NULL.
+/// @param stopped_early_out On an `EMB_PROFILE_RECOVER_OK` result, receives true if the walk stopped at
+///                   an untrustworthy record (torn, zeroed, garbage, or overrunning) before reaching
+///                   write_pos, so the records from there to write_pos were dropped; false if it reached
+///                   write_pos (including an empty file). false for every other result. May be NULL.
 ///
 /// NOT async-safe. Intended to run off the main thread at launch.
 emb_profile_recover_status_t emb_profile_recover(const char *path,
                                                  emb_profile_record_cb emit,
                                                  void *ctx,
-                                                 int *errno_out);
+                                                 int *errno_out,
+                                                 bool *stopped_early_out);
 
 /// Classification of a file from a cheap peek at its frozen identity only (no record walk).
 typedef enum {

@@ -196,9 +196,11 @@ ring. The walk stops cleanly at the first record that is:
 - **garbage** — `frame_count > EMB_MAX_STACK_FRAMES`, or
 - an **overrun** — the record's size exceeds the committed span (`write_pos − pos`).
 
-Everything committed before that point is recovered; the partial tail is dropped. Comparing on the
-remaining span (`write_pos − pos`, a subtraction that cannot underflow) rather than `pos + size`
-avoids an integer-overflow edge case on a crafted file and keeps every read inside the double mapping.
+Everything committed before that point is recovered; the partial tail is dropped, and the walk reports
+that it stopped before `write_pos` (`emb_profile_recover`'s `stopped_early_out`) so the caller knows the
+session is incomplete. Comparing on the remaining span (`write_pos − pos`, a subtraction that cannot
+underflow) rather than `pos + size` avoids an integer-overflow edge case on a crafted file and keeps
+every read inside the double mapping.
 
 A cheap **peek** path (`emb_profile_peek`) reads only the 16-byte identity to classify a file as
 recoverable / finalized / not-ours, or indeterminate when it cannot be opened or read (for

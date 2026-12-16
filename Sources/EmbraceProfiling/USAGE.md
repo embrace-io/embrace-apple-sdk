@@ -243,6 +243,7 @@ allocates in proportion to the result.
 public struct ProfilingResult {
     public let samples: [ProfilingSample]
     public let frames: [UInt]
+    public let recoveryStoppedEarly: Bool   // recover(_:) only; always false from retrieveSamples
     public func frames(for sample: ProfilingSample) -> ArraySlice<UInt>
 }
 public struct ProfilingSample {
@@ -423,7 +424,7 @@ file, so call it off the main thread.
 
 | `SessionRecoveryResult` | Meaning | Action |
 |---|---|---|
-| `.recovered(ProfilingResult)` | Samples parsed, oldest first. May be empty. | Hand them off, then `delete`. |
+| `.recovered(ProfilingResult)` | Samples parsed, oldest first. May be empty. `recoveryStoppedEarly` is `true` if the walk stopped at a torn or corrupt record and dropped the rest. | Hand them off, then `delete`. |
 | `.finalized` | Cleanly finalized. | `delete`. |
 | `.unreadable(.notOurs)` | Magic mismatch. | `delete`. |
 | `.unreadable(.corrupt)` | Ours, failed validation. | `delete`. |
@@ -431,8 +432,9 @@ file, so call it off the main thread.
 | `.unreadable(.ioError(errno:))` | A syscall failed; often transient. | Leave it and retry next launch. |
 | `.notSupported` | watchOS. | |
 
-A torn or zeroed tail stops the walk at that record. Everything before it is returned as `.recovered`, and
-**nothing tells you the tail was dropped**. A session that crashed mid-write looks like a complete one.
+A torn or zeroed tail stops the walk at that record. Everything before it is returned as `.recovered`, with
+`result.recoveryStoppedEarly == true` to say the rest was dropped. A walk that read every committed record,
+including an empty file, reports `false`.
 
 ```swift
 func recoverPreviousSessions(in directory: URL) {
@@ -571,10 +573,10 @@ tracked in [DECISIONS.md section 8](DECISIONS.md#8-open-issues-and-follow-ups).
 8. **Count pause/resume yourself,** apart from the engine's state, and treat a `false` return as "nothing
    happened" (section 5).
 9. **Do not tune `minFramesPerSample`.** It has no effect until a fallback walker is wired in (section 3).
-10. **Treat recovery as lossy.** Timestamps and ASLR slides belong to a dead process; a partial recovery looks
-    complete; some files are hidden from the API, so keep your own directory sweep; `[]` from
-    `recoverableSessions` can mean a contended gate, so retry before concluding there is nothing. Process one
-    session at a time and release it (section 7.4).
+10. **Treat recovery as lossy.** Timestamps and ASLR slides belong to a dead process; check
+    `recoveryStoppedEarly` for a cut-short session; some files are hidden from the API, so keep your own
+    directory sweep; `[]` from `recoverableSessions` can mean a contended gate, so retry before concluding
+    there is nothing. Process one session at a time and release it (section 7.4).
 11. **Other main-thread suspenders.** The sampler suspends the main thread on every tick. Another sampler
     doing the same (for example a hang sampler) doubles the suspensions; Mach suspend counts nest, so it is
     safe, but not free.

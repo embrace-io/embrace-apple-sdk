@@ -269,11 +269,15 @@ static bool pread_exact(int fd, void *buf, size_t n, off_t off)
 emb_profile_recover_status_t emb_profile_recover(const char *path,
                                                  emb_profile_record_cb emit,
                                                  void *ctx,
-                                                 int *errno_out)
+                                                 int *errno_out,
+                                                 bool *stopped_early_out)
 {
     int dummy_errno = 0;
     if (errno_out == NULL) { errno_out = &dummy_errno; }
     *errno_out = 0;
+    bool dummy_stopped_early = false;
+    if (stopped_early_out == NULL) { stopped_early_out = &dummy_stopped_early; }
+    *stopped_early_out = false;
 
     if (path == NULL) { *errno_out = EINVAL; return EMB_PROFILE_RECOVER_IO_ERROR; }
 
@@ -359,7 +363,8 @@ emb_profile_recover_status_t emb_profile_recover(const char *path,
     // This is torn-tail tolerance (a crash-interrupted final write), not mid-stream resync: corruption
     // before the true tail drops everything after it. Records emitted before the break are valid, so
     // reaching the bottom with EMB_PROFILE_RECOVER_OK is the intended partial-recovery contract (the
-    // empty write_pos == oldest_pos case above returns OK with zero records for the same reason).
+    // empty write_pos == oldest_pos case above returns OK with zero records for the same reason);
+    // *stopped_early_out tells the caller whether any records were dropped.
     const size_t hdr_size = sizeof(emb_ring_record_header_t);
     uint64_t pos = oldest_pos;
     while (write_pos - pos >= hdr_size) {
@@ -378,6 +383,10 @@ emb_profile_recover_status_t emb_profile_recover(const char *path,
     }
 
     munmap(base, map_reserve);
+    // Every valid record advances pos by exactly its size, so pos lands on write_pos only when the walk
+    // consumed the whole committed span. Any break above, or a remainder too short for a header, leaves
+    // it short: the records from pos to write_pos were not emitted.
+    *stopped_early_out = (pos != write_pos);
     status = EMB_PROFILE_RECOVER_OK;
 
 done:

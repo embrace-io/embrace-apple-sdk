@@ -63,6 +63,54 @@
             XCTAssertEqual(Array(result.frames), [0x11, 0x22])
         }
 
+        /// Two 1-frame records written through the C store API, then destroyed without finalize: rec0 at
+        /// data byte 0 and rec1 at byte 24 (a 16-byte header plus one 8-byte frame), seq at offset 0 of each.
+        private func makeTwoRecordCrashedSessionFile(named name: String) -> String {
+            let path = dir.appendingPathComponent(name).path
+            var err: Int32 = 0
+            guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err) else {
+                XCTFail("store create failed, errno=\(err)")
+                return path
+            }
+            let buf = emb_profile_store_buffer(store)
+            for (ts, frame) in [(UInt64(100), UInt(0xAB)), (UInt64(200), UInt(0xCD))] {
+                [frame].withUnsafeBufferPointer { fb in
+                    _ = emb_ring_buffer_write(buf, ts, fb.baseAddress, fb.count, 1 /* running */, 0)
+                }
+            }
+            emb_profile_store_destroy(store)
+            return path
+        }
+
+        func test_recover_cleanFile_doesNotReportStoppedEarly() {
+            _ = makeTwoRecordCrashedSessionFile(named: "c1ea.embprof")
+            let handle = try! XCTUnwrap(ProfilingEngine.shared.recoverableSessions(in: dir).first)
+
+            guard case let .recovered(result) = ProfilingEngine.shared.recover(handle) else {
+                return XCTFail("expected .recovered")
+            }
+            XCTAssertEqual(result.samples.count, 2)
+            XCTAssertFalse(result.recoveryStoppedEarly, "every committed record was read")
+        }
+
+        /// A torn final record (odd seq: the writer died mid-record) stops the walk before write_pos. The
+        /// records before it come back as `.recovered`, flagged as a recovery that stopped early.
+        func test_recover_tornTail_reportsStoppedEarly() throws {
+            let path = makeTwoRecordCrashedSessionFile(named: "70a1.embprof")
+            let fh = try XCTUnwrap(FileHandle(forUpdatingAtPath: path))
+            try fh.seek(toOffset: 24)  // rec1's seq
+            fh.write(withUnsafeBytes(of: UInt32(3).littleEndian) { Data($0) })
+            try fh.close()
+
+            let handle = try XCTUnwrap(ProfilingEngine.shared.recoverableSessions(in: dir).first)
+            guard case let .recovered(result) = ProfilingEngine.shared.recover(handle) else {
+                return XCTFail("expected .recovered")
+            }
+            XCTAssertEqual(result.samples.count, 1, "the walk stops at the torn second record")
+            XCTAssertEqual(result.samples[0].timestamp, 100)
+            XCTAssertTrue(result.recoveryStoppedEarly, "the torn record was before write_pos")
+        }
+
         func test_recover_exposesRecordFlags() {
             makeCrashedSessionFile(named: "f1a9.embprof", frames: [0x11], ts: 100,
                                    flags: UInt8(EMB_RECORD_FLAG_TRUNCATED | EMB_RECORD_FLAG_IDLE))

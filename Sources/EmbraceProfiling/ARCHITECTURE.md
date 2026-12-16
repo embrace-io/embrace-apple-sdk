@@ -396,8 +396,9 @@ cannot reach the Swift API.
 
 The record walk stops at the first untrustworthy record and returns OK with what came before it; the
 rules are in PROFILING-DISK-FORMAT.md section 6 and the reasoning (it never skips ahead, because a bad
-header means the stride to the next record is unknown) is DECISIONS PS-14. So a partial recovery looks the
-same as a complete one ([DECISIONS.md section 8](DECISIONS.md#8-open-issues-and-follow-ups)).
+header means the stride to the next record is unknown) is DECISIONS PS-14. The walk reports whether it
+reached `write_pos` (`stopped_early_out`), and `recover(_:)` passes that on as
+`ProfilingResult.recoveryStoppedEarly`, so a partial recovery is distinguishable from a complete one.
 
 After an ordinary process death, the span between `oldest_pos` and `write_pos` contains only sealed
 records, because `write_pos` advances after the record is sealed. The torn-tail checks matter when
@@ -628,6 +629,5 @@ A short list. [DECISIONS.md](DECISIONS.md) has the reasoning, the alternatives a
 
 [DECISIONS.md section 8](DECISIONS.md#8-open-issues-and-follow-ups) is the single list of open issues,
 follow-ups and unanswered review questions. The ones that most shape today's behavior: the fallback walker
-is not wired (`minFramesPerSample` has no effect), `start` has a race that can report `.alreadyActive` for a
-new session, and recovery gives no signal that a file was cut short. What a caller should do about them is
-in [USAGE.md section 11](USAGE.md#11-pitfalls).
+is not wired (`minFramesPerSample` has no effect), and `start` has a race that can report `.alreadyActive`
+for a new session. What a caller should do about them is in [USAGE.md section 11](USAGE.md#11-pitfalls).

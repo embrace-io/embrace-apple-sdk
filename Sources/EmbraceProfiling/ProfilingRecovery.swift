@@ -63,7 +63,9 @@ public enum RecoveryFailure: Sendable, CustomStringConvertible {
 
 /// Outcome of recovering a single ``RecoverableSession``.
 public enum SessionRecoveryResult: Sendable {
-    /// Parsed successfully; the (possibly empty) samples for this session.
+    /// Parsed successfully; the (possibly empty) samples for this session. If the walk stopped at a torn,
+    /// zeroed or garbage record before the end of the session's data, the samples before it are here and
+    /// ``ProfilingResult/recoveryStoppedEarly`` is `true`.
     case recovered(ProfilingResult)
     /// The file was cleanly finalized — nothing to recover.
     case finalized
@@ -177,19 +179,22 @@ extension ProfilingEngine {
 
     /// Recover one session's samples. **Read-only** — never writes, tombstones, or deletes the file.
     /// Runs synchronously; call it off the main thread. Recovering a `.finalized` handle returns
-    /// ``SessionRecoveryResult/finalized``.
+    /// ``SessionRecoveryResult/finalized``. A recovery that stopped before the end of the session's data
+    /// (typically a crash-torn final record) still returns `.recovered`, with
+    /// ``ProfilingResult/recoveryStoppedEarly`` set.
     public func recover(_ session: RecoverableSession) -> SessionRecoveryResult {
         #if os(watchOS)
             return .notSupported
         #else
             let sink = FileSink()
             var errnoOut: Int32 = 0
+            var stoppedEarly = false
             let status = session.url.path.withCString { path in
-                emb_profile_recover(path, recoverEmit, Unmanaged.passUnretained(sink).toOpaque(), &errnoOut)
+                emb_profile_recover(path, recoverEmit, Unmanaged.passUnretained(sink).toOpaque(), &errnoOut, &stoppedEarly)
             }
             switch status {
             case EMB_PROFILE_RECOVER_OK:
-                return .recovered(ProfilingResult(samples: sink.samples, frames: sink.frames))
+                return .recovered(ProfilingResult(samples: sink.samples, frames: sink.frames, recoveryStoppedEarly: stoppedEarly))
             case EMB_PROFILE_RECOVER_FINALIZED:
                 return .finalized
             default:
