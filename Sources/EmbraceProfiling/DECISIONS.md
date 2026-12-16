@@ -1270,12 +1270,14 @@ Agreed but not done:
   [#579 r3189094123](https://github.com/embrace-io/embrace-apple-sdk/pull/579#discussion_r3189094123),
   [#538 r3158740021](https://github.com/embrace-io/embrace-apple-sdk/pull/538#discussion_r3158740021),
   [#538 r3162012424](https://github.com/embrace-io/embrace-apple-sdk/pull/538#discussion_r3162012424).
-- **Sleep-free tests.** Danger flagged dozens of warnings about fixed sleeps in #718; the stated
-  preference is to wait on a condition. See TS-2.
+- **Sleep-free tests.** Resolved in the December 2026 review: the profiling tests poll for a condition,
+  and the fixed waits left (pause "no growth" windows, the reset's settle) carry a `// timed-wait:`
+  marker. See TS-2.
   [#538 r3159009827](https://github.com/embrace-io/embrace-apple-sdk/pull/538#discussion_r3159009827),
   [#718 Danger summary](https://github.com/embrace-io/embrace-apple-sdk/pull/718#issuecomment-5006005281).
-- **A test for a live-write failure fault.** The `RUNNING` to `FAULTED` write-error path is untested
-  because it needs an injection point; the undersized-buffer case is also uncovered.
+- **A test for a live-write failure fault.** Resolved: `test_ringWriteFailure_faultsWithWriteFailedReason`
+  shrinks a ring's recorded capacity through a test-support accessor so a record no longer fits, and
+  checks the `RUNNING` to `FAULTED` transition and its reason on any page size.
   [#579 r3189187335](https://github.com/embrace-io/embrace-apple-sdk/pull/579#discussion_r3189187335).
 - **An in-repo consumer.** Nothing imports `EmbraceProfiling` outside its own modules, and it is not a
   package product ([ARCHITECTURE.md section 10](ARCHITECTURE.md#10-packaging)). The doc
@@ -1323,7 +1325,8 @@ Where the code now differs from what a thread or doc says:
   [#579 r3189126834](https://github.com/embrace-io/embrace-apple-sdk/pull/579#discussion_r3189126834).
 - **Undersized buffers.** `emb_sampler_start` does not check `max_frames` against the buffer
   capacity, so a C caller with an undersized buffer faults on the first write. Unreachable through
-  Swift, whose minimum buffer is far larger than a max-size record, and the fault path is untested.
+  Swift, whose minimum buffer is far larger than a max-size record. The resulting write fault is
+  tested (see the live-write item above); the missing check is not.
 - **A full disk under a file-backed session.** `ftruncate` sizes the file, but APFS allocates blocks
   lazily, so it is expected to succeed on a full disk and leave the failure for later, when the
   kernel writes back the worker's dirty `MAP_SHARED` pages or, possibly, as a `SIGBUS` when the worker
