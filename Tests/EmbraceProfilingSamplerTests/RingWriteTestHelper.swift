@@ -11,7 +11,7 @@ import EmbraceProfilingSampler
 #if !os(watchOS)
 
 @discardableResult
-func ringWrite(_ buf: UnsafeMutablePointer<emb_ring_buffer_t>?,
+func ringWrite(_ buf: OpaquePointer?,
                _ timestampNs: UInt64,
                _ frames: UnsafePointer<UInt>?,
                _ frameCount: Int,

@@ -6,6 +6,8 @@
 
 #if !TARGET_OS_WATCH
 
+#include "emb_profiling_internal.h"
+
 #include <mach/mach.h>
 #include <mach/vm_map.h>
 #include <os/log.h>
@@ -686,6 +688,26 @@ emb_ring_read_result_t emb_ring_buffer_read_range(emb_ring_buffer_t *buf,
 done:
     atomic_fetch_sub_explicit(&buf->active_readers, 1, memory_order_release);
     return result;
+}
+
+// ---------------------------------------------------------------------------
+// TEST-ONLY APIs (declared in EmbraceProfilingTestSupport's emb_ring_buffer_testing.h)
+// ---------------------------------------------------------------------------
+
+uint8_t *emb_ring_buffer_data_for_testing(emb_ring_buffer_t *buf)
+{
+    return buf ? buf->data : NULL;
+}
+
+uint64_t emb_ring_buffer_next_seq_for_testing(const emb_ring_buffer_t *buf)
+{
+    return buf ? buf->control->next_seq : 0;
+}
+
+void emb_ring_buffer_set_write_pos_for_testing(emb_ring_buffer_t *buf, uint64_t write_pos)
+{
+    if (buf == NULL) { return; }
+    atomic_store_explicit(&buf->control->write_pos, write_pos, memory_order_release);
 }
 
 #endif /* !TARGET_OS_WATCH */

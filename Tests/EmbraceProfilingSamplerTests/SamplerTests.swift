@@ -14,7 +14,7 @@
         // MARK: - Helpers
 
         /// Create a ring buffer suitable for testing. Caller must destroy.
-        private func makeBuffer() -> UnsafeMutablePointer<emb_ring_buffer_t> {
+        private func makeBuffer() -> OpaquePointer {
             let buf = emb_ring_buffer_create(1024 * 1024, nil)
             XCTAssertNotNil(buf)
             return buf!

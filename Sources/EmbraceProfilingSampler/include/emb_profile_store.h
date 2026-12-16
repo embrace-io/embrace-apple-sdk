@@ -5,14 +5,16 @@
 /// File-backed persistence for the profiling ring buffer.
 ///
 /// `emb_profile_store` owns a per-session file and the memory mapping over it, and
-/// hands back an `emb_ring_buffer_t` (via `emb_ring_buffer_attach`) wired to the
+/// hands back an `emb_ring_buffer_t` (via the module-internal `emb_ring_buffer_attach`) wired to the
 /// mapped data region + a mapped footer control block. The sampler writes into that
 /// ring buffer exactly as it does for an in-memory buffer; the kernel flushes the
 /// dirty `MAP_SHARED` pages to the file, so samples survive abrupt process death and
 /// can be recovered on the next launch.
 ///
-/// See `PROFILING-DISK-FORMAT.md` for the on-disk format. This unit holds creation,
-/// the live write path, and recovery (reading a previous session's file).
+/// See `PROFILING-DISK-FORMAT.md` for the on-disk format. Its structures (descriptor, trailer, frozen
+/// identity) are private to this module (source/emb_profiling_internal.h); the constants below are
+/// public so a reader of the format can name them. This unit holds creation, the live write path, and
+/// recovery (reading a previous session's file).
 ///
 /// NONE of this is async-safe — create/destroy/recovery all run off the hot path.
 
@@ -23,6 +25,7 @@
 
 #if !TARGET_OS_WATCH
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
 
@@ -38,37 +41,6 @@ extern "C" {
 // mid-mutation (create/reset) and as the clean-shutdown / finalized tombstone. Because the identity
 // layout is frozen, version 0 means "ignore" regardless of any future format change.
 #define EMB_PROFILE_FORMAT_INVALID 0u
-
-/// Write-once static descriptor (written at create).
-typedef struct {
-    uint64_t created_uptime_ns;   // CLOCK_MONOTONIC_RAW at creation
-    uint64_t created_wall_ns;     // wall clock at creation (session correlation)
-    uint8_t  session_id[16];      // opaque 128-bit id supplied by the caller
-    uint64_t image_table_offset;  // reserved for a future image table (symbolication); always 0 in v1
-    uint64_t image_table_bytes;   // reserved; always 0 in v1 (see PROFILING-DISK-FORMAT.md appendix)
-} emb_profile_descriptor_t;
-
-/// FROZEN identity — the LAST bytes of the file. Same layout in every format version, forever.
-/// Discovered via fstat + read(EOF − sizeof(emb_profile_ident_t)) — placing it at EOF (not the front)
-/// lets a reader find it without knowing the file's size or format version first, so any other field
-/// can grow or move between versions (see PROFILING-DISK-FORMAT.md §2.1).
-typedef struct {
-    uint64_t magic;           // EMB_PROFILE_FILE_MAGIC
-    uint64_t format_version;  // selects the parser for everything else; 0 = "disregard this file"
-} emb_profile_ident_t;
-_Static_assert(sizeof(emb_profile_ident_t) == 16, "frozen identity must stay 16 bytes, forever");
-
-/// Version-specific trailer — sits immediately before the identity struct. v1 layout.
-typedef struct {
-    uint64_t footer_offset;       // == data_capacity; where the footer begins
-    uint64_t data_capacity;       // ring data region size in bytes (page-aligned)
-    uint32_t page_size;           // page size used at creation
-    uint16_t record_header_bytes; // sizeof(emb_ring_record_header_t), validated on recovery
-    uint16_t pointer_bytes;       // sizeof(uintptr_t) == 8
-    uint32_t footer_bytes;        // total footer size
-    uint32_t trailer_bytes;       // on-disk size of THIS version's trailer, so a newer build can step
-                                  // back from the identity to it without assuming its own sizeof
-} emb_profile_trailer_v1_t;
 
 /// Opaque store handle. Owns the fd, the address-space reservation/mapping, the mapped
 /// control block, and the attached ring buffer.
@@ -95,27 +67,21 @@ typedef enum {
 ///
 /// @param path          Filesystem path for this session's file.
 /// @param capacity_bytes Minimum data-region capacity; rounded up to a page boundary.
-/// @param session_id    Opaque 128-bit session id recorded in the descriptor.
+/// @param session_id    Opaque 128-bit session id recorded in the descriptor. Required: 16 readable
+///                      bytes, never NULL.
 /// @param errno_out     On failure, receives `errno` (or 0 for a non-errno failure). May be NULL.
 /// @param stage_out     On failure, receives the step that failed; EMB_PROFILE_STORE_STAGE_NONE on
 ///                      success. May be NULL.
 /// @return A new store, or NULL on failure.
 emb_profile_store_t *emb_profile_store_create(const char *path,
                                               size_t capacity_bytes,
-                                              const uint8_t session_id[16],
+                                              const uint8_t session_id[static 16],
                                               int *errno_out,
                                               emb_profile_store_stage_t *stage_out);
 
 /// The ring buffer wired to this store's mapped data region. Owned by the store; do not
 /// destroy it directly — use `emb_profile_store_destroy`.
 emb_ring_buffer_t *emb_profile_store_buffer(emb_profile_store_t *store);
-
-/// Clear the buffer for reuse within the same process (e.g. a same-capacity restart),
-/// reusing the same file. Transactional: format_version → 0, memset the data region +
-/// reset positions, format_version → 1. A crash mid-reset leaves version 0 so recovery
-/// disregards the half-cleared file. Returns false if a concurrent reader blocked the
-/// reset (the file is left intact and valid). NOT async-safe.
-bool emb_profile_store_reset(emb_profile_store_t *store);
 
 /// Mark the file cleanly finalized: write the format_version → 0 tombstone, so recovery
 /// reports nothing for it (its samples were already drained live). Does not delete the

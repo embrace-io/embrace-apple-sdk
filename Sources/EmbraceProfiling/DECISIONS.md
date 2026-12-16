@@ -939,10 +939,13 @@ recursion and entered the spin loop.
 ### TS-3. Test-only C hooks and a hermetic Swift extension
 
 **Decision.** `EmbraceProfilingTestSupport` declares `emb_sampler_reset_for_testing`,
-`emb_sampler_inject_fault_for_testing` and `emb_sampler_set_main_thread_for_testing`.
+`emb_sampler_inject_fault_for_testing` and `emb_sampler_set_main_thread_for_testing`, and, since the
+ring buffer became opaque, accessors into it (`emb_ring_buffer_*_for_testing`) and
+`emb_profile_store_reset`, which the engine never calls.
 `ProfilingEngine+Testing.swift` exposes buffer and reset helpers. The injected fault reason is copied
 into a static buffer, so Swift can pass a temporary string. The declarations and the extension are
-kept out of the production modules; the three C functions are defined in `emb_sampler.c`.
+kept out of the production modules' public headers; the C functions are defined in the sampler
+module (`emb_sampler.c`, `emb_ring_buffer.c`, `emb_profile_store.c`).
 
 **Why.** Faults and a controllable main thread are otherwise unreachable.
 

@@ -21,7 +21,7 @@
     /// Allocates a temporary output buffer of `capacity` bytes, reads into it,
     /// parses the results, and deallocates.
     func testReadRange(
-        _ buf: UnsafeMutablePointer<emb_ring_buffer_t>,
+        _ buf: OpaquePointer,
         _ startNs: UInt64,
         _ endNs: UInt64
     ) -> [TestRecord] {

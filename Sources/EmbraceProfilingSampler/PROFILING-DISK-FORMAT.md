@@ -70,8 +70,10 @@ change across future format versions — follows it. The file ends with a **froz
 
 ## 3. On-disk structures (format version 1)
 
-All of these are defined in `Sources/EmbraceProfilingSampler/include/emb_profile_store.h` and
-`emb_ring_buffer.h`.
+The structures are defined in `Sources/EmbraceProfilingSampler/source/emb_profiling_internal.h`,
+private to the module, which pins every offset and size below with `_Static_assert` (`offsetof` and
+`sizeof`), so a change that moves a field breaks the build. The constants are public, in
+`include/emb_profile_store.h`.
 
 ```c
 #define EMB_PROFILE_FILE_MAGIC     0x454D422D50524F46ULL  // "EMB-PROF"; also an endianness marker
@@ -152,8 +154,8 @@ marker. **`0` (`EMB_PROFILE_FORMAT_INVALID`) is reserved forever to mean "disreg
 is written in two situations:
 
 - **Transiently, while the file is mid-mutation** (during create, before the real version is
-  committed; and briefly during an in-place reset via `emb_profile_store_reset`, which the C API offers
-  but `ProfilingEngine` never calls: its file-backed start always creates a new file). The real version
+  committed; and briefly during an in-place reset via `emb_profile_store_reset`, a test-only C
+  function that `ProfilingEngine` never calls: its file-backed start always creates a new file). The real version
   is committed *last*, so a crash
   mid-mutation leaves `0` and the file is safely ignored rather than half-read.
 - **As the clean-shutdown tombstone.** When a session is stopped cleanly and its samples have already

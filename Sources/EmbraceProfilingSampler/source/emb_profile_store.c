@@ -6,6 +6,8 @@
 
 #if !TARGET_OS_WATCH
 
+#include "emb_profiling_internal.h"
+
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach.h>     // vm_page_size
@@ -61,7 +63,7 @@ static size_t round_up_to_page(size_t n, size_t page)
 
 emb_profile_store_t *emb_profile_store_create(const char *path,
                                               size_t capacity_bytes,
-                                              const uint8_t session_id[16],
+                                              const uint8_t session_id[static 16],
                                               int *errno_out,
                                               emb_profile_store_stage_t *stage_out)
 {
@@ -185,8 +187,7 @@ emb_profile_store_t *emb_profile_store_create(const char *path,
     // --- write the write-once metadata ---
     desc->created_uptime_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     desc->created_wall_ns   = clock_gettime_nsec_np(CLOCK_REALTIME);
-    if (session_id != NULL) { memcpy(desc->session_id, session_id, 16); }
-    else                    { memset(desc->session_id, 0, 16); }
+    memcpy(desc->session_id, session_id, sizeof(desc->session_id));  // required: [static 16]
     desc->image_table_offset = 0;  // absent in v1
     desc->image_table_bytes  = 0;
 
@@ -248,6 +249,8 @@ emb_ring_buffer_t *emb_profile_store_buffer(emb_profile_store_t *store)
     return store ? store->ring : NULL;
 }
 
+// TEST-ONLY: declared in EmbraceProfilingTestSupport's emb_ring_buffer_testing.h. The engine never
+// resets a file in place (a file-backed start always creates a new file).
 bool emb_profile_store_reset(emb_profile_store_t *store)
 {
     if (store == NULL) { return false; }

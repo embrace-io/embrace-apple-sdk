@@ -6,6 +6,7 @@
 
     import Darwin
     import EmbraceProfilingSampler
+    import EmbraceProfilingTestSupport
     import XCTest
 
     /// Edge-case tests for emb_ring_buffer.
@@ -39,7 +40,7 @@
             defer { emb_ring_buffer_destroy(buf) }
 
             let page = Int(getpagesize())
-            XCTAssertEqual(buf.pointee.capacity, page)
+            XCTAssertEqual(emb_ring_buffer_capacity(buf), page)
         }
 
         func test_create_exactlyOnePage_noRounding() {
@@ -48,7 +49,7 @@
             guard let buf else { return XCTFail() }
             defer { emb_ring_buffer_destroy(buf) }
 
-            XCTAssertEqual(buf.pointee.capacity, page)
+            XCTAssertEqual(emb_ring_buffer_capacity(buf), page)
         }
 
         func test_create_pagePlusOne_roundsUpToTwoPages() {
@@ -57,7 +58,7 @@
             guard let buf else { return XCTFail() }
             defer { emb_ring_buffer_destroy(buf) }
 
-            XCTAssertEqual(buf.pointee.capacity, 2 * page)
+            XCTAssertEqual(emb_ring_buffer_capacity(buf), 2 * page)
         }
 
         func test_create_largeCapacity_succeeds() {
@@ -65,7 +66,7 @@
             guard let buf else { return XCTFail("16 MB buffer should succeed") }
             defer { emb_ring_buffer_destroy(buf) }
 
-            XCTAssertGreaterThanOrEqual(buf.pointee.capacity, 16 * 1024 * 1024)
+            XCTAssertGreaterThanOrEqual(emb_ring_buffer_capacity(buf), 16 * 1024 * 1024)
         }
 
         func test_create_freshBuffer_isEmpty() {
@@ -99,7 +100,7 @@
         func test_nextSeq_startsAtZero() {
             let buf = emb_ring_buffer_create(1024 * 1024, nil)!
             defer { emb_ring_buffer_destroy(buf) }
-            XCTAssertEqual(buf.pointee.control.pointee.next_seq, 0)
+            XCTAssertEqual(emb_ring_buffer_next_seq_for_testing(buf), 0)
         }
 
         func test_nextSeq_incrementsBy2PerSuccessfulWrite() {
@@ -110,7 +111,7 @@
             for i in 1...10 {
                 ringWrite(buf, UInt64(i) * 1_000, frames, frames.count)
                 XCTAssertEqual(
-                    buf.pointee.control.pointee.next_seq, UInt64(i * 2),
+                    emb_ring_buffer_next_seq_for_testing(buf), UInt64(i * 2),
                     "next_seq after \(i) writes")
             }
         }
@@ -120,7 +121,7 @@
             defer { emb_ring_buffer_destroy(buf) }
 
             ringWrite(nil, 1_000, [UInt(1)], 1)
-            XCTAssertEqual(buf.pointee.control.pointee.next_seq, 0)
+            XCTAssertEqual(emb_ring_buffer_next_seq_for_testing(buf), 0)
         }
 
         func test_nextSeq_unchangedOnNilFramesWrite() {
@@ -128,7 +129,7 @@
             defer { emb_ring_buffer_destroy(buf) }
 
             ringWrite(buf, 1_000, nil, 5)
-            XCTAssertEqual(buf.pointee.control.pointee.next_seq, 0)
+            XCTAssertEqual(emb_ring_buffer_next_seq_for_testing(buf), 0)
         }
 
         func test_nextSeq_incrementsForZeroFrameRecords() {
@@ -137,7 +138,7 @@
 
             let empty: [UInt] = []
             ringWrite(buf, 1_000, empty, 0)
-            XCTAssertEqual(buf.pointee.control.pointee.next_seq, 2)
+            XCTAssertEqual(emb_ring_buffer_next_seq_for_testing(buf), 2)
         }
 
         // MARK: - Write returns false on bad inputs
@@ -725,7 +726,7 @@
             let buf = emb_ring_buffer_create(page, nil)!
             defer { emb_ring_buffer_destroy(buf) }
 
-            let capacity = Int(buf.pointee.capacity)
+            let capacity = Int(emb_ring_buffer_capacity(buf))
             let rSize = RingBufferEdgeCaseTests.recordSize(3)
             var total = 0
             var ts: UInt64 = 0
@@ -862,7 +863,7 @@
             defer { emb_ring_buffer_destroy(buf) }
 
             // Compute the frame count that makes record_size == capacity exactly.
-            let capacity = Int(buf.pointee.capacity)
+            let capacity = Int(emb_ring_buffer_capacity(buf))
             let frameCount = (capacity - RingBufferEdgeCaseTests.headerSize)
                 / RingBufferEdgeCaseTests.frameSize
 
@@ -1162,11 +1163,9 @@
             // oldest_pos, so a healthy buffer never shows such a span; the read path must
             // report CORRUPT and return nothing rather than read garbage.
             //
-            // write_pos is the first field (offset 0) of the control block.
-            let capacity = buf.pointee.capacity
+            let capacity = emb_ring_buffer_capacity(buf)
             let corruptWritePos = UInt64(capacity * 2)
-            UnsafeMutableRawPointer(buf.pointee.control).storeBytes(
-                of: corruptWritePos, toByteOffset: 0, as: UInt64.self)
+            emb_ring_buffer_set_write_pos_for_testing(buf, corruptWritePos)
 
             let output = UnsafeMutablePointer<UInt8>.allocate(capacity: capacity)
             defer { output.deallocate() }
@@ -1187,8 +1186,8 @@
             for i in 1...3 { ringWrite(buf, UInt64(i) * 1_000, f, 1) }
 
             // Mark the second record (it starts one 1-frame record in) as mid-write.
-            let capacity = buf.pointee.capacity
-            let data = buf.pointee.data!
+            let capacity = emb_ring_buffer_capacity(buf)
+            let data = emb_ring_buffer_data_for_testing(buf)!
             let secondHeader = UnsafeMutableRawPointer(data + Self.recordSize(1))
             let seq = secondHeader.load(as: UInt32.self)
             secondHeader.storeBytes(of: seq | 1, as: UInt32.self)

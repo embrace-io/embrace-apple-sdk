@@ -5,6 +5,7 @@
 #if !os(watchOS)
 
     import EmbraceProfilingSampler
+    import EmbraceProfilingTestSupport
     import Foundation
     import XCTest
 
@@ -14,6 +15,18 @@
         private func tempPath() -> String {
             (NSTemporaryDirectory() as NSString)
                 .appendingPathComponent("embprof-\(UUID().uuidString).embprof")
+        }
+
+        /// The session id every test store records (the parameter is required: 16 bytes, never NULL).
+        private let storeSessionId = [UInt8](repeating: 0, count: 16)
+
+        /// The frozen identity, read from the last 16 bytes of the file as PROFILING-DISK-FORMAT.md
+        /// section 3 lays it out: magic (u64) then format_version (u64), little-endian. The C struct is
+        /// private to EmbraceProfilingSampler, where a _Static_assert pins this layout.
+        private func readIdentity(_ data: Data) -> (magic: UInt64, formatVersion: UInt64) {
+            var words: (UInt64, UInt64) = (0, 0)
+            _ = withUnsafeMutableBytes(of: &words) { data.suffix(16).copyBytes(to: $0) }
+            return (UInt64(littleEndian: words.0), UInt64(littleEndian: words.1))
         }
 
         func test_create_writeRead_roundTripsThroughFileBackedBuffer() {
@@ -45,7 +58,7 @@
             defer { try? FileManager.default.removeItem(atPath: path) }
 
             var err: Int32 = 0
-            guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err, nil) else {
+            guard let store = emb_profile_store_create(path, 256 * 1024, storeSessionId, &err, nil) else {
                 return XCTFail("create failed, errno=\(err)")
             }
             // Write a record, then tear down — munmap flushes the dirty pages to the file.
@@ -53,14 +66,12 @@
             emb_profile_store_destroy(store)
 
             let data = try Data(contentsOf: URL(fileURLWithPath: path))
-            XCTAssertGreaterThan(data.count, MemoryLayout<emb_profile_ident_t>.size)
+            XCTAssertGreaterThan(data.count, 16)
 
-            // Frozen identity is the last 16 bytes. Copy into an aligned struct (avoids
-            // unaligned-load issues on the Data slice).
-            var ident = emb_profile_ident_t()
-            _ = withUnsafeMutableBytes(of: &ident) { data.suffix(16).copyBytes(to: $0) }
+            // Frozen identity is the last 16 bytes.
+            let ident = readIdentity(data)
             XCTAssertEqual(ident.magic, EMB_PROFILE_FILE_MAGIC)
-            XCTAssertEqual(ident.format_version, UInt64(EMB_PROFILE_FORMAT_VER))
+            XCTAssertEqual(ident.formatVersion, UInt64(EMB_PROFILE_FORMAT_VER))
         }
 
         func test_destroy_doesNotDeleteFile() {
@@ -68,7 +79,7 @@
             defer { try? FileManager.default.removeItem(atPath: path) }
 
             var err: Int32 = 0
-            let store = emb_profile_store_create(path, 256 * 1024, nil, &err, nil)
+            let store = emb_profile_store_create(path, 256 * 1024, storeSessionId, &err, nil)
             XCTAssertNotNil(store, "create failed, errno=\(err)")
             emb_profile_store_destroy(store)
 
@@ -80,7 +91,7 @@
         func test_create_badArgs_returnsNilWithErrno() {
             var err: Int32 = 0
             var stage = EMB_PROFILE_STORE_STAGE_NONE
-            XCTAssertNil(emb_profile_store_create(nil, 256 * 1024, nil, &err, &stage))
+            XCTAssertNil(emb_profile_store_create(nil, 256 * 1024, storeSessionId, &err, &stage))
             XCTAssertEqual(err, EINVAL)
             XCTAssertEqual(stage, EMB_PROFILE_STORE_STAGE_INVALID_ARGS)
         }
@@ -91,7 +102,7 @@
                 .appendingPathComponent("embprof-missing-\(UUID().uuidString)/session.embprof")
             var err: Int32 = 0
             var stage = EMB_PROFILE_STORE_STAGE_NONE
-            XCTAssertNil(emb_profile_store_create(path, 256 * 1024, nil, &err, &stage))
+            XCTAssertNil(emb_profile_store_create(path, 256 * 1024, storeSessionId, &err, &stage))
             XCTAssertEqual(err, ENOENT)
             XCTAssertEqual(stage, EMB_PROFILE_STORE_STAGE_OPEN)
         }
@@ -102,7 +113,7 @@
 
             var err: Int32 = -1
             var stage = EMB_PROFILE_STORE_STAGE_OPEN  // pre-set to prove it is overwritten
-            let store = emb_profile_store_create(path, 256 * 1024, nil, &err, &stage)
+            let store = emb_profile_store_create(path, 256 * 1024, storeSessionId, &err, &stage)
             XCTAssertNotNil(store)
             emb_profile_store_destroy(store)
             XCTAssertEqual(err, 0)
@@ -116,7 +127,7 @@
             defer { try? FileManager.default.removeItem(atPath: path) }
 
             var err: Int32 = 0
-            guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err, nil) else {
+            guard let store = emb_profile_store_create(path, 256 * 1024, storeSessionId, &err, nil) else {
                 return XCTFail("create failed, errno=\(err)")
             }
             defer { emb_profile_store_destroy(store) }
@@ -140,7 +151,7 @@
             defer { try? FileManager.default.removeItem(atPath: path) }
 
             var err: Int32 = 0
-            guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err, nil) else {
+            guard let store = emb_profile_store_create(path, 256 * 1024, storeSessionId, &err, nil) else {
                 return XCTFail("create failed, errno=\(err)")
             }
             ringWrite(emb_profile_store_buffer(store), 1_000, [0xCC], 1, 1, 0)
@@ -148,10 +159,9 @@
             emb_profile_store_destroy(store)
 
             let data = try Data(contentsOf: URL(fileURLWithPath: path))
-            var ident = emb_profile_ident_t()
-            _ = withUnsafeMutableBytes(of: &ident) { data.suffix(16).copyBytes(to: $0) }
+            let ident = readIdentity(data)
             XCTAssertEqual(ident.magic, EMB_PROFILE_FILE_MAGIC, "magic stays intact")
-            XCTAssertEqual(ident.format_version, 0, "finalize writes the version-0 tombstone")
+            XCTAssertEqual(ident.formatVersion, 0, "finalize writes the version-0 tombstone")
         }
     }
 

@@ -57,6 +57,7 @@ Sources/
 │   │   ├── emb_sampler.h
 │   │   └── emb_profile_store.h
 │   ├── source/
+│   │   ├── emb_profiling_internal.h   (private: ring layout, attach, on-disk structs)
 │   │   ├── emb_ring_buffer.c
 │   │   ├── emb_stack_walker.c
 │   │   ├── emb_sampler.c
@@ -80,7 +81,9 @@ Tests/
 ```
 
 `EmbraceProfiling` depends on `EmbraceProfilingSampler` and the in-repo `EmbraceAtomicsShim`. The
-whole C public surface is re-exported through `EmbraceProfilingSampler.h`.
+whole C public surface is re-exported through `EmbraceProfilingSampler.h`. `emb_ring_buffer_t` is
+opaque there: its layout, the control block, `emb_ring_buffer_attach` and the on-disk structures live in
+the private `source/emb_profiling_internal.h`.
 
 ---
 
@@ -316,7 +319,7 @@ section covers only how the engine and the store drive it.
   reusing a `sessionId` truncates the earlier file.
 - A same-capacity in-memory restart reuses the existing buffer and resets it. A file-backed restart
   does not reset or reuse a file, and the engine never calls `emb_profile_store_reset` (it exists
-  and is tested, but is currently unused).
+  only for tests, declared in the test-support target).
 - Setup failures (`mkdir`, a `sessionId` that is not 16 bytes, `open`/`ftruncate`/`mmap`, the
   read-buffer allocation) return `.storageSetupFailed(reason:)` and leave the engine with no backing.
   If the store was built but a later step fails (the read-buffer allocation, or the sampler refusing to
@@ -635,9 +638,12 @@ A short list. [DECISIONS.md](DECISIONS.md) has the reasoning, the alternatives a
 - `EmbraceProfilingTests` covers the engine: lifecycle and fault paths, deterministic synthetic writes,
   real-sampler integration, retrieve while running, pause/resume, the singleton, thread state, and
   file-backed start, finalize, list, recover and delete.
-- `EmbraceProfilingTestSupport` declares three test-only C functions (`emb_sampler_reset_for_testing`,
-  `emb_sampler_inject_fault_for_testing`, `emb_sampler_set_main_thread_for_testing`; they are defined
-  in `emb_sampler.c`) and provides a helper thread the walker tests sample in place of the real main
+- `EmbraceProfilingTestSupport` declares test-only C functions defined in the sampler module:
+  `emb_sampler_reset_for_testing`, `emb_sampler_inject_fault_for_testing` and
+  `emb_sampler_set_main_thread_for_testing` (in `emb_sampler.c`), accessors into the opaque ring buffer
+  (`emb_ring_buffer_data_for_testing`, `emb_ring_buffer_next_seq_for_testing`,
+  `emb_ring_buffer_set_write_pos_for_testing`, in `emb_ring_buffer.c`) and `emb_profile_store_reset`
+  (in `emb_profile_store.c`). It also provides a helper thread the walker tests sample in place of the real main
   thread. The `NoFP` variant builds the helper with `-fomit-frame-pointer`, which is effective on
   x86_64 and suppressed by the ABI on arm64; it is for comparing frame-pointer and fallback walks.
   `ProfilingEngine+Testing.swift` adds hermetic helpers (`allocateBufferForTesting`,

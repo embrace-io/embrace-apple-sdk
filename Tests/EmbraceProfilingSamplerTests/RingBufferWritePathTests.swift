@@ -168,7 +168,7 @@
             }
             defer { emb_ring_buffer_destroy(buf) }
 
-            let capacity = buf.pointee.capacity
+            let capacity = emb_ring_buffer_capacity(buf)
             let recordSize = 16 + 10 * 8  // Header + 10 frames
             let recordsToFill = Int(capacity) / recordSize + 10  // Overfill to wrap
 
@@ -215,7 +215,7 @@
             }
             defer { emb_ring_buffer_destroy(buf) }
 
-            let capacity = buf.pointee.capacity
+            let capacity = emb_ring_buffer_capacity(buf)
             let recordSize = 16 + 10 * 8
             let recordsToFill = Int(capacity) / recordSize
             let overwriteCount = 5
@@ -274,7 +274,7 @@
 
             // capacity / stride + 1 guarantees the record exceeds capacity
             // regardless of per-record header overhead or page size.
-            let frameCount = buf.pointee.capacity / MemoryLayout<UInt>.stride + 1
+            let frameCount = emb_ring_buffer_capacity(buf) / MemoryLayout<UInt>.stride + 1
             let frames = [UInt](repeating: 0, count: frameCount)
             XCTAssertEqual(
                 ringWrite(buf, 1, frames, frameCount),

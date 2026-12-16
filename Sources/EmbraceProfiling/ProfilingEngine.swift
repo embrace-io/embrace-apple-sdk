@@ -87,7 +87,7 @@ public final class ProfilingEngine: @unchecked Sendable {
     internal var activeConfiguration: ProfilingConfiguration?
 
     #if !os(watchOS)
-        internal var ringBuffer: UnsafeMutablePointer<emb_ring_buffer_t>?
+        internal var ringBuffer: OpaquePointer?
         internal var readBuffer: UnsafeMutableRawPointer?
         internal var readBufferSize: Int = 0
         /// File-backed store (persistent mode). nil for in-memory mode. When set, `ringBuffer`
@@ -413,10 +413,9 @@ public final class ProfilingEngine: @unchecked Sendable {
         let path = directory.appendingPathComponent(fileName).path
 
         var err: Int32 = 0
+        // sid is exactly 16 bytes (checked above); the C parameter requires that many, never NULL.
         let storePtr: OpaquePointer? = path.withCString { cpath in
-            sid.withUnsafeBufferPointer { sidBuf in
-                emb_profile_store_create(cpath, Int(configuration.bufferCapacityBytes), sidBuf.baseAddress, &err, nil)
-            }
+            emb_profile_store_create(cpath, Int(configuration.bufferCapacityBytes), sid, &err, nil)
         }
         guard let storePtr else {
             return .storageSetupFailed(reason: "store create failed (errno \(err))")

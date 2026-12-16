@@ -1,0 +1,58 @@
+//
+//  Copyright © 2026 Embrace Mobile, Inc. All rights reserved.
+//
+
+#ifndef emb_ring_buffer_testing_h
+#define emb_ring_buffer_testing_h
+
+#include <TargetConditionals.h>
+
+#if !TARGET_OS_WATCH
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// ---------------------------------------------------------------------------
+// TEST-ONLY APIs
+//
+// These functions are defined in EmbraceProfilingSampler (emb_ring_buffer.c and
+// emb_profile_store.c). The ring buffer and the store are opaque outside that module;
+// these give tests the few internals they check. Do NOT call them from production code.
+//
+// The handles are spelled as struct pointers so this header needs nothing from
+// EmbraceProfilingSampler: `struct emb_ring_buffer *` is `emb_ring_buffer_t *`, and
+// `struct emb_profile_store *` is `emb_profile_store_t *` (both are OpaquePointer in Swift).
+// ---------------------------------------------------------------------------
+
+struct emb_ring_buffer;
+struct emb_profile_store;
+
+/// TEST-ONLY: The start of the buffer's double-mapped data region (2 × capacity bytes, the upper half
+/// aliasing the lower). NULL if buf is NULL.
+uint8_t *emb_ring_buffer_data_for_testing(struct emb_ring_buffer *buf);
+
+/// TEST-ONLY: The writer's seqlock counter (next_seq in the control block). 0 if buf is NULL.
+uint64_t emb_ring_buffer_next_seq_for_testing(const struct emb_ring_buffer *buf);
+
+/// TEST-ONLY: Overwrite write_pos in the control block, to simulate a corrupt control block.
+/// No-op if buf is NULL.
+void emb_ring_buffer_set_write_pos_for_testing(struct emb_ring_buffer *buf, uint64_t write_pos);
+
+/// TEST-ONLY: Clear the store's buffer for reuse within the same process, reusing the same file.
+/// Transactional: format_version → 0, memset the data region + reset positions, format_version → 1.
+/// A crash mid-reset leaves version 0 so recovery disregards the half-cleared file. Returns false if a
+/// concurrent reader blocked the reset (the file is left intact and valid). The engine never calls
+/// this: a file-backed start always creates a new file. NOT async-safe.
+bool emb_profile_store_reset(struct emb_profile_store *store);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* !TARGET_OS_WATCH */
+
+#endif /* emb_ring_buffer_testing_h */

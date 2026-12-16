@@ -1172,7 +1172,7 @@
 
             // Write an impossibly large frame_count (> EMB_MAX_STACK_FRAMES). frame_count is a
             // uint16 at offset 4, so 0xFFFF (65535) is well above the 1024 cap.
-            let data = ringBuffer.pointee.data!
+            let data = emb_ring_buffer_data_for_testing(ringBuffer)!
             data.advanced(by: frameCountOffset).withMemoryRebound(
                 to: UInt16.self, capacity: 1
             ) { ptr in

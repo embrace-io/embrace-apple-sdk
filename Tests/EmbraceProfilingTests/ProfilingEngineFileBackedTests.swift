@@ -29,6 +29,9 @@
             super.tearDown()
         }
 
+        /// The session id every store built directly here records (required: 16 bytes, never NULL).
+        private let storeSessionId = [UInt8](repeating: 0, count: 16)
+
         /// CLOCK_MONOTONIC_RAW now. Recovery stops at a record older than the file's creation time, so a
         /// record written to a store must carry a timestamp taken after the store was created.
         private func nowNs() -> UInt64 {
@@ -41,7 +44,7 @@
         private func makeCrashedSessionFile(named name: String, frames: [UInt], ts: UInt64, flags: UInt8 = 0) {
             let path = dir.appendingPathComponent(name).path
             var err: Int32 = 0
-            guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err, nil) else {
+            guard let store = emb_profile_store_create(path, 256 * 1024, storeSessionId, &err, nil) else {
                 return XCTFail("store create failed, errno=\(err)")
             }
             let buf = emb_profile_store_buffer(store)
@@ -77,7 +80,7 @@
         private func makeTwoRecordCrashedSessionFile(named name: String) -> (path: String, base: UInt64) {
             let path = dir.appendingPathComponent(name).path
             var err: Int32 = 0
-            guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err, nil) else {
+            guard let store = emb_profile_store_create(path, 256 * 1024, storeSessionId, &err, nil) else {
                 XCTFail("store create failed, errno=\(err)")
                 return (path, 0)
             }
@@ -156,7 +159,7 @@
             // A finalized (cleanly-stopped) file: listed with .finalized status, recover → .finalized.
             let path = dir.appendingPathComponent("ccdd.embprof").path
             var err: Int32 = 0
-            let store = try! XCTUnwrap(emb_profile_store_create(path, 256 * 1024, nil, &err, nil))
+            let store = try! XCTUnwrap(emb_profile_store_create(path, 256 * 1024, storeSessionId, &err, nil))
             [0x11 as UInt].withUnsafeBufferPointer {
                 _ = emb_ring_buffer_write(emb_profile_store_buffer(store), 100, $0.baseAddress, 1, 1, 0)
             }

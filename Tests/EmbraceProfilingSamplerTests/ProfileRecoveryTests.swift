@@ -31,6 +31,9 @@
                 .appendingPathComponent("embprof-rec-\(UUID().uuidString).embprof")
         }
 
+        /// The session id every store built directly here records (required: 16 bytes, never NULL).
+        private let storeSessionId = [UInt8](repeating: 0, count: 16)
+
         /// CLOCK_MONOTONIC_RAW now. Recovery stops at a record older than the file's creation time, so a
         /// record written to a store must carry a timestamp taken after the store was created.
         private func nowNs() -> UInt64 {
@@ -65,7 +68,7 @@
             defer { try? FileManager.default.removeItem(atPath: path) }
 
             var err: Int32 = 0
-            guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err, nil) else {
+            guard let store = emb_profile_store_create(path, 256 * 1024, storeSessionId, &err, nil) else {
                 return XCTFail("create failed, errno=\(err)")
             }
             let buf = emb_profile_store_buffer(store)
@@ -91,7 +94,7 @@
             defer { try? FileManager.default.removeItem(atPath: path) }
 
             var err: Int32 = 0
-            guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err, nil) else { return XCTFail() }
+            guard let store = emb_profile_store_create(path, 256 * 1024, storeSessionId, &err, nil) else { return XCTFail() }
             ringWrite(emb_profile_store_buffer(store), 100, [0x11], 1, 1, 0)
             emb_profile_store_finalize(store)   // clean stop → version 0
             emb_profile_store_destroy(store)
@@ -106,7 +109,7 @@
             defer { try? FileManager.default.removeItem(atPath: path) }
 
             var err: Int32 = 0
-            guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err, nil) else { return XCTFail() }
+            guard let store = emb_profile_store_create(path, 256 * 1024, storeSessionId, &err, nil) else { return XCTFail() }
             emb_profile_store_destroy(store)  // never wrote anything
 
             let (status, recs, stoppedEarly) = recoverAllWithStoppedEarly(path)
@@ -146,7 +149,7 @@
             defer { try? FileManager.default.removeItem(atPath: path) }
 
             var err: Int32 = 0
-            guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err, nil) else { return XCTFail() }
+            guard let store = emb_profile_store_create(path, 256 * 1024, storeSessionId, &err, nil) else { return XCTFail() }
             ringWrite(emb_profile_store_buffer(store), 100, [0x11], 1, 1, 0)
             emb_profile_store_destroy(store)  // crash-like: version stays 1
 
@@ -158,7 +161,7 @@
             defer { try? FileManager.default.removeItem(atPath: path) }
 
             var err: Int32 = 0
-            guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err, nil) else { return XCTFail() }
+            guard let store = emb_profile_store_create(path, 256 * 1024, storeSessionId, &err, nil) else { return XCTFail() }
             emb_profile_store_finalize(store)  // clean stop → version 0
             emb_profile_store_destroy(store)
 
@@ -196,7 +199,7 @@
             defer { try? FileManager.default.removeItem(atPath: path) }
 
             var err: Int32 = 0
-            guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err, nil) else {
+            guard let store = emb_profile_store_create(path, 256 * 1024, storeSessionId, &err, nil) else {
                 return XCTFail("create failed, errno=\(err)")
             }
             defer { emb_profile_store_destroy(store) }
@@ -221,7 +224,7 @@
         @discardableResult
         private func makeTwoRecordFile(_ path: String) -> UInt64 {
             var err: Int32 = 0
-            guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err, nil) else {
+            guard let store = emb_profile_store_create(path, 256 * 1024, storeSessionId, &err, nil) else {
                 XCTFail("create failed, errno=\(err)")
                 return 0
             }
@@ -320,8 +323,10 @@
             makeTwoRecordFile(path)
             let page = Int(getpagesize())
             let fileSize = 256 * 1024 + 2 * page
-            let trailerSize = MemoryLayout<emb_profile_trailer_v1_t>.size
-            let identSize = MemoryLayout<emb_profile_ident_t>.size
+            // v1 trailer (32 bytes) then identity (16 bytes) end the file (PROFILING-DISK-FORMAT.md
+            // section 3; _Static_asserts in the sampler pin both sizes).
+            let trailerSize = 32
+            let identSize = 16
             // page_size field sits after footer_offset(8) + data_capacity(8) in the trailer.
             let pageSizeOffset = fileSize - identSize - trailerSize + 16
             patch(path, pageSizeOffset, leBytes(UInt32(0xDEAD)))

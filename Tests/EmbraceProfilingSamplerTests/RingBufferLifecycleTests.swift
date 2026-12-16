@@ -6,6 +6,7 @@
 
     import Darwin
     import EmbraceProfilingSampler
+    import EmbraceProfilingTestSupport
     import XCTest
 
     /// Tests for `emb_ring_buffer_create` / `emb_ring_buffer_destroy` and the
@@ -31,10 +32,10 @@
 
             let pageSize = Int(getpagesize())
             XCTAssertGreaterThanOrEqual(
-                buf.pointee.capacity, pageSize,
+                emb_ring_buffer_capacity(buf), pageSize,
                 "capacity must be at least one page")
             XCTAssertEqual(
-                buf.pointee.capacity % pageSize, 0,
+                emb_ring_buffer_capacity(buf) % pageSize, 0,
                 "capacity must be page-aligned")
         }
 
@@ -46,7 +47,7 @@
             }
             defer { emb_ring_buffer_destroy(buf) }
 
-            XCTAssertNotNil(buf.pointee.data)
+            XCTAssertNotNil(emb_ring_buffer_data_for_testing(buf))
         }
 
         func test_destroy_withNil_doesNotCrash() {
@@ -76,8 +77,8 @@
             }
             defer { emb_ring_buffer_destroy(buf) }
 
-            let capacity = Int(buf.pointee.capacity)
-            let data = buf.pointee.data!
+            let capacity = Int(emb_ring_buffer_capacity(buf))
+            let data = emb_ring_buffer_data_for_testing(buf)!
 
             // Write 8 bytes starting 4 bytes before the end of the first mapping.
             // Bytes at offsets [capacity, capacity+3] land in the second mapping.
@@ -126,8 +127,8 @@
             }
             defer { emb_ring_buffer_destroy(buf) }
 
-            let capacity = Int(buf.pointee.capacity)
-            let data = buf.pointee.data!
+            let capacity = Int(emb_ring_buffer_capacity(buf))
+            let data = emb_ring_buffer_data_for_testing(buf)!
 
             // Write 4 bytes at the start of the first mapping.
             let pattern: [UInt8] = [0xDE, 0xAD, 0xBE, 0xEF]

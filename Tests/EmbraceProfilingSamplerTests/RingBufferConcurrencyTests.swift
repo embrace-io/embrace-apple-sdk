@@ -69,7 +69,7 @@
 
         /// Spin up `readerCount` concurrent readers while `writerBlock` runs on the calling thread.
         private func runWithReaders(
-            buf: UnsafeMutablePointer<emb_ring_buffer_t>,
+            buf: OpaquePointer,
             readerCount: Int,
             validate: @escaping ([TestRecord], FailureCollector) -> Void,
             writerBlock: (FailureCollector) -> Void
