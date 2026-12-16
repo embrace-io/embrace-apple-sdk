@@ -430,8 +430,9 @@ caller wins a `start` and exactly one wins the reap.
    └──────────┘                                            └────────┘
 
    FAULTED (terminal): entered from RUNNING or STOPPING when the worker hits thread_suspend or
-   thread_resume failure or a ring-buffer write failure, and from any state on a state-machine
-   violation. The worker thread and the frame buffer are leaked on purpose.
+   thread_resume failure or a ring-buffer write failure, from STARTING or STOPPING when start cannot
+   resume the worker it created suspended, and from any state on a state-machine violation. The
+   worker thread and the frame buffer are leaked on purpose.
 ```
 
 - **Start.** `start` first reaps a finished previous session, then CASes `STOPPED -> STARTING`. Only
@@ -443,7 +444,9 @@ caller wins a `start` and exactly one wins the reap.
 - **Setup-failure reverts.** After winning the CAS, `start` validates the buffer pointer, the
   config, and the main thread port, allocates the frame buffer and creates the thread. Any failure
   reverts to `STOPPED` (from `STARTING`, or from `STOPPING` if a `stop()` slipped in) and returns
-  an error. The Swift engine maps that to `.samplerStartFailed`, tears down a backing it created for
+  an error. The worker is created suspended and resumed only after its handle is stored, so a
+  `stop()` and a reap that both run before `pthread_create` returns still join the right thread; if
+  that resume fails, the sampler faults instead, since the thread can then never be joined. The Swift engine maps that to `.samplerStartFailed`, tears down a backing it created for
   this call (removing the session file of a file-backed one), and returns.
 - **Stop.** `stop()` CASes `RUNNING` or `STARTING` to `STOPPING` and returns at once. The worker sees
   the new state at the top of its loop (within one interval), and moves `STOPPING -> ZOMBIE`.

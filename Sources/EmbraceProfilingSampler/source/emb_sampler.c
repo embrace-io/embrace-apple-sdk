@@ -28,7 +28,8 @@ static const int CAS_SUCCESS = 0;
 static const int EMB_SAMPLER_STARTING_OR_STOPPING_MASK = EMB_SAMPLER_STARTING | EMB_SAMPLER_STOPPING;
 
 static emb_ring_buffer_t *g_buffer;        // Note: owned by the caller, not us.
-static pthread_t g_worker;
+static pthread_t g_worker;                 // Stored before the worker first runs (it is created
+                                           // suspended); read only by the reaper. See emb_sampler_start.
 static _Atomic int g_state = EMB_SAMPLER_STOPPED;
 static _Atomic bool g_paused = false;      // When true (and state is RUNNING), worker skips
                                            // sample capture but continues its wake cadence.
@@ -462,11 +463,33 @@ emb_sampler_start_result_t emb_sampler_start(emb_ring_buffer_t *buffer, emb_samp
     // after the CAS to STARTING. See the comment there for rationale.
 
     // Worker thread will handle the transition to RUNNING.
-    if (pthread_create(&g_worker, NULL, sampler_thread_func, NULL) != 0) {
+    //
+    // The worker is created SUSPENDED and resumed only once its handle is in g_worker. pthread_create
+    // may store the handle after the new thread has started running, and the worker can reach ZOMBIE
+    // without us: a stop() moves STARTING -> STOPPING, the worker skips to ZOMBIE, and any thread's
+    // is_active() then reaps, joining g_worker. With a plain pthread_create that join could read a
+    // stale or zero handle, while the real worker was never joined and the late store then overwrote
+    // g_worker under the next session. Created suspended, the worker cannot run, and so cannot reach
+    // ZOMBIE, before the store below. The thread_resume system call orders the store before
+    // everything the worker does, and the worker's CAS to ZOMBIE then carries it to the reaper's CAS
+    // to REAPING (see sampler_cas_state for the ordering).
+    pthread_t worker;
+    if (pthread_create_suspended_np(&worker, NULL, sampler_thread_func, NULL) != 0) {
         os_log_debug(emb_profiling_log(), "emb_sampler_start failed: thread creation failure");
         free(g_stack_frames);
         g_stack_frames = NULL;
         sampler_checked_transition(EMB_SAMPLER_STARTING_OR_STOPPING_MASK, EMB_SAMPLER_STOPPED);
+        return EMB_SAMPLER_START_ERROR;
+    }
+    g_worker = worker;
+
+    const mach_port_t worker_port = pthread_mach_thread_np(worker);
+    if (worker_port == MACH_PORT_NULL || thread_resume(worker_port) != KERN_SUCCESS) {
+        // The worker exists but can never run, so it can never be joined or reach ZOMBIE. Same
+        // philosophy as a runtime fault (see sampler_fault): leak the thread and the frame buffer and
+        // go terminal, rather than leave a STARTING state no worker will ever move.
+        os_log_debug(emb_profiling_log(), "emb_sampler_start failed: could not resume the new worker");
+        sampler_fault("could not resume the new worker thread");
         return EMB_SAMPLER_START_ERROR;
     }
 
