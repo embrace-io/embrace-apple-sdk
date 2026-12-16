@@ -471,7 +471,7 @@ holds. Its file URL is internal, so you act on it only through `recover(_:)` and
 | `status` | Meaning |
 |---|---|
 | `.recoverable` | Format version is not 0: has, or may have, samples. It can still fail to parse. |
-| `.finalized` | Version 0: `finalizeStorage()` ran. Nothing to recover; safe to delete. (The format also uses version 0 for a file mid-mutation, but the engine never mutates a file in place. A create interrupted before its header is written is skipped, not listed; one interrupted between the magic and the version store lists here, with no samples.) |
+| `.finalized` | Version 0: `finalizeStorage()` ran. Nothing to recover; safe to delete. Also a file-backed `start` killed while creating its file, before or after the magic was written: no samples. (The format also uses version 0 for a file mid-mutation, but the engine never mutates a file in place.) |
 
 **`recover(_:)`** is read-only: it never writes, tombstones or deletes. It is synchronous and maps the
 file, so call it off the main thread.

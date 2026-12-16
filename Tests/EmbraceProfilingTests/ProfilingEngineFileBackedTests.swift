@@ -204,6 +204,27 @@
             }
         }
 
+        /// A file-backed start killed between creating its file and writing the identity leaves an empty or
+        /// zero-filled session file. The listing returns both as finalized, so the host deletes them, and
+        /// delete removes them; before, they were skipped as not ours and stayed on disk forever.
+        func test_recoverableSessions_listsInterruptedCreatesAsFinalizedAndDeletesThem() throws {
+            let empty = sessionID(0x71), zeroed = sessionID(0x72), foreign = sessionID(0x73)
+            XCTAssertTrue(FileManager.default.createFile(atPath: path(of: empty), contents: Data()))
+            XCTAssertTrue(FileManager.default.createFile(atPath: path(of: zeroed), contents: Data(count: 64 * 1024)))
+            XCTAssertTrue(FileManager.default.createFile(atPath: path(of: foreign),
+                                                         contents: Data(repeating: 0xAB, count: 64 * 1024)))
+
+            let listed = try ProfilingEngine.shared.recoverableSessions(in: dir)
+            XCTAssertEqual(Set(listed.map(\.sessionId)), [empty, zeroed], "a file with a foreign identity stays unlisted")
+            XCTAssertTrue(listed.allSatisfy { $0.status == .finalized })
+            for session in listed {
+                XCTAssertEqual(ProfilingEngine.shared.recover(session), .finalized)
+                XCTAssertEqual(ProfilingEngine.shared.delete(session), .deleted)
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: path(of: empty)))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: path(of: zeroed)))
+        }
+
         /// The listing hands back only files the engine could have written: a stem that is not a session
         /// id's 32 hex digits is skipped even when the file itself is a valid crashed session.
         func test_recoverableSessions_skipsFileWhoseStemIsNotASessionID() throws {
@@ -498,9 +519,17 @@
             XCTAssertEqual(result, .unreadable(.unsupportedVersion))
         }
 
-        func test_recover_zeroedFile_isNotOurs() throws {
+        /// A zero-filled file is what a start killed before it wrote the identity leaves: nothing to recover.
+        func test_recover_zeroedFile_isFinalized() throws {
             let result = try recoverAfterMutating { path, size in
                 try self.overwrite(path, at: 0, with: Data(count: size))
+            }
+            XCTAssertEqual(result, .finalized)
+        }
+
+        func test_recover_foreignBytes_isNotOurs() throws {
+            let result = try recoverAfterMutating { path, size in
+                try self.overwrite(path, at: 0, with: Data(repeating: 0xAB, count: size))
             }
             XCTAssertEqual(result, .unreadable(.notOurs))
         }

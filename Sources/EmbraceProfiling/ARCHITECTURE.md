@@ -408,7 +408,7 @@ tombstone rules and torn-tail rules are specified in
    ▼
  recoverableSessions(in: dir)           cheap: directory listing + 16-byte identity peek per file
    │   skips the active session's file, files without the .embprof extension or whose stem is not a
-   │   session id, and anything NOT_OURS or INDETERMINATE; sorted oldest-first by modification time;
+   │   session id, and anything NOT_OURS or INDETERMINATE (EMPTY lists as .finalized); sorted oldest-first;
    │   throws RecoveryListError (.busy, .ioError) instead of listing when it cannot be sure
    ▼
  [RecoverableSession]   status: .recoverable | .finalized
@@ -421,15 +421,19 @@ tombstone rules and torn-tail rules are specified in
 ### 6.1 Peek, then recover
 
 - **Peek** (`emb_profile_peek`) reads only the frozen identity at end-of-file and answers `RECOVERABLE`
-  (ours, non-zero version), `FINALIZED` (ours, version 0), `NOT_OURS` (a regular file with the wrong magic,
-  or too small) or `INDETERMINATE` (could not open, stat or read, for example because the file is still
-  locked under data protection early after boot). `recoverableSessions` lists the first two; it skips an
-  indeterminate file rather than classify it, so the file is re-examined on the next launch. Peek says
+  (ours, non-zero version), `FINALIZED` (ours, version 0), `EMPTY` (empty, or an all-zero identity: a
+  create killed before it wrote the magic), `NOT_OURS` (a regular file with the wrong magic, or too
+  small) or `INDETERMINATE` (could not open, stat or read, for example because the file is still locked
+  under data protection early after boot). `recoverableSessions` lists `RECOVERABLE` as `.recoverable`
+  and both `FINALIZED` and `EMPTY` as `.finalized`; the session-file name is what makes an empty file
+  ours. It skips an indeterminate file rather than classify it, so the file is re-examined on the next
+  launch. Peek says
   `RECOVERABLE` for any non-zero version, including one this build cannot parse.
 - **Recover** (`emb_profile_recover`) validates the file, then maps the data region twice (read-only) and
   walks records from `oldest_pos` to `write_pos`, calling back once per record. The Swift side collects
   those into a flat frames array exactly like `retrieveSamples`. A file with equal positions returns OK
-  with no records. The C statuses map to Swift as: `OK` to `.recovered`, `FINALIZED` to `.finalized`,
+  with no records. Recover returns `FINALIZED` for an empty file or an all-zero identity, as peek's `EMPTY`.
+  The C statuses map to Swift as: `OK` to `.recovered`, `FINALIZED` to `.finalized`,
   and `NOT_OURS`, `CORRUPT` (trailer or control-block validation failed), `IO_ERROR` and `UNSUPPORTED`
   (a newer format version, or a file written under another page size or pointer size, which is not
   damaged) to `.unreadable` as `.notOurs`, `.corrupt`, `.ioError(errno:)` and `.unsupportedVersion`. A
@@ -441,8 +445,10 @@ tombstone rules and torn-tail rules are specified in
 A clean stop calls `finalizeStorage()`, which writes `format_version = 0` into the identity. Version 0 is
 reserved forever to mean "disregard this file" (PROFILING-DISK-FORMAT.md section 5); peek reports
 `FINALIZED` and recover returns `.finalized`. Through the engine, `.finalized` means `finalizeStorage()`
-ran: an interrupted create leaves a zeroed identity, which peek reports as `NOT_OURS` and
-`recoverableSessions` skips. The C store also writes version 0 transiently during an in-place
+ran, or that a file-backed start was killed before it wrote the identity. The store sizes the file before
+it writes the magic, so that leaves an empty or zero-filled file; peek reports it `EMPTY` and
+`recoverableSessions` lists it as `.finalized`, so the host deletes it like any other finalized file.
+Before, it was reported `NOT_OURS`, skipped, and never deleted. The C store also writes version 0 transiently during an in-place
 `emb_profile_store_reset`, but the engine never calls that function (only tests do), so a crash mid-reset
 cannot reach the Swift API.
 

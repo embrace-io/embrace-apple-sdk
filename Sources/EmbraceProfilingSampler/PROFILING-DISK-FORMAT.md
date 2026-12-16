@@ -167,6 +167,7 @@ So on recovery:
 
 | identity state | meaning | outcome |
 |---|---|---|
+| empty file, or `magic == 0` and `format_version == 0` | a create interrupted before the identity was written | nothing to recover (peek `EMPTY`, recover finalized) |
 | `magic` mismatch | not one of our files | skip / not ours |
 | `format_version == 0` | finalized or mid-mutation | nothing to recover (finalized) |
 | `format_version == 1` | a v1 file | parse and recover |

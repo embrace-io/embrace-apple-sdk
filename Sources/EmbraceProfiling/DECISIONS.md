@@ -1102,6 +1102,27 @@ retention logic it is safe to delete, which would destroy a file another build o
 
 **Status.** In effect. Source: commit "Report a page-size or pointer-size mismatch as unsupported".
 
+### PS-19. An interrupted create lists as finalized, so it can be deleted
+
+**Decision.** A regular file that is empty, or whose 16-byte identity is all zero bytes, is a create
+killed before it wrote the magic. `emb_profile_peek` reports it as `EMB_PROFILE_PEEK_EMPTY` and
+`emb_profile_recover` as `FINALIZED`; `recoverableSessions` lists such a file as `.finalized` when its
+name is a session-file name.
+
+**Why.** `emb_profile_store_create` opens the file with `O_CREAT | O_TRUNC` and sizes it with `ftruncate`
+before it maps the footer and writes the identity, and no reordering closes that window. Such a file
+used to peek as `NOT_OURS`, so `recoverableSessions` skipped it and `delete` could not reach it: it stayed
+on disk forever. It is sparse, so the cost was inodes rather than space, but nothing ever reclaimed it.
+
+**Alternatives.** Creating under a temporary name and renaming once the identity is written moves the
+orphan to the temporary name, which still needs a sweep. Writing the identity first is impossible without
+a size. Treating every `NOT_OURS` file with a session-file name as deletable would offer a foreign or
+damaged file for deletion; only the all-zero pattern `ftruncate` leaves is accepted, so a wrong non-zero
+magic stays `NOT_OURS`.
+
+**Status.** In effect. Found while planning the stress tests (the kill-and-recover fuzz would have hit
+it). Source: commit "List a session file whose create was interrupted as finalized".
+
 ## 6. Packaging and build
 
 ### PB-1. Two production targets: a C sampler and a Swift engine

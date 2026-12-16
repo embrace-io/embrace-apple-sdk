@@ -121,12 +121,50 @@
         func test_recover_notOurFile_returnsNotOurs() throws {
             let path = tempPath()
             defer { try? FileManager.default.removeItem(atPath: path) }
-            // A file big enough to pass the size check, but with no valid magic at EOF.
-            try Data(count: 64 * 1024).write(to: URL(fileURLWithPath: path))
+            // A file big enough to pass the size check, but with no valid magic at EOF. Non-zero bytes:
+            // an all-zero identity is an interrupted create (below), not a foreign file.
+            try Data(repeating: 0xAB, count: 64 * 1024).write(to: URL(fileURLWithPath: path))
 
             let (status, recs) = recoverAll(path)
             XCTAssertEqual(status, EMB_PROFILE_RECOVER_NOT_OURS)
             XCTAssertEqual(recs.count, 0)
+        }
+
+        /// A create killed after ftruncate but before it wrote the magic leaves a zero-filled file. It
+        /// holds nothing, so recovery reports it finalized and peek reports it empty, which lets the
+        /// engine list it for deletion instead of skipping it forever.
+        func test_interruptedCreate_zeroFilledFile_peeksEmptyAndRecoversFinalized() throws {
+            let path = tempPath()
+            defer { try? FileManager.default.removeItem(atPath: path) }
+            try Data(count: 64 * 1024).write(to: URL(fileURLWithPath: path))
+
+            XCTAssertEqual(emb_profile_peek(path), EMB_PROFILE_PEEK_EMPTY)
+            let (status, recs) = recoverAll(path)
+            XCTAssertEqual(status, EMB_PROFILE_RECOVER_FINALIZED)
+            XCTAssertEqual(recs.count, 0)
+        }
+
+        /// A create killed between open and ftruncate leaves an empty file: also empty and finalized.
+        func test_interruptedCreate_emptyFile_peeksEmptyAndRecoversFinalized() throws {
+            let path = tempPath()
+            defer { try? FileManager.default.removeItem(atPath: path) }
+            XCTAssertTrue(FileManager.default.createFile(atPath: path, contents: Data()))
+
+            XCTAssertEqual(emb_profile_peek(path), EMB_PROFILE_PEEK_EMPTY)
+            let (status, recs) = recoverAll(path)
+            XCTAssertEqual(status, EMB_PROFILE_RECOVER_FINALIZED)
+            XCTAssertEqual(recs.count, 0)
+        }
+
+        /// Only the whole identity being zero counts: a zero magic with a non-zero version is foreign.
+        func test_peek_zeroMagicNonZeroVersion_isNotOurs() throws {
+            let path = tempPath()
+            defer { try? FileManager.default.removeItem(atPath: path) }
+            var bytes = Data(count: 64 * 1024)
+            bytes.replaceSubrange((bytes.count - 8)..<bytes.count, with: leBytes(UInt64(1)))
+            try bytes.write(to: URL(fileURLWithPath: path))
+
+            XCTAssertEqual(emb_profile_peek(path), EMB_PROFILE_PEEK_NOT_OURS)
         }
 
         func test_recover_missingFile_returnsIOError() {
@@ -172,7 +210,7 @@
         func test_peek_notOurFile_returnsNotOurs() throws {
             let path = tempPath()
             defer { try? FileManager.default.removeItem(atPath: path) }
-            try Data(count: 64 * 1024).write(to: URL(fileURLWithPath: path))
+            try Data(repeating: 0xAB, count: 64 * 1024).write(to: URL(fileURLWithPath: path))
 
             XCTAssertEqual(emb_profile_peek(path), EMB_PROFILE_PEEK_NOT_OURS)
         }

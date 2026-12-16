@@ -343,6 +343,14 @@ static bool pread_exact(int fd, void *buf, size_t n, off_t off)
     return true;
 }
 
+/// True when the identity is all zero bytes: what ftruncate leaves before emb_profile_store_create writes
+/// the magic. A real file always has the magic; a foreign file is vanishingly unlikely to end in 16
+/// zero bytes AND carry a session-file name, which the caller also checks.
+static bool ident_is_zero(const emb_profile_ident_t *ident)
+{
+    return ident->magic == 0 && ident->format_version == 0;
+}
+
 emb_profile_recover_status_t emb_profile_recover(const char *path,
                                                  emb_profile_record_cb emit,
                                                  void *ctx,
@@ -369,6 +377,8 @@ emb_profile_recover_status_t emb_profile_recover(const char *path,
     if (fstat(fd, &st) != 0) { *errno_out = errno; status = EMB_PROFILE_RECOVER_IO_ERROR; goto done; }
     if (!S_ISREG(st.st_mode)) { status = EMB_PROFILE_RECOVER_NOT_OURS; goto done; }  // dirs/devices/etc.
     const off_t file_size = st.st_size;
+    // An interrupted create (see emb_profile_peek): nothing was ever written, so nothing to recover.
+    if (file_size == 0) { status = EMB_PROFILE_RECOVER_FINALIZED; goto done; }
     if (file_size < (off_t)(sizeof(emb_profile_ident_t) + sizeof(emb_profile_trailer_v1_t))) {
         goto done;  // too small to be valid → CORRUPT
     }
@@ -378,6 +388,7 @@ emb_profile_recover_status_t emb_profile_recover(const char *path,
     if (!pread_exact(fd, &ident, sizeof(ident), file_size - (off_t)sizeof(ident))) {
         *errno_out = errno; status = EMB_PROFILE_RECOVER_IO_ERROR; goto done;
     }
+    if (ident_is_zero(&ident)) { status = EMB_PROFILE_RECOVER_FINALIZED; goto done; }  // interrupted create
     if (ident.magic != EMB_PROFILE_FILE_MAGIC) { status = EMB_PROFILE_RECOVER_NOT_OURS; goto done; }
     if (ident.format_version == EMB_PROFILE_FORMAT_INVALID) { status = EMB_PROFILE_RECOVER_FINALIZED; goto done; }
     if (ident.format_version != EMB_PROFILE_FORMAT_VER) { status = EMB_PROFILE_RECOVER_UNSUPPORTED; goto done; }
@@ -512,10 +523,16 @@ emb_profile_peek_status_t emb_profile_peek(const char *path)
     emb_profile_ident_t ident;
     if (fstat(fd, &st) != 0) {
         result = EMB_PROFILE_PEEK_INDETERMINATE;                       // couldn't stat
-    } else if (!S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(ident)) {
-        result = EMB_PROFILE_PEEK_NOT_OURS;                           // not a regular file / too small
+    } else if (!S_ISREG(st.st_mode)) {
+        result = EMB_PROFILE_PEEK_NOT_OURS;                           // not a regular file
+    } else if (st.st_size == 0) {
+        result = EMB_PROFILE_PEEK_EMPTY;                              // create killed before ftruncate
+    } else if (st.st_size < (off_t)sizeof(ident)) {
+        result = EMB_PROFILE_PEEK_NOT_OURS;                           // too small; create never makes this
     } else if (!pread_exact(fd, &ident, sizeof(ident), st.st_size - (off_t)sizeof(ident))) {
         result = EMB_PROFILE_PEEK_INDETERMINATE;                       // couldn't read the identity
+    } else if (ident_is_zero(&ident)) {
+        result = EMB_PROFILE_PEEK_EMPTY;                              // create killed before the magic
     } else if (ident.magic != EMB_PROFILE_FILE_MAGIC) {
         result = EMB_PROFILE_PEEK_NOT_OURS;                           // read it — magic mismatch
     } else {

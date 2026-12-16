@@ -113,7 +113,8 @@ void emb_profile_store_destroy(emb_profile_store_t *store);
 /// Outcome of attempting to recover a previous session's file.
 typedef enum {
     EMB_PROFILE_RECOVER_OK = 0,        // parsed; `emit` was invoked once per recovered record
-    EMB_PROFILE_RECOVER_FINALIZED,     // cleanly finalized (format_version 0) — nothing to recover
+    EMB_PROFILE_RECOVER_FINALIZED,     // cleanly finalized (format_version 0), or an interrupted create
+                                       // (empty, or an all-zero identity) — nothing to recover
     EMB_PROFILE_RECOVER_NOT_OURS,      // magic mismatch — not one of our files
     EMB_PROFILE_RECOVER_UNSUPPORTED,   // format_version this build doesn't understand, or a file written
                                        // under another page size or pointer size; keep it
@@ -166,6 +167,9 @@ typedef enum {
     EMB_PROFILE_PEEK_NOT_OURS,         // a readable regular file whose magic doesn't match — not ours
     EMB_PROFILE_PEEK_INDETERMINATE,    // couldn't open/stat/read (e.g. locked under data protection at
                                        // launch, or a transient I/O error) — may be ours; retry later
+    EMB_PROFILE_PEEK_EMPTY,            // a regular file that is empty or whose identity is all zero bytes:
+                                       // a create killed before it wrote the magic. Nothing to recover;
+                                       // the caller decides by name whether it is ours to delete
 } emb_profile_peek_status_t;
 
 /// Cheaply classify a candidate file by reading ONLY the 16-byte frozen identity at EOF (open +
@@ -175,6 +179,10 @@ typedef enum {
 /// A file that can't be opened/stat'd/read returns INDETERMINATE (not NOT_OURS): it may be one of ours
 /// that is temporarily unreadable (e.g. still locked under data protection at launch), so the caller
 /// should retry it on a later launch rather than discard it. Retries EINTR internally.
+///
+/// `emb_profile_store_create` sizes the file before it writes the identity, so a process killed in
+/// between leaves an empty or zero-filled file with no magic. That returns EMPTY, not NOT_OURS, so the
+/// caller can recognise its own leftover by name and delete it instead of skipping it forever.
 emb_profile_peek_status_t emb_profile_peek(const char *path);
 
 #ifdef __cplusplus

@@ -20,7 +20,8 @@ public struct RecoverableSession: Hashable, Sendable {
         case recoverable
         /// Nothing to recover, safe to delete. Reached by ``ProfilingEngine/finalizeStorage()``, which writes
         /// the 0 version marker. The marker records that the host finalized the session, not that the
-        /// process shut down normally.
+        /// process shut down normally. A file-backed `start` killed before it wrote the file's identity
+        /// also lists as finalized: the file holds no samples.
         case finalized
     }
 
@@ -81,7 +82,8 @@ public enum SessionRecoveryResult: Equatable, Sendable {
     /// means damage inside the committed data, such as power loss with the control page written back
     /// ahead of the data pages, or corruption.
     case recovered(ProfilingResult, isComplete: Bool)
-    /// The file was cleanly finalized — nothing to recover.
+    /// The file was cleanly finalized, or is left from a `start` killed before it wrote the file's
+    /// identity — nothing to recover.
     case finalized
     /// The file could not be parsed. Carries a typed ``RecoveryFailure`` so callers can act on the cause.
     case unreadable(RecoveryFailure)
@@ -200,6 +202,11 @@ extension ProfilingEngine {
                 switch peek {
                 case EMB_PROFILE_PEEK_RECOVERABLE: status = .recoverable
                 case EMB_PROFILE_PEEK_FINALIZED: status = .finalized
+                case EMB_PROFILE_PEEK_EMPTY:
+                    // A file-backed start killed between creating the file and writing its identity.
+                    // The name above is a session-file name, so it is ours, and it holds no samples:
+                    // list it as finalized so the host deletes it, rather than skip it forever.
+                    status = .finalized
                 case EMB_PROFILE_PEEK_INDETERMINATE:
                     // Couldn't read the file this launch (e.g. still locked under data protection at
                     // boot, or a transient I/O error). It may be one of ours and recoverable — we just
