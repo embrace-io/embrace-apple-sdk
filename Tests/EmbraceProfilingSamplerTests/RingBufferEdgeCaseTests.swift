@@ -1146,7 +1146,7 @@
 
         // MARK: - Corruption guards
 
-        func test_readRange_corruptedPositions_totalDataExceedsCapacity_returnsEmpty() {
+        func test_readRange_corruptedPositions_totalDataExceedsCapacity_returnsCorrupt() {
             let buf = emb_ring_buffer_create(1024 * 1024, nil)!
             defer { emb_ring_buffer_destroy(buf) }
 
@@ -1158,8 +1158,9 @@
             XCTAssertEqual(records.count, 1, "Precondition: data should be readable")
 
             // Corrupt the buffer by directly setting write_pos far ahead of oldest_pos,
-            // so that write_pos - oldest_pos > capacity. The read path should detect
-            // this and return empty rather than reading garbage.
+            // so that write_pos - oldest_pos > capacity. The reader loads write_pos before
+            // oldest_pos, so a healthy buffer never shows such a span; the read path must
+            // report CORRUPT and return nothing rather than read garbage.
             //
             // write_pos is the first field (offset 0) of the control block.
             let capacity = buf.pointee.capacity
@@ -1167,9 +1168,43 @@
             UnsafeMutableRawPointer(buf.pointee.control).storeBytes(
                 of: corruptWritePos, toByteOffset: 0, as: UInt64.self)
 
-            let corruptRecords = testReadRange(buf, 0, UINT64_MAX)
-            XCTAssertEqual(corruptRecords.count, 0,
-                "read_range should return empty when total_data > capacity (corruption guard)")
+            let output = UnsafeMutablePointer<UInt8>.allocate(capacity: capacity)
+            defer { output.deallocate() }
+            let result = emb_ring_buffer_read_range(buf, 0, UINT64_MAX, output, capacity)
+            XCTAssertEqual(result.status, EMB_RING_READ_CORRUPT,
+                "read_range should report CORRUPT when total_data > capacity (corruption guard)")
+            XCTAssertEqual(result.record_count, 0)
+            XCTAssertFalse(result.stopped_early)
+        }
+
+        /// A header the reader cannot trust (odd seq) ends the range: the records before it are
+        /// returned with status OK, and stopped_early says the range held more.
+        func test_readRange_oddSeqMidRange_returnsPrefixAndStoppedEarly() {
+            let buf = emb_ring_buffer_create(1024 * 1024, nil)!
+            defer { emb_ring_buffer_destroy(buf) }
+
+            let f: [UInt] = [0xCAFE]
+            for i in 1...3 { ringWrite(buf, UInt64(i) * 1_000, f, 1) }
+
+            // Mark the second record (it starts one 1-frame record in) as mid-write.
+            let capacity = buf.pointee.capacity
+            let data = buf.pointee.data!
+            let secondHeader = UnsafeMutableRawPointer(data + Self.recordSize(1))
+            let seq = secondHeader.load(as: UInt32.self)
+            secondHeader.storeBytes(of: seq | 1, as: UInt32.self)
+
+            let output = UnsafeMutablePointer<UInt8>.allocate(capacity: capacity)
+            defer { output.deallocate() }
+            let result = emb_ring_buffer_read_range(buf, 0, UINT64_MAX, output, capacity)
+            XCTAssertEqual(result.status, EMB_RING_READ_OK)
+            XCTAssertEqual(result.record_count, 1, "only the record before the odd seq is returned")
+            XCTAssertTrue(result.stopped_early)
+
+            // A full, healthy read does not set the flag.
+            secondHeader.storeBytes(of: seq, as: UInt32.self)
+            let healthy = emb_ring_buffer_read_range(buf, 0, UINT64_MAX, output, capacity)
+            XCTAssertEqual(healthy.record_count, 3)
+            XCTAssertFalse(healthy.stopped_early)
         }
     }
 

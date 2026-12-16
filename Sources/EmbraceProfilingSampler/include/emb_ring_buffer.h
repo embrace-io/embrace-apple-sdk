@@ -51,6 +51,8 @@ typedef enum {
     EMB_RING_READ_RESETTING = 2,
     EMB_RING_READ_EMPTY     = 3,
     EMB_RING_READ_TRUNCATED = 4,
+    EMB_RING_READ_CORRUPT   = 5, // The control block's positions are inconsistent
+                                 // (write_pos - oldest_pos > capacity). Nothing is returned.
 } emb_ring_read_status_t;
 
 #ifdef __cplusplus
@@ -158,6 +160,12 @@ typedef struct {
     size_t record_count;           // Number of matching records written to the output buffer.
     size_t total_bytes;            // Total size in bytes of the matching record set.
     emb_ring_read_status_t status; // Status code describing the outcome.
+    bool stopped_early;            // True if the read returned fewer records than the range held for a
+                                   // reason other than a small output buffer (that is TRUNCATED): it met
+                                   // a header it could not trust (odd seq, or a size that overruns the
+                                   // committed data), or the writer evicted the whole range mid-read.
+                                   // The records returned are valid. Always false unless status is OK
+                                   // or TRUNCATED.
 } emb_ring_read_result_t;
 
 /// Create a ring buffer.
@@ -267,6 +275,9 @@ emb_ring_write_status_t emb_ring_buffer_write(emb_ring_buffer_t *buf,
 ///
 /// Returns empty immediately if the buffer is currently being reset.
 ///
+/// A read can return fewer records than the range held without the output being too
+/// small: `result.stopped_early` says so (see emb_ring_read_result_t).
+///
 /// This function is async-safe.
 ///
 /// @param buf The ring buffer.
@@ -275,8 +286,9 @@ emb_ring_write_status_t emb_ring_buffer_write(emb_ring_buffer_t *buf,
 /// @param output Caller-provided output buffer.
 /// @param output_size Size of the output buffer in bytes.
 /// @return Result containing count, total bytes written, and a status code.
-///         record_count=0 if empty, out of range, buf is NULL, output is NULL, or
-///         a reset is in progress. Check result.status for the specific reason.
+///         record_count=0 if empty, out of range, buf is NULL, output is NULL,
+///         a reset is in progress, or the positions are corrupt
+///         (EMB_RING_READ_CORRUPT). Check result.status for the specific reason.
 emb_ring_read_result_t emb_ring_buffer_read_range(emb_ring_buffer_t *buf,
                                                    uint64_t start_ns,
                                                    uint64_t end_ns,

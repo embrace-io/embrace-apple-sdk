@@ -204,7 +204,9 @@ size check catches any bad header. Earlier the code silently evicted everything 
 
 **Decision.** `emb_ring_buffer_create` takes a nullable `kern_return_t *kr_out`. Writes return
 `emb_ring_write_status_t` (`OK`, `BAD_ARGS`, `RECORD_TOO_LARGE`, `CORRUPTION_DETECTED`). Reads set
-`emb_ring_read_status_t` on the result (`OK`, `BAD_ARGS`, `RESETTING`, `EMPTY`, `TRUNCATED`).
+`emb_ring_read_status_t` on the result (`OK`, `BAD_ARGS`, `RESETTING`, `EMPTY`, `TRUNCATED`,
+`CORRUPT`), and the result's `stopped_early` says a read returned fewer records than the range held
+because it met an untrustworthy header or the writer evicted the range mid-read.
 
 **Why.** A bare `NULL` or `false` hides whether the cause was a Mach failure, a bad argument or a
 reset in progress; callers can now log or count them.

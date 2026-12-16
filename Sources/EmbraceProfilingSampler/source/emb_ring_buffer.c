@@ -415,20 +415,31 @@ emb_ring_read_result_t emb_ring_buffer_read_range(emb_ring_buffer_t *buf,
         return result;
     }
 
-    // Snapshot the occupied region boundaries.
-    uint64_t oldest_pos = atomic_load_explicit(&buf->control->oldest_pos, memory_order_acquire);
+    // Snapshot the occupied region boundaries: write_pos FIRST, then oldest_pos.
+    //
+    // The writer publishes each eviction (oldest_pos) before the write_pos that follows it. Loading
+    // oldest_pos first would let one write land between the two loads, pairing a stale oldest_pos
+    // with a fresh write_pos whose eviction it has not seen: write_pos - oldest_pos then exceeds the
+    // capacity on a perfectly healthy buffer. Loading write_pos first (acquire) synchronizes with the
+    // writer's release store of it, so the evictions that made room for it happen-before our
+    // oldest_pos load, which therefore returns them or something newer. With this order,
+    // write_pos - oldest_pos <= capacity always holds for a healthy buffer, and a larger span is
+    // real corruption of the control block.
     const uint64_t write_pos = atomic_load_explicit(&buf->control->write_pos, memory_order_acquire);
+    uint64_t oldest_pos = atomic_load_explicit(&buf->control->oldest_pos, memory_order_acquire);
 
+    // oldest_pos can pass our write_pos snapshot only if the writer wrapped a whole capacity between
+    // the two loads, so treat that, like a genuinely empty buffer, as nothing to read.
     if (oldest_pos >= write_pos) {
         atomic_fetch_sub_explicit(&buf->active_readers, 1, memory_order_release);
         result.status = EMB_RING_READ_EMPTY;
         return result;
     }
 
-    const size_t total_data = (size_t)(write_pos - oldest_pos);
+    const uint64_t total_data = write_pos - oldest_pos;
     if (total_data > buf->capacity) {
         atomic_fetch_sub_explicit(&buf->active_readers, 1, memory_order_release);
-        result.status = EMB_RING_READ_EMPTY;
+        result.status = EMB_RING_READ_CORRUPT;
         return result;
     }
 
@@ -463,12 +474,21 @@ emb_ring_read_result_t emb_ring_buffer_read_range(emb_ring_buffer_t *buf,
 
     uint64_t scan_pos = oldest_pos;
 
+    // Every exit below that drops records the range still held (an untrustworthy header, or the
+    // writer evicting past our write_pos snapshot) sets result.stopped_early. Reaching write_pos, or
+    // the first record after end_ns, is a normal end.
+
     // Skip records before start_ns.
     while (scan_pos + header_size <= write_pos) {
         // Check if the writer evicted past our position.
         uint64_t current_oldest = atomic_load_explicit(&buf->control->oldest_pos, memory_order_acquire);
         if (current_oldest > scan_pos) {
             scan_pos = current_oldest;
+            if (scan_pos >= write_pos) {
+                // Everything up to our snapshot was evicted mid-scan.
+                result.stopped_early = true;
+                goto done;
+            }
             continue;
         }
 
@@ -480,13 +500,23 @@ emb_ring_read_result_t emb_ring_buffer_read_range(emb_ring_buffer_t *buf,
         current_oldest = atomic_load_explicit(&buf->control->oldest_pos, memory_order_acquire);
         if (current_oldest > scan_pos) {
             scan_pos = current_oldest;
+            if (scan_pos >= write_pos) {
+                result.stopped_early = true;
+                goto done;
+            }
             continue;
         }
 
-        if (hdr.seq & 1) { goto done; }
+        if (hdr.seq & 1) {
+            result.stopped_early = true;
+            goto done;
+        }
         const size_t fc = hdr.frame_count;
         const size_t rsize = record_size(fc);
-        if (rsize > (size_t)(write_pos - scan_pos)) { goto done; }
+        if (rsize > (size_t)(write_pos - scan_pos)) {
+            result.stopped_early = true;
+            goto done;
+        }
 
         if (hdr.timestamp_ns >= start_ns) { break; }
         scan_pos += rsize;
@@ -503,6 +533,10 @@ emb_ring_read_result_t emb_ring_buffer_read_range(emb_ring_buffer_t *buf,
             copy_start = current_oldest;
             scan_pos = current_oldest;
             scan_record_count = 0;
+            if (scan_pos >= write_pos) {
+                result.stopped_early = true;
+                goto done;
+            }
             continue;
         }
 
@@ -514,13 +548,24 @@ emb_ring_read_result_t emb_ring_buffer_read_range(emb_ring_buffer_t *buf,
             copy_start = current_oldest;
             scan_pos = current_oldest;
             scan_record_count = 0;
+            if (scan_pos >= write_pos) {
+                result.stopped_early = true;
+                goto done;
+            }
             continue;
         }
 
-        if (hdr.seq & 1) { break; }
+        // An untrustworthy header ends the range here; the records before it are still returned.
+        if (hdr.seq & 1) {
+            result.stopped_early = true;
+            break;
+        }
         const size_t fc = hdr.frame_count;
         const size_t rsize = record_size(fc);
-        if (rsize > (size_t)(write_pos - scan_pos)) { break; }
+        if (rsize > (size_t)(write_pos - scan_pos)) {
+            result.stopped_early = true;
+            break;
+        }
 
         if (hdr.timestamp_ns > end_ns) { break; }
         scan_pos += rsize;
@@ -537,7 +582,8 @@ emb_ring_read_result_t emb_ring_buffer_read_range(emb_ring_buffer_t *buf,
     // Phase 2: Targeted copy of just the matching range.
     // ========================================================================
 
-    size_t copy_size = (size_t)(copy_end - copy_start);
+    const size_t range_size = (size_t)(copy_end - copy_start);
+    size_t copy_size = range_size;
     if (copy_size > output_size) {
         copy_size = output_size;
     }
@@ -559,7 +605,7 @@ emb_ring_read_result_t emb_ring_buffer_read_range(emb_ring_buffer_t *buf,
     // Fast path: no eviction reached our copy range, so all records intact.
     if (post_oldest <= copy_start) {
         result.records_offset = 0;
-        if (copy_size < (size_t)(copy_end - copy_start)) {
+        if (copy_size < range_size) {
             // Output was truncated. Recount records that actually fit.
             size_t local_offset = 0;
             size_t fitted_count = 0;
@@ -586,20 +632,30 @@ emb_ring_read_result_t emb_ring_buffer_read_range(emb_ring_buffer_t *buf,
     // and count the remaining records.
     size_t evicted = (size_t)(post_oldest - copy_start);
     if (evicted >= copy_size) {
+        // Everything we copied was evicted during the copy.
+        result.stopped_early = true;
         goto done;
     }
 
     {
+        // A small output buffer cut the copy short: what fits is returned, as TRUNCATED.
+        const bool output_truncated = copy_size < range_size;
         size_t local_offset = evicted;
         size_t record_count = 0;
 
         while (local_offset + header_size <= copy_size) {
             const emb_ring_record_header_t *hdr =
                 (const emb_ring_record_header_t *)(output + local_offset);
-            if (hdr->seq & 1) { break; }
+            if (hdr->seq & 1) {
+                result.stopped_early = true;
+                break;
+            }
             const size_t fc = hdr->frame_count;
             const size_t rsize = record_size(fc);
-            if (rsize > copy_size - local_offset) { break; }
+            if (rsize > copy_size - local_offset) {
+                if (!output_truncated) { result.stopped_early = true; }
+                break;
+            }
             if (hdr->timestamp_ns > end_ns) { break; }
             record_count++;
             local_offset += rsize;
@@ -608,6 +664,7 @@ emb_ring_read_result_t emb_ring_buffer_read_range(emb_ring_buffer_t *buf,
         result.records_offset = evicted;
         result.record_count = record_count;
         result.total_bytes = local_offset - evicted;
+        if (output_truncated) { result.status = EMB_RING_READ_TRUNCATED; }
     }
 
 done:
