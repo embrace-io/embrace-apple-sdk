@@ -38,11 +38,6 @@
         /// How long a window that must see no new sample lasts: four sampling intervals of ``fastConfig``.
         private static let quietWindow: TimeInterval = 0.2
 
-        /// How long to let a sample that raced `pause()` land before taking a baseline: the worker
-        /// checks the pause flag once per tick, so at most one sample can follow the call, within one
-        /// sampling interval.
-        private static let pauseSettleWindow: TimeInterval = 0.1
-
         /// Configuration used throughout: 50ms cadence with 5ms drift floor.
         /// Fast enough for tests to observe sample growth in a few hundred ms,
         /// slow enough that pause observation latency (one cycle) is measurable.
@@ -65,6 +60,28 @@
             case .success(let pr, _): return pr.samples.count
             default: return -1
             }
+        }
+
+        /// After `pause()`, the sample count once it has stopped moving: two reads two sampling intervals
+        /// apart agree. The worker checks the pause flag once per tick, so a sample that raced `pause()`
+        /// lands within one interval; a fixed settle window would assume the worker was scheduled in
+        /// time, this waits until it provably was. Returns nil if the count never settled (or a read
+        /// was busy) within `timeout`.
+        private func settledSampleCount(timeout: TimeInterval = 5) -> Int? {
+            var previous = currentSampleCount()
+            var settled: Int?
+            _ = waitUntil(timeout: timeout) {
+                // timed-wait: two sampling intervals between reads; the loop ends once two reads agree.
+                Thread.sleep(forTimeInterval: 0.1)
+                let now = currentSampleCount()
+                defer { previous = now }
+                if now >= 0 && now == previous {
+                    settled = now
+                    return true
+                }
+                return false
+            }
+            return settled
         }
 
         override func setUp() {
@@ -155,9 +172,9 @@
             XCTAssertTrue(waitForSamples(atLeast: 2))
             XCTAssertTrue(engine.pause())
 
-            // timed-wait: lets a sample that raced pause() land before the baseline is taken.
-            Thread.sleep(forTimeInterval: Self.pauseSettleWindow)
-            let baseline = currentSampleCount()
+            guard let baseline = settledSampleCount() else {
+                return XCTFail("the sample count never settled after pause()")
+            }
             XCTAssertGreaterThan(baseline, 0,
                 "Expected samples to have accumulated before pause")
 
@@ -228,17 +245,17 @@
 
             XCTAssertTrue(waitUntil { engine.state == .running(paused: true) })
             XCTAssertFalse(engine.isCapturing)
-            // timed-wait: lets the one sample that can race pause() land before it is counted.
-            Thread.sleep(forTimeInterval: Self.pauseSettleWindow)
 
             // The worker samples immediately on reaching RUNNING (the cadence sleep is at the
             // end of its loop), so it can win the race against this pause() and land exactly
             // one sample. That is inherent to starting unpaused and is not what this test
             // pins down — `paused: true` is the race-free way to begin at zero, covered
             // by test_resume_immediatelyAfterStartPaused_takesEffect. What must hold here is
-            // that pause() is honoured rather than lost: at a 50ms cadence the 0.25s above
-            // would have produced several samples if it were.
-            let afterPause = currentSampleCount()
+            // that pause() is honoured rather than lost: at a 50ms cadence the quiet window below
+            // would produce several samples if it were.
+            guard let afterPause = settledSampleCount() else {
+                return XCTFail("the sample count never settled after pause()")
+            }
             XCTAssertLessThanOrEqual(afterPause, 1,
                 "at most the single immediate sample may precede pause()")
 
@@ -314,10 +331,9 @@
             // Pause first, then settle and snapshot the count: this avoids a
             // race where a sample lands between a pre-pause read and pause().
             XCTAssertTrue(engine.pause())
-            // timed-wait: lets a sample that raced pause() land before the baseline is taken.
-            Thread.sleep(forTimeInterval: Self.pauseSettleWindow)
-
-            let baseline = currentSampleCount()
+            guard let baseline = settledSampleCount() else {
+                return XCTFail("the sample count never settled after pause()")
+            }
             XCTAssertGreaterThan(baseline, 0,
                 "Expected samples to have accumulated before pause")
 

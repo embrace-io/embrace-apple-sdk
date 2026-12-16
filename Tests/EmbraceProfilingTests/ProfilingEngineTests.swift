@@ -314,6 +314,7 @@
 
             XCTAssertEqual(profilingResult.samples.count, 3,
                 "Should return samples with timestamps 200, 300, 400")
+            guard profilingResult.samples.count == 3 else { return }  // the count assertion above has failed
             XCTAssertEqual(profilingResult.samples[0].timestamp, 200)
             XCTAssertEqual(profilingResult.samples[1].timestamp, 300)
             XCTAssertEqual(profilingResult.samples[2].timestamp, 400)
@@ -343,6 +344,7 @@
             }
 
             XCTAssertEqual(pr.samples.count, 3)
+            guard pr.samples.count == 3 else { return }  // the count assertion above has failed
             XCTAssertEqual(Array(pr.samples[0].frames), framesA)
             XCTAssertEqual(Array(pr.samples[1].frames), framesB)
             XCTAssertEqual(Array(pr.samples[2].frames), framesC)
@@ -372,7 +374,7 @@
                 "Expected at least the 3 samples seen while running, got \(pr.samples.count)")
 
             // Verify timestamps are strictly increasing.
-            for i in 1..<pr.samples.count {
+            for i in pr.samples.indices.dropFirst() {  // empty-safe, unlike 1..<count
                 XCTAssertGreaterThan(pr.samples[i].timestamp, pr.samples[i - 1].timestamp)
             }
 
@@ -478,7 +480,7 @@
                 "Should capture samples while still running")
 
             // Timestamps should be in order.
-            for i in 1..<pr.samples.count {
+            for i in pr.samples.indices.dropFirst() {  // empty-safe, unlike 1..<count
                 XCTAssertGreaterThan(
                     pr.samples[i].timestamp,
                     pr.samples[i - 1].timestamp)
@@ -619,11 +621,12 @@
             XCTAssertGreaterThan(pr.samples.count, 0, "Should have surviving samples")
             XCTAssertLessThan(pr.samples.count, totalWrites,
                 "Some samples should have been evicted")
-            XCTAssertGreaterThan(pr.samples[0].timestamp, 1000,
+            let earliest = try XCTUnwrap(pr.samples.first)
+            XCTAssertGreaterThan(earliest.timestamp, 1000,
                 "Earliest samples should have been evicted")
 
             // All surviving samples should be ordered and have intact frames.
-            for i in 1..<pr.samples.count {
+            for i in pr.samples.indices.dropFirst() {
                 XCTAssertGreaterThan(pr.samples[i].timestamp,
                     pr.samples[i - 1].timestamp)
             }
@@ -755,26 +758,24 @@
 
         // MARK: Empty Retrieve After Start
 
-        func test_retrieveSamples_immediatelyAfterStart_returnsEmptySuccess() throws {
-            // Start the engine but retrieve before any samples can accumulate.
-            // This is the "startup profiling" pattern: start early, retrieve later.
+        func test_retrieveSamples_afterStartPaused_returnsEmptySuccess() throws {
+            // The "startup profiling" pattern: start early, retrieve later. Started paused, the worker
+            // writes nothing, so the retrieve is deterministically empty (an unpaused worker samples
+            // as soon as it is running, so emptiness could not be asserted without a race).
             let config = try ProfilingConfiguration(
                 samplingIntervalMs: 1000, minSamplingIntervalMs: 100)
-            XCTAssertEqual(engine.start(configuration: config), .started)
+            XCTAssertEqual(engine.start(configuration: config, paused: true), .started)
 
-            // Retrieve immediately. No time for samples to be written.
             let result = engine.retrieveSamples(from: 0, through: UInt64.max)
-            switch result {
-            case .success(let pr, _):
-                // Empty or very few samples is acceptable; the key assertion
-                // is that we get .success, not .notStarted or .busy.
-                _ = pr
-            default:
-                XCTFail("Expected .success (possibly empty), got \(result)")
+            guard case .success(let pr, _) = result else {
+                XCTFail("Expected .success (empty), got \(result)")
+                return
             }
+            XCTAssertEqual(pr.samples.count, 0,
+                "A session started paused has written no samples")
 
             engine.stop()
-            XCTAssertTrue(waitForCapturing(false))
+            XCTAssertTrue(waitForFullStop())
         }
 
         // MARK: Inverted Time Range
@@ -809,7 +810,9 @@
             XCTAssertTrue(waitForSamples(atLeast: 2))
 
             engine.stop()
-            XCTAssertTrue(waitForCapturing(false))
+            // The worker may land one more sample before it exits; the two retrieves below must come
+            // after it has, so wait for it to be gone and not just for capturing to read false.
+            XCTAssertTrue(engine.waitUntilInactive(timeout: 5))
 
             // First retrieval after stop.
             let result1 = engine.retrieveSamples(from: 0, through: UInt64.max)
@@ -935,35 +938,44 @@
 
         // MARK: Stop During Retrieve
 
-        func test_stop_duringRetrieve_noCorruption() {
-            XCTAssertTrue(engine.allocateBufferForTesting())
-
-            // Write many samples to make retrieval non-trivial.
-            for ts: UInt64 in stride(from: 100, through: 10000, by: 100) {
-                XCTAssertTrue(engine.writeSampleForTesting(
-                    timestamp: ts, frames: Array(repeating: UInt(ts), count: 10)))
-            }
+        func test_stop_duringRetrieve_noCorruption() throws {
+            // A running sampler with samples in its ring, so stop() has a live worker to stop while
+            // retrieves read the ring it is writing.
+            let config = try ProfilingConfiguration(
+                samplingIntervalMs: 50, minSamplingIntervalMs: 10)
+            XCTAssertEqual(engine.start(configuration: config), .started)
+            XCTAssertTrue(waitForSamples(atLeast: 3))
 
             let group = DispatchGroup()
-            var retrieveResult: ProfilingEngine.RetrieveResult?
+            let lock = NSLock()
+            var results: [ProfilingEngine.RetrieveResult] = []
 
-            // Retrieve on a background thread.
+            // Retrieve repeatedly on a background thread (a bounded number of times) while the main
+            // thread stops the sampler. stop() doesn't acquire the gate, so this exercises the
+            // interaction between the non-gated stop and gated retrieve.
             group.enter()
             DispatchQueue.global().async {
-                retrieveResult = self.engine.retrieveSamples(
-                    from: 0, through: UInt64.max)
+                for _ in 0..<50 {
+                    let result = self.engine.retrieveSamples(from: 0, through: UInt64.max)
+                    lock.lock()
+                    results.append(result)
+                    lock.unlock()
+                }
                 group.leave()
             }
 
-            // Immediately call stop() from the main thread.
-            // stop() doesn't acquire the gate, so this exercises the
-            // interaction between the non-gated stop and gated retrieve.
             engine.stop()
 
-            group.wait()
+            XCTAssertEqual(group.wait(timeout: .now() + 30), .success, "retrieves must finish")
+            XCTAssertTrue(engine.waitUntilInactive(timeout: 5))
 
-            // Retrieve should still return valid data (not crash or corrupt).
-            if let result = retrieveResult {
+            lock.lock()
+            let collected = results
+            lock.unlock()
+            XCTAssertEqual(collected.count, 50)
+
+            // Every retrieve returned valid data (or was told to retry); none crashed or corrupted.
+            for result in collected {
                 switch result {
                 case .success(let pr, _):
                     // If we got data, timestamps must be ordered.
@@ -974,17 +986,23 @@
                                 pr.samples[i - 1].timestamp)
                         }
                     }
-                case .busy, .notStarted:
+                case .busy:
                     break  // Acceptable under contention.
                 default:
                     XCTFail("Unexpected retrieve result: \(result)")
                 }
             }
+
+            // The samples captured before stop() are still all there once the worker has exited.
+            guard case .success(let final, _) = engine.retrieveSamples(from: 0, through: UInt64.max) else {
+                return XCTFail("Expected .success after stop")
+            }
+            XCTAssertGreaterThanOrEqual(final.samples.count, 3)
         }
 
         // MARK: Zero-Frame Sample Frames
 
-        func test_sampleFrames_zeroFrameSample_isEmpty() {
+        func test_sampleFrames_zeroFrameSample_isEmpty() throws {
             XCTAssertTrue(engine.allocateBufferForTesting())
 
             // Write a sample by constructing a zero-frame record.
@@ -1000,7 +1018,7 @@
             }
 
             XCTAssertEqual(pr.samples.count, 1)
-            let frames = pr.samples[0].frames
+            let frames = try XCTUnwrap(pr.samples.first).frames
             XCTAssertTrue(frames.isEmpty,
                 "a zero-frame sample's frames should be empty")
         }

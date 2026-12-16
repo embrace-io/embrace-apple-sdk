@@ -167,7 +167,7 @@
             XCTAssertNotEqual(errno, 0)
         }
 
-        func test_recoverableSessions_skipsFinalizedForRecovery() {
+        func test_recoverableSessions_listsFinalizedFileAsFinalized() {
             // A finalized (cleanly-stopped) file: listed with .finalized status, recover → .finalized.
             let path = self.path(of: sessionID(0xCD))
             var err: Int32 = 0

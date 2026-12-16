@@ -72,6 +72,7 @@
             let deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 5_000_000_000
             while emb_sampler_is_active() {
                 if clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadline { break }
+                // timed-wait: the poll interval; the loop ends as soon as the sampler is inactive.
                 usleep(1000)
             }
 
