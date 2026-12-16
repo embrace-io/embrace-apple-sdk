@@ -282,8 +282,10 @@ void emb_profile_store_flush(emb_profile_store_t *store)
     // ordering or completion guarantee, least of all across two separate calls — so it can't enforce
     // "data durable before footer durable" regardless of which we issue first. Correctness doesn't need
     // it to: recovery tolerates a footer that's ahead of its data. If the footer commits a record whose
-    // data page never reached disk, that page is still ftruncate zero-fill, so the record walk sees
-    // frame_count == 0 and stops cleanly at the torn tail (see emb_profile_recover).
+    // data page never reached disk, then before the ring first wraps that page is still ftruncate
+    // zero-fill, so the record walk sees frame_count == 0 and stops cleanly at the torn tail. After a
+    // wrap the page holds the previous lap's bytes instead; the walk stops there when a timestamp runs
+    // backwards (see emb_profile_recover).
     msync(store->base, store->data_capacity, MS_ASYNC);
     msync(store->footer, store->footer_bytes, MS_ASYNC);  // exact mapped footer base (no guard-size coupling)
 }
@@ -392,6 +394,13 @@ emb_profile_recover_status_t emb_profile_recover(const char *path,
     }
     const size_t data_capacity = (size_t)tr.data_capacity;
 
+    // --- descriptor (start of the metadata page, one page into the footer): created_uptime_ns ---
+    // In bounds: the trailer check above guarantees footer_bytes >= 2 pages after data_capacity.
+    emb_profile_descriptor_t desc;
+    if (!pread_exact(fd, &desc, sizeof(desc), (off_t)data_capacity + (off_t)tr.page_size)) {
+        *errno_out = errno; status = EMB_PROFILE_RECOVER_IO_ERROR; goto done;
+    }
+
     // --- control block (trusted but validated; option B): write_pos@0, oldest_pos@8 ---
     uint64_t write_pos = 0, oldest_pos = 0;
     if (!pread_exact(fd, &write_pos, sizeof(write_pos), (off_t)data_capacity) ||
@@ -433,8 +442,16 @@ emb_profile_recover_status_t emb_profile_recover(const char *path,
     // reaching the bottom with EMB_PROFILE_RECOVER_OK is the intended partial-recovery contract (the
     // empty write_pos == oldest_pos case above returns OK with zero records for the same reason);
     // *stopped_early_out tells the caller whether any records were dropped.
+    //
+    // Timestamps must not run backwards. The sole writer of a persisted ring is the sampler, whose
+    // CLOCK_MONOTONIC_RAW timestamps never decrease and are never older than the descriptor's
+    // created_uptime_ns (same clock, read at create). A data page that never reached disk is zero-fill
+    // only until the ring first wraps; after that it holds the previous lap's bytes, which can parse
+    // as plausible records. Their timestamps are older than the record before them, so the walk stops
+    // there. A created_uptime_ns of 0 means none was recorded, and only the order check applies.
     const size_t hdr_size = sizeof(emb_ring_record_header_t);
     uint64_t pos = oldest_pos;
+    uint64_t min_timestamp_ns = desc.created_uptime_ns;
     while (write_pos - pos >= hdr_size) {
         const emb_ring_record_header_t *h =
             (const emb_ring_record_header_t *)(b + (pos % data_capacity));
@@ -443,10 +460,12 @@ emb_profile_recover_status_t emb_profile_recover(const char *path,
         if (h->frame_count > EMB_MAX_STACK_FRAMES) { break; }  // garbage
         const size_t rsize = hdr_size + (size_t)h->frame_count * sizeof(uintptr_t);
         if (rsize > write_pos - pos) { break; }                // record overruns committed data
+        if (h->timestamp_ns < min_timestamp_ns) { break; }     // time ran backwards: stale lap or garbage
         if (emit != NULL) {
             const uintptr_t *frames = (const uintptr_t *)((const uint8_t *)h + hdr_size);
             emit(ctx, h->timestamp_ns, h->thread_state, h->flags, frames, h->frame_count);
         }
+        min_timestamp_ns = h->timestamp_ns;
         pos += rsize;
     }
 

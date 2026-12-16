@@ -29,8 +29,15 @@
             super.tearDown()
         }
 
+        /// CLOCK_MONOTONIC_RAW now. Recovery stops at a record older than the file's creation time, so a
+        /// record written to a store must carry a timestamp taken after the store was created.
+        private func nowNs() -> UInt64 {
+            clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
+        }
+
         /// Build a "crashed previous session" file directly via the C store API: records written, then
         /// destroyed WITHOUT finalize, so format_version stays 1 (exactly what a crash leaves behind).
+        /// `ts` is an offset from the moment the store was created.
         private func makeCrashedSessionFile(named name: String, frames: [UInt], ts: UInt64, flags: UInt8 = 0) {
             let path = dir.appendingPathComponent(name).path
             var err: Int32 = 0
@@ -38,8 +45,9 @@
                 return XCTFail("store create failed, errno=\(err)")
             }
             let buf = emb_profile_store_buffer(store)
+            let base = nowNs()
             frames.withUnsafeBufferPointer { fb in
-                _ = emb_ring_buffer_write(buf, ts, fb.baseAddress, fb.count, 1 /* running */, flags)
+                _ = emb_ring_buffer_write(buf, base + ts, fb.baseAddress, fb.count, 1 /* running */, flags)
             }
             emb_profile_store_destroy(store)
         }
@@ -65,21 +73,23 @@
 
         /// Two 1-frame records written through the C store API, then destroyed without finalize: rec0 at
         /// data byte 0 and rec1 at byte 24 (a 16-byte header plus one 8-byte frame), seq at offset 0 of each.
-        private func makeTwoRecordCrashedSessionFile(named name: String) -> String {
+        /// Their timestamps are `base + 100` and `base + 200`, with `base` taken after the store's creation.
+        private func makeTwoRecordCrashedSessionFile(named name: String) -> (path: String, base: UInt64) {
             let path = dir.appendingPathComponent(name).path
             var err: Int32 = 0
             guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err, nil) else {
                 XCTFail("store create failed, errno=\(err)")
-                return path
+                return (path, 0)
             }
             let buf = emb_profile_store_buffer(store)
-            for (ts, frame) in [(UInt64(100), UInt(0xAB)), (UInt64(200), UInt(0xCD))] {
+            let base = nowNs()
+            for (ts, frame) in [(base + 100, UInt(0xAB)), (base + 200, UInt(0xCD))] {
                 [frame].withUnsafeBufferPointer { fb in
                     _ = emb_ring_buffer_write(buf, ts, fb.baseAddress, fb.count, 1 /* running */, 0)
                 }
             }
             emb_profile_store_destroy(store)
-            return path
+            return (path, base)
         }
 
         func test_recover_cleanFile_doesNotReportStoppedEarly() {
@@ -96,7 +106,7 @@
         /// A torn final record (odd seq: the writer died mid-record) stops the walk before write_pos. The
         /// records before it come back as `.recovered`, flagged as a recovery that stopped early.
         func test_recover_tornTail_reportsStoppedEarly() throws {
-            let path = makeTwoRecordCrashedSessionFile(named: "70a1.embprof")
+            let (path, base) = makeTwoRecordCrashedSessionFile(named: "70a1.embprof")
             let fh = try XCTUnwrap(FileHandle(forUpdatingAtPath: path))
             try fh.seek(toOffset: 24)  // rec1's seq
             fh.write(withUnsafeBytes(of: UInt32(3).littleEndian) { Data($0) })
@@ -107,7 +117,7 @@
                 return XCTFail("expected .recovered")
             }
             XCTAssertEqual(result.samples.count, 1, "the walk stops at the torn second record")
-            XCTAssertEqual(result.samples[0].timestamp, 100)
+            XCTAssertEqual(result.samples[0].timestamp, base + 100)
             XCTAssertTrue(result.recoveryStoppedEarly, "the torn record was before write_pos")
         }
 
@@ -217,7 +227,7 @@
 
             XCTAssertEqual(engine.start(configuration: ProfilingConfiguration(startPaused: true),
                                         directory: dir, sessionId: sid), .started)
-            XCTAssertTrue(engine.writeSampleForTesting(timestamp: 100, frames: [0xAA], threadState: 1))
+            XCTAssertTrue(engine.writeSampleForTesting(timestamp: nowNs(), frames: [0xAA], threadState: 1))
             XCTAssertTrue(engine.isActive)
 
             engine.finalizeStorage()  // active → must be a no-op (leave the session recoverable)
@@ -250,7 +260,7 @@
 
             XCTAssertEqual(engine.start(configuration: ProfilingConfiguration(startPaused: true),
                                         directory: dir, sessionId: sid), .started)
-            XCTAssertTrue(engine.writeSampleForTesting(timestamp: 100, frames: [0xAA], threadState: 1))
+            XCTAssertTrue(engine.writeSampleForTesting(timestamp: nowNs(), frames: [0xAA], threadState: 1))
 
             engine.stop()
             let deadline = Date().addingTimeInterval(2)
@@ -376,7 +386,7 @@
 
             XCTAssertEqual(engine.start(configuration: ProfilingConfiguration(startPaused: true),
                                         directory: dir, sessionId: earlier), .started)
-            XCTAssertTrue(engine.writeSampleForTesting(timestamp: 100, frames: [0xAA], threadState: 1))
+            XCTAssertTrue(engine.writeSampleForTesting(timestamp: nowNs(), frames: [0xAA], threadState: 1))
             engine.stop()
             let deadline = Date().addingTimeInterval(2)
             // timed-wait: polls the sampler's worker thread, which has no queue to drain; bounded by the deadline.

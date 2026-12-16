@@ -31,6 +31,12 @@
                 .appendingPathComponent("embprof-rec-\(UUID().uuidString).embprof")
         }
 
+        /// CLOCK_MONOTONIC_RAW now. Recovery stops at a record older than the file's creation time, so a
+        /// record written to a store must carry a timestamp taken after the store was created.
+        private func nowNs() -> UInt64 {
+            clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
+        }
+
         private func recoverAll(_ path: String) -> (emb_profile_recover_status_t, [RecoverSink.Rec]) {
             let (status, recs, _) = recoverAllWithErrno(path)
             return (status, recs)
@@ -63,16 +69,17 @@
                 return XCTFail("create failed, errno=\(err)")
             }
             let buf = emb_profile_store_buffer(store)
-            XCTAssertEqual(ringWrite(buf, 100, [0x11, 0x12], 2, 1 /* running */, 0), EMB_RING_WRITE_OK)
-            XCTAssertEqual(ringWrite(buf, 200, [0x21], 1, 3 /* waiting */, 0), EMB_RING_WRITE_OK)
-            XCTAssertEqual(ringWrite(buf, 300, [0x31, 0x32, 0x33], 3, 1, 0), EMB_RING_WRITE_OK)
+            let t0 = nowNs()
+            XCTAssertEqual(ringWrite(buf, t0 + 100, [0x11, 0x12], 2, 1 /* running */, 0), EMB_RING_WRITE_OK)
+            XCTAssertEqual(ringWrite(buf, t0 + 200, [0x21], 1, 3 /* waiting */, 0), EMB_RING_WRITE_OK)
+            XCTAssertEqual(ringWrite(buf, t0 + 300, [0x31, 0x32, 0x33], 3, 1, 0), EMB_RING_WRITE_OK)
             emb_profile_store_destroy(store)  // simulate process death (version stays 1)
 
             let (status, recs, stoppedEarly) = recoverAllWithStoppedEarly(path)
             XCTAssertEqual(status, EMB_PROFILE_RECOVER_OK)
             XCTAssertFalse(stoppedEarly, "a walk that reaches write_pos did not stop early")
             XCTAssertEqual(recs.count, 3)
-            XCTAssertEqual(recs.map { $0.ts }, [100, 200, 300])
+            XCTAssertEqual(recs.map { $0.ts }, [t0 + 100, t0 + 200, t0 + 300])
             XCTAssertEqual(recs.map { $0.state }, [1, 3, 1])
             XCTAssertEqual(recs[0].frames, [0x11, 0x12])
             XCTAssertEqual(recs[1].frames, [0x21])
@@ -194,31 +201,37 @@
             }
             defer { emb_profile_store_destroy(store) }
             let buf = emb_profile_store_buffer(store)
-            _ = ringWrite(buf, 100, [0xAB], 1, 1, 0)
-            _ = ringWrite(buf, 200, [0xCD], 1, 3, 0)
-            _ = ringWrite(buf, 300, [0xEF], 1, 1, 0)
+            let t0 = nowNs()
+            _ = ringWrite(buf, t0 + 100, [0xAB], 1, 1, 0)
+            _ = ringWrite(buf, t0 + 200, [0xCD], 1, 3, 0)
+            _ = ringWrite(buf, t0 + 300, [0xEF], 1, 1, 0)
             // NO destroy / flush / finalize here — recover the still-live file from a fresh mapping.
 
             let (status, recs) = recoverAll(path)
             XCTAssertEqual(status, EMB_PROFILE_RECOVER_OK)
             XCTAssertEqual(recs.count, 3)
-            XCTAssertEqual(recs.map { $0.ts }, [100, 200, 300])
+            XCTAssertEqual(recs.map { $0.ts }, [t0 + 100, t0 + 200, t0 + 300])
             XCTAssertEqual(recs.map { $0.state }, [1, 3, 1])
         }
 
         // --- deterministic on-disk corruption (two 1-frame records: rec0 @0, rec1 @24) ---
 
         /// Writes two 1-frame records and tears down (flush), leaving a valid "crashed" file on disk.
-        private func makeTwoRecordFile(_ path: String) {
+        /// Returns the base time: the records carry `base + 100` and `base + 200`.
+        @discardableResult
+        private func makeTwoRecordFile(_ path: String) -> UInt64 {
             var err: Int32 = 0
             guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err, nil) else {
-                return XCTFail("create failed, errno=\(err)")
+                XCTFail("create failed, errno=\(err)")
+                return 0
             }
             let buf = emb_profile_store_buffer(store)
             let f: [UInt] = [0xAB]
-            _ = ringWrite(buf, 100, f, 1, 1, 0)   // rec0 @ byte 0  (seq 0)
-            _ = ringWrite(buf, 200, f, 1, 3, 0)   // rec1 @ byte 24 (seq 2)
-            emb_profile_store_destroy(store)       // flush; format_version stays 1
+            let base = nowNs()
+            _ = ringWrite(buf, base + 100, f, 1, 1, 0)   // rec0 @ byte 0  (seq 0, timestamp @ 8)
+            _ = ringWrite(buf, base + 200, f, 1, 3, 0)   // rec1 @ byte 24 (seq 2, timestamp @ 32)
+            emb_profile_store_destroy(store)              // flush; format_version stays 1
+            return base
         }
 
         private func patch(_ path: String, _ offset: Int, _ bytes: [UInt8]) {
@@ -234,35 +247,60 @@
 
         func test_recover_tornTail_stopsAtOddSeq() {
             let path = tempPath(); defer { try? FileManager.default.removeItem(atPath: path) }
-            makeTwoRecordFile(path)
+            let base = makeTwoRecordFile(path)
             patch(path, 24, leBytes(UInt32(3)))  // rec1 seq → odd → torn
             let (status, recs, stoppedEarly) = recoverAllWithStoppedEarly(path)
             XCTAssertEqual(status, EMB_PROFILE_RECOVER_OK)
             XCTAssertTrue(stoppedEarly, "the torn record sits before write_pos")
             XCTAssertEqual(recs.count, 1, "walk stops at the torn second record")
-            XCTAssertEqual(recs.first?.ts, 100)
+            XCTAssertEqual(recs.first?.ts, base + 100)
         }
 
         func test_recover_zeroedPage_stopsAtZeroFrameCount() {
             let path = tempPath(); defer { try? FileManager.default.removeItem(atPath: path) }
-            makeTwoRecordFile(path)
+            let base = makeTwoRecordFile(path)
             patch(path, 28, leBytes(UInt16(0)))  // rec1 frame_count (offset 24+4) → 0 (zeroed-page sentinel)
             let (status, recs, stoppedEarly) = recoverAllWithStoppedEarly(path)
             XCTAssertEqual(status, EMB_PROFILE_RECOVER_OK)
             XCTAssertTrue(stoppedEarly, "the zeroed record sits before write_pos")
             XCTAssertEqual(recs.count, 1, "walk stops at the zeroed second record")
-            XCTAssertEqual(recs.first?.ts, 100)
+            XCTAssertEqual(recs.first?.ts, base + 100)
         }
 
         func test_recover_garbageFrameCount_stopsAndReportsStoppedEarly() {
             let path = tempPath(); defer { try? FileManager.default.removeItem(atPath: path) }
-            makeTwoRecordFile(path)
+            let base = makeTwoRecordFile(path)
             patch(path, 28, leBytes(UInt16(0xFFFF)))  // rec1 frame_count → above EMB_MAX_STACK_FRAMES (garbage)
             let (status, recs, stoppedEarly) = recoverAllWithStoppedEarly(path)
             XCTAssertEqual(status, EMB_PROFILE_RECOVER_OK)
             XCTAssertTrue(stoppedEarly, "the garbage record sits before write_pos")
             XCTAssertEqual(recs.count, 1, "walk stops at the garbage second record")
-            XCTAssertEqual(recs.first?.ts, 100)
+            XCTAssertEqual(recs.first?.ts, base + 100)
+        }
+
+        /// A record older than the one before it is a stale page from the previous lap (or garbage): the
+        /// walk stops there and reports it.
+        func test_recover_timestampRunsBackwards_stopsAndReportsStoppedEarly() {
+            let path = tempPath(); defer { try? FileManager.default.removeItem(atPath: path) }
+            let base = makeTwoRecordFile(path)
+            patch(path, 32, leBytes(base + 50))  // rec1 timestamp → older than rec0's (base + 100)
+            let (status, recs, stoppedEarly) = recoverAllWithStoppedEarly(path)
+            XCTAssertEqual(status, EMB_PROFILE_RECOVER_OK)
+            XCTAssertTrue(stoppedEarly, "the out-of-order record sits before write_pos")
+            XCTAssertEqual(recs.count, 1, "walk stops at the record whose timestamp runs backwards")
+            XCTAssertEqual(recs.first?.ts, base + 100)
+        }
+
+        /// No record the sampler writes is older than the file: a first record from before the store's
+        /// creation time is not trusted.
+        func test_recover_timestampBeforeCreation_stopsAndReportsStoppedEarly() {
+            let path = tempPath(); defer { try? FileManager.default.removeItem(atPath: path) }
+            makeTwoRecordFile(path)
+            patch(path, 8, leBytes(UInt64(1)))  // rec0 timestamp → long before the store was created
+            let (status, recs, stoppedEarly) = recoverAllWithStoppedEarly(path)
+            XCTAssertEqual(status, EMB_PROFILE_RECOVER_OK)
+            XCTAssertTrue(stoppedEarly)
+            XCTAssertEqual(recs.count, 0)
         }
 
         func test_recover_corruptControlBlock_returnsCorrupt() {

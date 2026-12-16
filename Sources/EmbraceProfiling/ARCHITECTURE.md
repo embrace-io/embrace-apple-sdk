@@ -402,8 +402,10 @@ reached `write_pos` (`stopped_early_out`), and `recover(_:)` passes that on as
 After an ordinary process death, the span between `oldest_pos` and `write_pos` contains only sealed
 records, because `write_pos` advances after the record is sealed. The torn-tail checks matter when
 the footer reached disk ahead of the data pages (for example after the device lost power with a
-partial writeback): an un-flushed data page is still the zero fill from `ftruncate`, so the walk sees
-`frame_count == 0` and stops cleanly.
+partial writeback): before the ring first wraps, an un-flushed data page is still the zero fill from
+`ftruncate`, so the walk sees `frame_count == 0` and stops cleanly. After a wrap such a page holds the
+previous lap's records, and the walk stops at the first record whose timestamp is older than the one
+before it (or than the file's creation time).
 
 ---
 

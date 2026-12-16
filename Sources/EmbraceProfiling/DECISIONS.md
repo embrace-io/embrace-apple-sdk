@@ -806,7 +806,9 @@ rationale is in a code comment, not a thread reply.
 ### PS-14. Recovery stops at the first untrustworthy record and still reports success
 
 **Decision.** The record walk runs `oldest_pos` to `write_pos` and `break`s (never `continue`s) at an
-odd `seq`, `frame_count == 0`, `frame_count > 1024`, or a record that overruns the committed span. It
+odd `seq`, `frame_count == 0`, `frame_count > 1024`, a record that overruns the committed span, or a
+timestamp lower than the previous record's or the descriptor's `created_uptime_ns` (after a wrap, an
+unflushed page holds the previous lap's records rather than zero fill). It
 returns `OK` with whatever precedes it, and reports through `emb_profile_recover`'s `stopped_early_out`
 whether it stopped short of `write_pos`; Swift surfaces that as `ProfilingResult.recoveryStoppedEarly`
 on `.recovered`, so a session damaged inside its committed data can be told apart from a complete

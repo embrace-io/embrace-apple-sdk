@@ -194,7 +194,12 @@ ring. The walk stops cleanly at the first record that is:
 - **torn** — the seqlock value is odd (the writer died mid-record), or
 - an **unflushed / zeroed** slot — `frame_count == 0`, or
 - **garbage** — `frame_count > EMB_MAX_STACK_FRAMES`, or
-- an **overrun** — the record's size exceeds the committed span (`write_pos − pos`).
+- an **overrun** — the record's size exceeds the committed span (`write_pos − pos`), or
+- **out of time order** — its `timestamp_ns` is lower than the previous record's, or than the
+  descriptor's `created_uptime_ns` when that is non-zero. The sampler's timestamps never decrease and
+  postdate the file, so such a record is garbage or stale: a data page that never reached disk is
+  zero-fill only until the ring first wraps, and after that it holds the previous lap's bytes, which
+  can otherwise parse as plausible records.
 
 Everything committed before that point is recovered; the partial tail is dropped, and the walk reports
 that it stopped before `write_pos` (`emb_profile_recover`'s `stopped_early_out`) so the caller knows the
