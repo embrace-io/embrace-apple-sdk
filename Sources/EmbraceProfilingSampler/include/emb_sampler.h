@@ -306,8 +306,16 @@ emb_sampler_state_t emb_sampler_get_state(void);
 /// Get the fault reason string, or NULL if the sampler is not faulted.
 ///
 /// The returned pointer is valid for the lifetime of the process (static storage).
-/// Do not free it.
+/// Do not free it. The text names the step that failed, not a guessed cause: for a failed
+/// thread_suspend or thread_resume, emb_sampler_get_fault_kern_return() has the Mach error.
 const char *emb_sampler_get_fault_reason(void);
+
+/// Get the kern_return_t of the failed thread_suspend or thread_resume that faulted the sampler
+/// (the main thread's, or the resume of a newly created worker).
+///
+/// Returns KERN_SUCCESS if the sampler is not faulted, or if the fault had another cause (a ring
+/// write failure, a state-machine violation).
+kern_return_t emb_sampler_get_fault_kern_return(void);
 
 #ifdef __cplusplus
 }

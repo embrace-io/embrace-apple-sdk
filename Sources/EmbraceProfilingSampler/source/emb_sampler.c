@@ -41,6 +41,10 @@ static uint64_t g_min_interval_ticks;      // Floor: smallest gap when recoverin
 static uint64_t g_max_interval_ticks;      // Ceiling: safeguard against huge sleeps.
 static thread_t g_main_thread;             // Mach port, resolved once at start.
 static const char *g_fault_reason;         // Human-readable fault reason (static string, never freed).
+static _Atomic int g_fault_kr = KERN_SUCCESS; // kern_return_t of the failed thread_suspend/thread_resume
+                                           // that faulted the sampler; KERN_SUCCESS for any other fault.
+                                           // A lock-free atomic, so it may be stored inside the suspend
+                                           // window. Published by sampler_fault's release store.
 
 static thread_t g_main_mach_thread_cached = MACH_PORT_NULL;
 static pthread_t g_main_pthread_cached = NULL;
@@ -138,6 +142,14 @@ static inline int sampler_cas_multi(int valid_from_mask, emb_sampler_state_t des
 static inline void sampler_fault(const char *reason) {
     g_fault_reason = reason ? reason : "no reason given";
     atomic_store_explicit(&g_state, EMB_SAMPLER_FAULTED, memory_order_release);
+}
+
+/// sampler_fault for a failed Mach call: records its kern_return_t first, so a reader that sees
+/// FAULTED (acquire) also sees the code. Async-signal-safe (one relaxed atomic store, then
+/// sampler_fault's stores), so it may run with the main thread still suspended.
+static inline void sampler_fault_kr(const char *reason, kern_return_t kr) {
+    atomic_store_explicit(&g_fault_kr, (int)kr, memory_order_relaxed);
+    sampler_fault(reason);
 }
 
 
@@ -247,13 +259,16 @@ static void *sampler_thread_func(void *arg) {
                 }
             }
 
-            if (thread_suspend(g_main_thread) != KERN_SUCCESS) {
-                // The Mach port is dead/invalid (thread terminated or port recycled).
+            const kern_return_t suspend_kr = thread_suspend(g_main_thread);
+            if (suspend_kr != KERN_SUCCESS) {
+                // Most likely the Mach port is dead/invalid (thread terminated or port recycled), but
+                // nothing here checks which; emb_sampler_get_fault_kern_return() has the code.
                 // We go directly to FAULTED, bypassing the normal STOPPING→ZOMBIE→
                 // REAPING→STOPPED path. The worker thread returns without being joined,
                 // and g_stack_frames is leaked. See sampler_fault() for rationale.
-                os_log_debug(emb_profiling_log(), "Worker thread exiting: thread_suspend failed");
-                sampler_fault("thread_suspend failed (target thread terminated or port invalid)");
+                // The thread is not suspended here, so logging is safe.
+                os_log_error(emb_profiling_log(), "Worker thread exiting: thread_suspend failed (kr %d)", suspend_kr);
+                sampler_fault_kr("thread_suspend failed", suspend_kr);
                 return NULL;
             }
 
@@ -298,13 +313,15 @@ static void *sampler_thread_func(void *arg) {
                 }
             }
 
-            if (thread_resume(g_main_thread) != KERN_SUCCESS) {
-                // The Mach port is dead/invalid. The target thread is left
-                // suspended (if it still exists) because we have no valid port
+            const kern_return_t resume_kr = thread_resume(g_main_thread);
+            if (resume_kr != KERN_SUCCESS) {
+                // Most likely the Mach port is dead/invalid (unchecked; the code is recorded). The
+                // target thread is left suspended (if it still exists) because we have no valid port
                 // to resume it, and retrying would fail identically. Same fault
                 // path as thread_suspend: direct to FAULTED, worker thread and
                 // g_stack_frames are leaked. See sampler_fault() for rationale.
-                sampler_fault("thread_resume failed (target thread terminated or port invalid)");
+                // No log: the target may still be suspended, holding the os_log lock.
+                sampler_fault_kr("thread_resume failed", resume_kr);
                 return NULL;
             }
 
@@ -524,12 +541,13 @@ emb_sampler_start_result_t emb_sampler_start(emb_ring_buffer_t *buffer, emb_samp
     g_worker = worker;
 
     const mach_port_t worker_port = pthread_mach_thread_np(worker);
-    if (worker_port == MACH_PORT_NULL || thread_resume(worker_port) != KERN_SUCCESS) {
+    const kern_return_t resume_kr = worker_port == MACH_PORT_NULL ? KERN_INVALID_ARGUMENT : thread_resume(worker_port);
+    if (resume_kr != KERN_SUCCESS) {
         // The worker exists but can never run, so it can never be joined or reach ZOMBIE. Same
         // philosophy as a runtime fault (see sampler_fault): leak the thread and the frame buffer and
         // go terminal, rather than leave a STARTING state no worker will ever move.
         os_log_error(emb_profiling_log(), "emb_sampler_start failed: could not resume the new worker");
-        sampler_fault("could not resume the new worker thread");
+        sampler_fault_kr("could not resume the new worker thread", resume_kr);
         return EMB_SAMPLER_START_THREAD_CREATE_FAILED;
     }
 
@@ -607,6 +625,15 @@ const char *emb_sampler_get_fault_reason(void) {
     return g_fault_reason;
 }
 
+kern_return_t emb_sampler_get_fault_kern_return(void) {
+    // The acquire load of FAULTED synchronizes with sampler_fault's release store, which follows the
+    // relaxed store of the code in sampler_fault_kr.
+    if (sampler_get_state() != EMB_SAMPLER_FAULTED) {
+        return KERN_SUCCESS;
+    }
+    return (kern_return_t)atomic_load_explicit(&g_fault_kr, memory_order_relaxed);
+}
+
 // ---------------------------------------------------------------------------
 // TEST-ONLY APIs
 // ---------------------------------------------------------------------------
@@ -621,6 +648,7 @@ bool emb_sampler_reset_for_testing(void) {
         return false;
     }
     g_fault_reason = NULL;
+    atomic_store_explicit(&g_fault_kr, KERN_SUCCESS, memory_order_relaxed);
     atomic_store_explicit(&g_paused, false, memory_order_relaxed);
     atomic_store_explicit(&g_state, EMB_SAMPLER_STOPPED, memory_order_release);
     return true;

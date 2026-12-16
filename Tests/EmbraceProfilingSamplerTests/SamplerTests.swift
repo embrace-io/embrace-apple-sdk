@@ -373,6 +373,12 @@
             emb_sampler_inject_fault_for_testing("test fault")
             XCTAssertEqual(emb_sampler_get_state(), EMB_SAMPLER_FAULTED)
             XCTAssertEqual(String(cString: emb_sampler_get_fault_reason()), "test fault")
+            XCTAssertEqual(emb_sampler_get_fault_kern_return(), KERN_SUCCESS,
+                "A fault that is not a failed Mach call records no kern_return_t")
+        }
+
+        func test_faultKernReturn_successWhenNotFaulted() {
+            XCTAssertEqual(emb_sampler_get_fault_kern_return(), KERN_SUCCESS)
         }
 
         func test_faultReason_nilWhenNotFaulted() {
@@ -450,6 +456,12 @@
                 "Sampler should enter FAULTED state after thread_suspend fails")
             XCTAssertNotNil(emb_sampler_get_fault_reason(),
                 "Fault reason should be set")
+            if let reason = emb_sampler_get_fault_reason() {
+                XCTAssertEqual(String(cString: reason), "thread_suspend failed",
+                    "The reason names the failed call, not a cause the code never checked")
+            }
+            XCTAssertNotEqual(emb_sampler_get_fault_kern_return(), KERN_SUCCESS,
+                "The failed thread_suspend's kern_return_t is recorded")
 
             // Attempting to restart should return FAULTED.
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_FAULTED,

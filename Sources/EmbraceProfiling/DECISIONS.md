@@ -1059,7 +1059,8 @@ Unanswered design questions:
 - **Fleet-level fault telemetry.** fnewberg asked for a mechanism, such as a file read at next
   startup, to learn how often "should never happen" paths (ring corruption, a main thread that fails
   to resume) fire across millions of devices. The ring now returns `CORRUPTION_DETECTED`, and the
-  sampler records an in-process `faultReason`, but nothing is persisted.
+  sampler records an in-process `faultReason` (and, for a failed `thread_suspend` or `thread_resume`,
+  its `kern_return_t` through `emb_sampler_get_fault_kern_return`), but nothing is persisted.
   [#555 r3179138094](https://github.com/embrace-io/embrace-apple-sdk/pull/555#discussion_r3179138094),
   [#538 r3158796036](https://github.com/embrace-io/embrace-apple-sdk/pull/538#discussion_r3158796036).
 
