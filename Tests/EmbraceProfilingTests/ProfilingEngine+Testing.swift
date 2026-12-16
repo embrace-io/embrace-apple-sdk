@@ -56,6 +56,12 @@
             return true
         }
 
+        /// TEST-ONLY: Whether ``state`` is `.faulted`, whatever the reason.
+        var isFaultedForTesting: Bool {
+            if case .faulted = state { return true }
+            return false
+        }
+
         /// TEST-ONLY: Write a synthetic sample directly to the ring buffer.
         /// Buffer must have been allocated (via ``allocateBufferForTesting(configuration:)`` or ``start(configuration:storage:paused:)``).
         /// Does NOT acquire the gate. Caller must ensure no concurrent access.

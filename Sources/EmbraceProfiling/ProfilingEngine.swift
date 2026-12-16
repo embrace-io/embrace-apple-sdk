@@ -42,7 +42,7 @@ public final class ProfilingEngine: @unchecked Sendable {
         public let configuration: ProfilingConfiguration
         /// Where the session keeps its samples.
         public let storage: ProfilingStorage
-        /// The `paused` argument the session was started with. Whether it is paused now is ``ProfilingEngine/isCapturing``.
+        /// The `paused` argument the session was started with. Whether it is paused now is ``ProfilingEngine/state``.
         public let paused: Bool
     }
 
@@ -153,6 +153,24 @@ public final class ProfilingEngine: @unchecked Sendable {
         case corrupt
     }
 
+    /// The sampler's lifecycle state, as ``state`` reads it.
+    public enum State: Equatable, Sendable {
+        /// No session: never started, or stopped and reaped.
+        case idle
+        /// A `start` won and its worker has not reached `RUNNING` yet. ``pause()`` and ``resume()``
+        /// already apply.
+        case starting
+        /// The worker is running. `paused` is the pause flag, which the worker honors from its next tick.
+        case running(paused: Bool)
+        /// Shutting down: a stop was requested, the worker has exited but has not been reaped yet, or
+        /// another thread is reaping it. `start` returns ``StartResult/previousSessionStopping`` here.
+        /// Reading `state` does not reap; ``isActive`` and ``waitUntilInactive(timeout:)`` do.
+        case stopping
+        /// The sampler is permanently faulted (bug or broken runtime). The associated string describes
+        /// the fault, with the Mach error when a thread suspend or resume failed.
+        case faulted(reason: String)
+    }
+
     /// Result of calling ``flush()``.
     public enum FlushResult: Hashable, Sendable {
         /// Write-back of the session file's data and footer was scheduled (`msync(MS_ASYNC)`).
@@ -203,11 +221,39 @@ public final class ProfilingEngine: @unchecked Sendable {
     /// off the main thread at launch, where waiting out a concurrent `start` beats failing.
     static let recoveryGateTimeoutNs: UInt64 = 250_000_000
 
+    /// The sampler's lifecycle state, from one read of the C state machine (plus the pause flag when it
+    /// is running). Lock-free and cheap; safe on any thread.
+    ///
+    /// It does not reap an exited worker, so after ``stop()`` it stays ``State/stopping`` until something
+    /// polls ``isActive`` (``waitUntilInactive(timeout:)`` does) or calls `start`.
+    public var state: State {
+        #if os(watchOS)
+            return .idle
+        #else
+            let samplerState = emb_sampler_get_state()
+            switch samplerState {
+            case EMB_SAMPLER_STOPPED:
+                return .idle
+            case EMB_SAMPLER_STARTING:
+                return .starting
+            case EMB_SAMPLER_RUNNING:
+                return .running(paused: emb_sampler_is_paused())
+            case EMB_SAMPLER_STOPPING, EMB_SAMPLER_ZOMBIE, EMB_SAMPLER_REAPING:
+                return .stopping
+            case EMB_SAMPLER_FAULTED:
+                return .faulted(reason: faultDescription() ?? Self.missingFaultReason)
+            default:
+                // Not a state the C sampler has; nothing about the engine can be trusted then.
+                return .faulted(reason: "unknown sampler state \(samplerState.rawValue)")
+            }
+        #endif
+    }
+
     /// Returns `true` if the profiling engine is actively capturing stack traces.
     ///
-    /// Equivalent to "the worker is in `RUNNING` and not paused". Returns
+    /// Equivalent to `state == .running(paused: false)`. Returns
     /// `false` during transient states (`STARTING`, `STOPPING`), in `FAULTED`,
-    /// when the engine has not been started, or when ``isPaused`` is `true`.
+    /// when the engine has not been started, or while paused.
     /// To check whether the worker thread is still alive (for resource lifecycle
     /// purposes), use ``isActive``.
     public var isCapturing: Bool {
@@ -216,15 +262,6 @@ public final class ProfilingEngine: @unchecked Sendable {
         #else
             return emb_sampler_get_state() == EMB_SAMPLER_RUNNING
                 && !emb_sampler_is_paused()
-        #endif
-    }
-
-    /// Returns `true` if the sampler has entered an unrecoverable faulted state.
-    public var isFaulted: Bool {
-        #if os(watchOS)
-            return false
-        #else
-            return emb_sampler_get_state() == EMB_SAMPLER_FAULTED
         #endif
     }
 
@@ -241,12 +278,25 @@ public final class ProfilingEngine: @unchecked Sendable {
         #endif
     }
 
-    /// Returns the fault reason if the sampler is faulted, or `nil` otherwise.
-    public var faultReason: String? {
+    /// Blocks the calling thread until ``isActive`` is `false` or `timeout` seconds have passed, polling
+    /// every millisecond. Polling reaps the exited worker, so `true` means the worker is gone and joined:
+    /// the backing is quiet, and it is safe to finalize, to retrieve a finished session, or to start again.
+    ///
+    /// - Important: This blocks. Do not call it on the main thread: a stopping worker can take up to one
+    ///   sampling interval to exit.
+    /// - Returns: `true` once the sampler is inactive (at once if it already is), `false` on timeout.
+    public func waitUntilInactive(timeout: TimeInterval) -> Bool {
         #if os(watchOS)
-            return nil
+            return true
         #else
-            return faultDescription()
+            // A NaN or negative timeout polls once; an enormous one is capped well below overflow.
+            let timeoutNs = timeout > 0 ? UInt64(min(timeout, 1_000_000_000) * 1_000_000_000) : 0
+            let deadlineNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + timeoutNs
+            while emb_sampler_is_active() {
+                if clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadlineNs { return false }
+                usleep(1_000)
+            }
+            return true
         #endif
     }
 
@@ -319,7 +369,7 @@ public final class ProfilingEngine: @unchecked Sendable {
     ///   (`createDirectory`, `ftruncate`, `mmap`) and never dispatches internally — call it off the main
     ///   thread. In-memory mode does no filesystem I/O.
     /// - Note: For a file-backed session, on a *clean* stop call ``finalizeStorage()`` after the worker
-    ///   has exited (poll ``isActive`` until `false`). Otherwise that session looks crash-like and is
+    ///   has exited (``waitUntilInactive(timeout:)``). Otherwise that session looks crash-like and is
     ///   listed by ``recoverableSessions(in:)`` on the next launch.
     @discardableResult
     public func start(configuration: ProfilingConfiguration = .default,
@@ -641,7 +691,7 @@ public final class ProfilingEngine: @unchecked Sendable {
 
     /// Mark the file-backed session cleanly finalized (writes the version-0 tombstone), so recovery
     /// reports nothing for it. Returns ``FinalizeResult/notFileBacked`` in in-memory mode. Call on a clean
-    /// stop, after the worker has exited (poll `isActive` until false). The host sequences this; the
+    /// stop, after the worker has exited (``waitUntilInactive(timeout:)``). The host sequences this; the
     /// engine does not.
     ///
     /// - Important: This DISCARDS the session's on-disk samples — the tombstone marks the *entire* file
@@ -682,7 +732,8 @@ public final class ProfilingEngine: @unchecked Sendable {
     ///
     /// This is non-blocking: it signals the worker thread to exit and
     /// returns immediately. To determine when it is safe to destroy the ring buffer (or when the worker
-    /// has fully exited), poll ``isActive`` until it returns `false`. ``isCapturing``
+    /// has fully exited), poll ``isActive`` until it returns `false`, or call
+    /// ``waitUntilInactive(timeout:)`` off the main thread. ``isCapturing``
     /// flips to `false` as soon as STOPPING begins and is not sufficient for this purpose.
     ///
     /// Samples captured before stopping remain available via ``retrieveSamples(from:through:)``.
@@ -747,22 +798,6 @@ public final class ProfilingEngine: @unchecked Sendable {
             return false
         #else
             return emb_sampler_resume()
-        #endif
-    }
-
-    /// Returns `true` if the engine is currently paused.
-    ///
-    /// Gated on `RUNNING || STARTING` — the only states where the pause flag
-    /// has any effect on the worker. After `stop()` (or in `FAULTED`), this
-    /// returns `false` regardless of the underlying flag value, so the user
-    /// never sees a stale `true` on an inactive engine.
-    public var isPaused: Bool {
-        #if os(watchOS)
-            return false
-        #else
-            let state = emb_sampler_get_state()
-            return (state == EMB_SAMPLER_RUNNING || state == EMB_SAMPLER_STARTING)
-                && emb_sampler_is_paused()
         #endif
     }
 

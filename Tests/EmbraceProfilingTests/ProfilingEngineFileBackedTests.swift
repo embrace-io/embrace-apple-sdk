@@ -303,7 +303,7 @@
             XCTAssertFalse(engine.isActive)
 
             emb_sampler_inject_fault_for_testing("finalize after fault")
-            XCTAssertTrue(engine.isFaulted)
+            XCTAssertEqual(engine.state, .faulted(reason: "finalize after fault"))
             guard case .faulted = engine.retrieveSamples(from: 0, through: .max) else {
                 return XCTFail("a faulted engine should refuse to retrieve")
             }

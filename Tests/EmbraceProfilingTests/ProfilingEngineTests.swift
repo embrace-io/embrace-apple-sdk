@@ -143,6 +143,23 @@
             XCTAssertEqual(engine.finalizeStorage(), .notFileBacked, "in-memory buffer")
         }
 
+        func test_waitUntilInactive_whenIdle_returnsAtOnce() {
+            XCTAssertTrue(engine.waitUntilInactive(timeout: 0))
+        }
+
+        /// state follows a session from start to a reaped stop, and waitUntilInactive does the reaping.
+        func test_state_followsSessionLifecycle() {
+            XCTAssertEqual(engine.state, .idle)
+
+            XCTAssertEqual(engine.start(paused: true), .started)
+            let afterStart = engine.state
+            XCTAssertTrue(afterStart == .starting || afterStart == .running(paused: true), "got \(afterStart)")
+
+            engine.stop()
+            XCTAssertTrue(engine.waitUntilInactive(timeout: 3))
+            XCTAssertEqual(engine.state, .idle)
+        }
+
         func test_stop_whenNotRunning_isNoop() {
             // Should not crash or produce errors.
             engine.stop()
@@ -151,9 +168,8 @@
 
         // MARK: Fault Injection
 
-        func test_isFaulted_falseByDefault() {
-            XCTAssertFalse(engine.isFaulted)
-            XCTAssertNil(engine.faultReason)
+        func test_state_idleByDefault() {
+            XCTAssertEqual(engine.state, .idle)
         }
 
         func test_start_whenFaulted_returnsFaultedWithReason() {
@@ -185,12 +201,11 @@
 
         func test_resetForTesting_clearsFaultedState() {
             _injectFault("to be cleared")
-            XCTAssertTrue(engine.isFaulted)
+            XCTAssertEqual(engine.state, .faulted(reason: "to be cleared"))
 
             engine.resetForTesting()
 
-            XCTAssertFalse(engine.isFaulted)
-            XCTAssertNil(engine.faultReason)
+            XCTAssertEqual(engine.state, .idle)
 
             let result = engine.start()
             XCTAssertEqual(result, .started)
@@ -859,7 +874,7 @@
 
             XCTAssertFalse(faultSeen,
                 "No faulted state should occur during three-way contention")
-            XCTAssertFalse(engine.isFaulted,
+            XCTAssertFalse(engine.isFaultedForTesting,
                 "Engine should not be faulted after contention test")
 
             engine.stop()
@@ -1048,12 +1063,9 @@
 
         func test_injectFault_nilReason_reportsNoReasonGiven() {
             emb_sampler_inject_fault_for_testing(nil)
-            XCTAssertTrue(engine.isFaulted)
 
             // The C layer should use "no reason given" fallback.
-            let reason = engine.faultReason
-            XCTAssertNotNil(reason, "faultReason should not be nil")
-            XCTAssertEqual(reason, "no reason given")
+            XCTAssertEqual(engine.state, .faulted(reason: "no reason given"))
 
             // start should return faulted with the fallback reason.
             let result = engine.start()
@@ -1150,7 +1162,7 @@
 
             XCTAssertEqual(startedCount + busyCount, 10,
                 "All attempts should return .started or .busy")
-            XCTAssertFalse(engine.isFaulted,
+            XCTAssertFalse(engine.isFaultedForTesting,
                 "Engine should not fault during reset contention")
         }
 
@@ -1359,7 +1371,7 @@
                 "No faulted state should occur during high-pressure contention")
             XCTAssertFalse(corruptionSeen,
                 "No data corruption should occur during high-pressure contention")
-            XCTAssertFalse(engine.isFaulted,
+            XCTAssertFalse(engine.isFaultedForTesting,
                 "Engine should not be faulted after high-pressure test")
 
             engine.stop()

@@ -46,6 +46,17 @@
         private static let fastConfig = try! ProfilingConfiguration(
             samplingIntervalMs: 50, minSamplingIntervalMs: 5)
 
+        /// The worker is alive with its pause flag set: `.running(paused: true)`, or `.starting` with the
+        /// flag already set. `state` reports no flag while starting, so this reads the C flag then; start
+        /// sets it before the worker thread exists.
+        private var isPausedWhileAlive: Bool {
+            switch engine.state {
+            case .running(let paused): return paused
+            case .starting: return emb_sampler_is_paused()
+            default: return false
+            }
+        }
+
         private func currentSampleCount() -> Int {
             switch engine.retrieveSamples(from: 0, through: UInt64.max) {
             case .success(let pr, _): return pr.samples.count
@@ -65,8 +76,8 @@
 
         // MARK: - Default state
 
-        func test_isPaused_falseByDefault() {
-            XCTAssertFalse(engine.isPaused)
+        func test_state_idleByDefault() {
+            XCTAssertEqual(engine.state, .idle)
         }
 
         func test_pause_beforeStart_returnsFalse() {
@@ -82,10 +93,10 @@
         func test_pause_whileCapturing_setsIsPaused() {
             XCTAssertEqual(engine.start(configuration: Self.fastConfig), .started)
             XCTAssertTrue(waitForCapturing(true))
-            XCTAssertFalse(engine.isPaused)
+            XCTAssertEqual(engine.state, .running(paused: false))
 
             XCTAssertTrue(engine.pause())
-            XCTAssertTrue(engine.isPaused)
+            XCTAssertEqual(engine.state, .running(paused: true))
             XCTAssertFalse(engine.isCapturing,
                 "isCapturing must be false while paused")
             XCTAssertTrue(engine.isActive,
@@ -99,10 +110,10 @@
             XCTAssertEqual(engine.start(configuration: Self.fastConfig), .started)
             XCTAssertTrue(waitForCapturing(true))
             XCTAssertTrue(engine.pause())
-            XCTAssertTrue(engine.isPaused)
+            XCTAssertEqual(engine.state, .running(paused: true))
 
             XCTAssertTrue(engine.resume())
-            XCTAssertFalse(engine.isPaused)
+            XCTAssertEqual(engine.state, .running(paused: false))
 
             engine.stop()
             XCTAssertTrue(waitForCapturing(false))
@@ -114,7 +125,7 @@
 
             XCTAssertTrue(engine.pause())
             XCTAssertTrue(engine.pause())  // Second call still returns true.
-            XCTAssertTrue(engine.isPaused)
+            XCTAssertEqual(engine.state, .running(paused: true))
 
             engine.stop()
             XCTAssertTrue(waitForCapturing(false))
@@ -126,7 +137,7 @@
 
             XCTAssertTrue(engine.resume())  // Already not paused.
             XCTAssertTrue(engine.resume())
-            XCTAssertFalse(engine.isPaused)
+            XCTAssertEqual(engine.state, .running(paused: false))
 
             engine.stop()
             XCTAssertTrue(waitForCapturing(false))
@@ -184,11 +195,11 @@
 
             for _ in 0..<5 {
                 XCTAssertTrue(engine.pause())
-                XCTAssertTrue(engine.isPaused)
+                XCTAssertEqual(engine.state, .running(paused: true))
                 Thread.sleep(forTimeInterval: 0.05)
 
                 XCTAssertTrue(engine.resume())
-                XCTAssertFalse(engine.isPaused)
+                XCTAssertEqual(engine.state, .running(paused: false))
                 Thread.sleep(forTimeInterval: 0.05)
             }
 
@@ -218,7 +229,7 @@
                 + " when the worker is still in STARTING")
 
             Thread.sleep(forTimeInterval: 0.25)
-            XCTAssertTrue(engine.isPaused)
+            XCTAssertEqual(engine.state, .running(paused: true))
             XCTAssertFalse(engine.isCapturing)
 
             // The worker samples immediately on reaching RUNNING (the cadence sleep is at the
@@ -250,7 +261,7 @@
                 + " succeed even when the worker is still in STARTING")
 
             Thread.sleep(forTimeInterval: 0.25)
-            XCTAssertFalse(engine.isPaused)
+            XCTAssertEqual(engine.state, .running(paused: false))
             XCTAssertGreaterThan(currentSampleCount(), 0,
                 "Samples should accumulate: resume was applied during STARTING")
 
@@ -260,9 +271,9 @@
 
         // MARK: - start(paused: true)
 
-        func test_startPaused_isPausedAndNotCapturing() {
+        func test_startPaused_reportsPausedAndNotCapturing() {
             XCTAssertEqual(engine.start(configuration: Self.fastConfig, paused: true), .started)
-            XCTAssertTrue(engine.isPaused,
+            XCTAssertTrue(isPausedWhileAlive,
                 "Pause flag is set in start() before pthread_create, so it's"
                 + " observable as soon as start returns")
 
@@ -282,7 +293,7 @@
 
         func test_startPaused_resumeCaptures() {
             XCTAssertEqual(engine.start(configuration: Self.fastConfig, paused: true), .started)
-            XCTAssertTrue(engine.isPaused)
+            XCTAssertTrue(isPausedWhileAlive)
             XCTAssertEqual(currentSampleCount(), 0)
 
             XCTAssertTrue(engine.resume())
@@ -339,27 +350,27 @@
             }
         }
 
-        func test_isPaused_falseAfterStop() {
+        func test_state_idleAfterStopWhilePaused() {
             XCTAssertEqual(engine.start(configuration: Self.fastConfig), .started)
             XCTAssertTrue(waitForCapturing(true))
             XCTAssertTrue(engine.pause())
-            XCTAssertTrue(engine.isPaused)
+            XCTAssertEqual(engine.state, .running(paused: true))
 
             engine.stop()
             XCTAssertTrue(waitForFullStop())
 
-            // The Swift wrapper gates isPaused on RUNNING || STARTING, so a
-            // residual flag value on a stopped engine must not leak through.
-            XCTAssertFalse(engine.isPaused,
-                "isPaused must return false on a stopped engine, even if the"
-                + " underlying flag was set before stop")
+            // state reports the pause flag only while running, so a residual
+            // flag value on a stopped engine must not leak through.
+            XCTAssertEqual(engine.state, .idle,
+                "a stopped engine is idle, even if the underlying pause flag"
+                + " was set before stop")
         }
 
-        func test_isPaused_clearedAfterRestart() {
+        func test_pauseFlag_clearedAfterRestart() {
             XCTAssertEqual(engine.start(configuration: Self.fastConfig), .started)
             XCTAssertTrue(waitForCapturing(true))
             XCTAssertTrue(engine.pause())
-            XCTAssertTrue(engine.isPaused)
+            XCTAssertEqual(engine.state, .running(paused: true))
 
             engine.stop()
             XCTAssertTrue(waitForCapturing(false))
@@ -372,7 +383,7 @@
             // Restart unpaused.
             XCTAssertEqual(engine.start(configuration: Self.fastConfig), .started)
             XCTAssertTrue(waitForCapturing(true))
-            XCTAssertFalse(engine.isPaused,
+            XCTAssertEqual(engine.state, .running(paused: false),
                 "Pause flag should reset to start's paused argument on restart")
 
             engine.stop()
@@ -388,9 +399,9 @@
             let expectation = expectation(description: "pause/resume from background")
             DispatchQueue.global().async {
                 XCTAssertTrue(self.engine.pause())
-                XCTAssertTrue(self.engine.isPaused)
+                XCTAssertEqual(self.engine.state, .running(paused: true))
                 XCTAssertTrue(self.engine.resume())
-                XCTAssertFalse(self.engine.isPaused)
+                XCTAssertEqual(self.engine.state, .running(paused: false))
                 expectation.fulfill()
             }
             wait(for: [expectation], timeout: 2.0)
@@ -422,7 +433,7 @@
             }
             group.wait()
 
-            XCTAssertFalse(engine.isFaulted,
+            XCTAssertFalse(engine.isFaultedForTesting,
                 "Concurrent pause/resume must not fault the engine")
 
             // Settle on a known state and verify the engine still samples.

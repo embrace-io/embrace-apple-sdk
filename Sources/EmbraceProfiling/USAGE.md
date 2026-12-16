@@ -63,7 +63,7 @@ func profileOnce() {
 
     let end = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
     engine.stop()                                // non-blocking
-    // Poll `engine.isActive` until it is false before restarting (section 4).
+    // engine.waitUntilInactive(timeout:) off the main thread before restarting (section 4).
 
     if case let .success(result, _) = engine.retrieveSamples(from: 0, through: end) {
         for sample in result.samples {
@@ -123,12 +123,21 @@ func start(configuration: ProfilingConfiguration = .default,
            paused: Bool = false) -> ProfilingEngine.StartResult
 
 func stop()                    // non-blocking, idempotent
-var isActive: Bool             // STARTING, RUNNING or STOPPING
+var state: ProfilingEngine.State
+var isActive: Bool             // STARTING, RUNNING or STOPPING; polling it reaps an exited worker
 var isCapturing: Bool          // RUNNING and not paused
-var isPaused: Bool
-var isFaulted: Bool
-var faultReason: String?
+func waitUntilInactive(timeout: TimeInterval) -> Bool   // blocks; not on the main thread
 ```
+
+`state` reads the C state machine once:
+
+| `State` | Meaning |
+|---|---|
+| `.idle` | No session: never started, or stopped and reaped. |
+| `.starting` | A `start` won and its worker has not reached `RUNNING` yet. `pause()` and `resume()` already apply. |
+| `.running(paused:)` | The worker is running; `paused` is the pause flag. |
+| `.stopping` | A stop was requested, or the worker exited and has not been reaped yet (or is being reaped). `start` returns `.previousSessionStopping`. Reading `state` does not reap: it stays `.stopping` until something polls `isActive` or calls `waitUntilInactive`. |
+| `.faulted(reason:)` | Permanently faulted (section 9). |
 
 `start` checks the fault state, then takes an internal gate (a CAS flag it spins
 on for at most 10 ms). With `.inMemory` storage it does no filesystem I/O.
@@ -141,7 +150,7 @@ on for at most 10 ms). With `.inMemory` storage it does no filesystem I/O.
 | `.alreadyActive(ActiveSession)` | A session is already running with the same configuration and `paused` argument, or a previous `start`'s session is still coming up (neither is compared then). Nothing changed: `storage` and `bufferCapacityBytes` were **ignored**. The associated `ActiveSession` is the running session's `configuration`, `storage` and `paused`. Never returned while the previous session is stopping. | Treat as success, checking `storage` if you need your own file. |
 | `.busy` | Another thread held the internal gate (a concurrent `start`, `retrieveSamples`, `flush`, `finalizeStorage` or `recoverableSessions`/`delete`) for more than 10 ms, or an in-memory restart with the same capacity could not reset the buffer because a reader was inside it. Nothing changed. | Retry shortly. |
 | `.previousSessionStopping` | The previous session is still being stopped and reaped (`STOPPING` or later, including another thread mid-reap). Nothing was started, no backing was set up for this call, and the previous session's samples are untouched. | `waitUntilInactive`, then retry once. |
-| `.configMismatch(active:)` | The sampler is running with a different configuration or `paused` argument; `active` is the running session. | `stop()`, wait until `!isActive`, start again. |
+| `.configMismatch(active:)` | The sampler is running with a different configuration or `paused` argument; `active` is the running session. | `stop()`, `waitUntilInactive`, start again. |
 | `.resourceAllocationFailed(_)` | `.ringBuffer(kernReturn:)`: the in-memory ring could not be mapped. `.readBuffer(byteCount:errno:)`: the read buffer (the ring's size, either mode) could not be allocated. The engine is left with **no backing**. | Treat as memory pressure; try a smaller `bufferCapacityBytes` later, not in a loop. |
 | `.storageSetupFailed(_)` | File-backed only. `.createDirectory(description:code:)`: the directory could not be created. `.createStore(stage:errno:)`: the session file could not be created, opened, protected, sized or mapped, `stage` says which. `.storeBufferUnavailable`: an internal inconsistency. The engine is left with **no backing** and no file. | Fix the cause (disk full, bad path) before retrying. Do not loop. |
 | `.samplerStartFailed(_)` | The C sampler refused. `.noMainThread`: the main thread's Mach port is not known (section 8). `.noMemory`: its frame buffer could not be allocated. `.threadCreateFailed(errno:)`: the worker thread could not be created. `.invalidArguments`: an engine bug. | Log it. Do not loop. |
@@ -155,14 +164,14 @@ reaped when something polls `isActive` (or calls `start`). `isCapturing` goes `f
 begins, which is **not** the same as the worker being gone: it may still write to the buffer until
 `isActive` returns `false`.
 
+`waitUntilInactive(timeout:)` polls `isActive` every millisecond until it is `false` (returning `true`) or
+the timeout passes (returning `false`). It blocks, so call it off the main thread:
+
 ```swift
-func waitUntilInactive(timeout: TimeInterval = 2) -> Bool {
-    let deadline = Date().addingTimeInterval(timeout)
-    while ProfilingEngine.shared.isActive {
-        if Date() >= deadline { return false }
-        Thread.sleep(forTimeInterval: 0.001)        // call off the main thread
-    }
-    return true
+ProfilingEngine.shared.stop()
+DispatchQueue.global(qos: .utility).async {
+    guard ProfilingEngine.shared.waitUntilInactive(timeout: 2) else { return }   // still stopping
+    // the worker is gone: retrieve, finalize or start again
 }
 ```
 
@@ -177,7 +186,7 @@ need before you start again.
 ```swift
 @discardableResult func pause() -> Bool
 @discardableResult func resume() -> Bool
-var isPaused: Bool
+var state: ProfilingEngine.State   // .running(paused:) carries the flag
 ```
 
 Use these when sampling is driven by events, such as the lifetime of a span, instead of running for the
@@ -202,7 +211,8 @@ ProfilingEngine.shared.pause()     // work ends
   `start(); pause()`: with the latter the worker can take its first sample before the pause lands, and a
   `pause()` from another thread that races `start` can be overwritten by `start`'s own initialization of
   the flag. The `paused` argument is also compared with a running session's, like the configuration.
-- `isPaused` reports `false` unless the engine is `STARTING` or `RUNNING`, so a stale flag is never visible.
+- `state` reports the flag only as `.running(paused:)`, so a stale flag on a stopped engine is never
+  visible. While `.starting` the flag is already set but `state` does not carry it.
 - Pausing does not discard anything. Samples already captured stay readable; there is simply a time gap.
 - The worker keeps its cadence while paused, and a toggle is not a wake-up, so however fast you toggle,
   the interval stays a cap on how often the main thread is suspended. Why it is a flag and not a state:
@@ -377,7 +387,7 @@ So it is the last step, and it has two preconditions, both yours to satisfy:
 func stopCleanly(from start: UInt64, through end: UInt64) -> ProfilingResult? {
     let engine = ProfilingEngine.shared
     engine.stop()
-    guard waitUntilInactive() else { return nil }            // 1. worker exited; no more writes
+    guard engine.waitUntilInactive(timeout: 2) else { return nil }   // 1. worker exited; no more writes
     guard case let .success(result, _) = engine.retrieveSamples(from: start, through: end)
     else { return nil }                                      // 2. take the live copy first
     // persist or forward `result` here, then:
@@ -525,7 +535,8 @@ thread.
 |---|---|---|
 | `start` | Spins up to 10 ms on the gate. File-backed: blocking filesystem I/O. | Off the main thread when file-backed. |
 | `stop`, `pause`, `resume` | None. A relaxed or CAS atomic. | Any thread, any rate. |
-| `isActive`, `isCapturing`, `isPaused`, `isFaulted`, `faultReason` | None. | `isActive` also joins and cleans up the worker thread once it has exited. |
+| `state`, `isActive`, `isCapturing` | None. | `isActive` also joins and cleans up the worker thread once it has exited. |
+| `waitUntilInactive` | Sleeps in 1 ms steps until inactive or the timeout. | Off the main thread. |
 | `retrieveSamples` | Spins up to 10 ms; allocates in proportion to the result. | Not for hot paths. |
 | `flush`, `finalizeStorage` | Spins up to 10 ms; return `.busy` on contention. | |
 | `recoverableSessions`, `recover`, `delete` | Filesystem I/O (`recover` maps the file). | Off the main thread. `recoverableSessions` and `delete` spin up to 250 ms on the gate, then report `.busy` rather than guess. |
@@ -554,16 +565,16 @@ What you see:
 
 | API | After a fault |
 |---|---|
-| `isFaulted` / `faultReason` | `true` / the reason string (static storage, valid for the process) |
+| `state` | `.faulted(reason:)`: the reason, plus the Mach error (`kern_return_t`) when a thread suspend or resume failed |
 | `start` | `.faulted(reason:)` |
 | `retrieveSamples` | `.faulted(reason:)` for **every** range, including samples captured before the fault |
-| `isActive`, `isCapturing`, `isPaused` | `false` |
+| `isActive`, `isCapturing` | `false` |
 | `stop`, `pause`, `resume` | no-ops; `pause`/`resume` return `false` |
 | `finalizeStorage` | `.faulted`: the file is left recoverable |
 
 What to do:
 
-1. Log `faultReason` once and stop calling the engine; do not retry `start`. The process cannot recover it.
+1. Log the fault's reason once and stop calling the engine; do not retry `start`. The process cannot recover it.
 2. **Leave a faulted file-backed session's file.** `retrieveSamples` refuses to read it, so
    `finalizeStorage()` does nothing after a fault rather than discard samples nobody has seen. Recovery
    at the next launch returns what the worker wrote before the fault.
@@ -583,8 +594,9 @@ APIs it relies on are unavailable. Every call is a harmless no-op:
 | `delete(_:)` | `.failed(errno: ENOTSUP)` (unreachable: no handle can exist) |
 | `flush`, `finalizeStorage` | `.notFileBacked` |
 | `pause()` / `resume()` | `false` |
-| `isActive`, `isCapturing`, `isPaused`, `isFaulted` | `false` |
-| `faultReason` | `nil` |
+| `state` | `.idle` |
+| `isActive`, `isCapturing` | `false` |
+| `waitUntilInactive` | `true` |
 | `stop` | nothing |
 
 You do not need `#if os(watchOS)` around calls, but there is nothing to profile there.
@@ -594,8 +606,8 @@ You do not need `#if os(watchOS)` around calls, but there is nothing to profile 
 What to do, in one line each, with the section that explains it. The known issues behind the last few are
 tracked in [DECISIONS.md section 8](DECISIONS.md#8-open-issues-and-follow-ups).
 
-1. **`stop()` is not "stopped".** Wait for `isActive == false` before restarting, finalizing or assuming the
-   buffer is quiet; `isCapturing == false` is not enough, and `start` right after `stop` can return
+1. **`stop()` is not "stopped".** Wait with `waitUntilInactive(timeout:)` before restarting, finalizing or
+   assuming the buffer is quiet; `isCapturing == false` is not enough, and `start` right after `stop` can return
    `.previousSessionStopping` or `.started` depending on timing (section 4).
 2. **Retrieve before any successful `start`.** A restart discards the previous samples, and a failed
    file-backed `start` has already torn down the old backing (section 4).
