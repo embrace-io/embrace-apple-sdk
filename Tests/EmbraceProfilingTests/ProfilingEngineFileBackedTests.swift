@@ -401,6 +401,45 @@
             XCTAssertTrue(isComplete)
         }
 
+        // MARK: Real sampler, file-backed
+
+        /// The real worker writing to a file-backed store at 20 Hz: what recovery reads back from the file
+        /// after the store is gone is what retrieveSamples returned from the live session.
+        func test_fileBackedSession_realSampler_recoversWhatRetrieveReturned() throws {
+            let engine = ProfilingEngine.shared
+            let sid = sessionID(0x88)
+            let config = try ProfilingConfiguration(samplingIntervalMs: 50, minSamplingIntervalMs: 10)
+            XCTAssertEqual(engine.start(configuration: config, storage: .file(directory: dir, sessionId: sid)), .started)
+
+            func sampleCount() -> Int {
+                guard case let .success(result, _) = engine.retrieveSamples(from: 0, through: .max) else { return 0 }
+                return result.samples.count
+            }
+            XCTAssertTrue(waitUntil { sampleCount() >= 3 })
+
+            engine.stop()
+            XCTAssertTrue(engine.waitUntilInactive(timeout: 5))
+            let retrieved = engine.retrieveSamples(from: 0, through: .max)
+            guard case let .success(live, liveComplete) = retrieved else {
+                return XCTFail("expected .success, got \(retrieved)")
+            }
+            XCTAssertTrue(liveComplete)
+            XCTAssertGreaterThanOrEqual(live.samples.count, 3)
+
+            engine.resetForTesting()  // unmaps the store without finalizing, as a crash would leave it
+
+            let handle = try XCTUnwrap(engine.recoverableSessions(in: dir).first)
+            XCTAssertEqual(handle.sessionId, sid)
+            guard case let .recovered(recovered, isComplete) = engine.recover(handle) else {
+                return XCTFail("expected .recovered")
+            }
+            XCTAssertTrue(isComplete)
+            XCTAssertEqual(recovered.samples.map(\.timestamp), live.samples.map(\.timestamp))
+            XCTAssertEqual(recovered.samples.map { Array($0.frames) }, live.samples.map { Array($0.frames) })
+            XCTAssertEqual(recovered.samples.map(\.threadState), live.samples.map(\.threadState))
+            XCTAssertEqual(recovered.samples.map(\.flags), live.samples.map(\.flags))
+        }
+
         // MARK: Storage setup failures
 
         /// A storage directory that exists as a regular file cannot be created.
