@@ -23,7 +23,7 @@
 
             // Tear down any existing buffer if capacity changed.
             if let existing = ringBuffer {
-                if configuration.bufferCapacityBytes == activeConfiguration?.bufferCapacityBytes {
+                if configuration.bufferCapacityBytes == activeSession?.configuration.bufferCapacityBytes {
                     if !emb_ring_buffer_reset(existing) {
                         return false
                     }
@@ -52,7 +52,7 @@
                 readBufferSize = capacity
             }
 
-            activeConfiguration = configuration
+            activeSession = ActiveSession(configuration: configuration, storage: .inMemory, paused: false)
             return true
         }
 
@@ -106,7 +106,7 @@
                 readBuffer = nil
             }
             readBufferSize = 0
-            activeConfiguration = nil
+            activeSession = nil
             activeSessionFileName = nil
 
             emb_sampler_reset_for_testing()

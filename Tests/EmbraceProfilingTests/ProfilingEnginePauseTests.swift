@@ -48,7 +48,7 @@
 
         private func currentSampleCount() -> Int {
             switch engine.retrieveSamples(from: 0, through: UInt64.max) {
-            case .success(let pr): return pr.samples.count
+            case .success(let pr, _): return pr.samples.count
             default: return -1
             }
         }

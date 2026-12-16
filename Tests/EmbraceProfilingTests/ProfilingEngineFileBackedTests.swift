@@ -77,7 +77,7 @@
             XCTAssertGreaterThan(handle.byteSize, 0)
 
             let recovery = ProfilingEngine.shared.recover(handle)
-            guard case let .recovered(result) = recovery else {
+            guard case let .recovered(result, _) = recovery else {
                 return XCTFail("expected .recovered, got \(recovery)")
             }
             XCTAssertEqual(result.samples.count, 1)
@@ -106,20 +106,20 @@
             return (path, base)
         }
 
-        func test_recover_cleanFile_doesNotReportStoppedEarly() {
+        func test_recover_cleanFile_isComplete() {
             _ = makeTwoRecordCrashedSessionFile(id: sessionID(0xC1))
             let handle = try! XCTUnwrap(ProfilingEngine.shared.recoverableSessions(in: dir).first)
 
-            guard case let .recovered(result) = ProfilingEngine.shared.recover(handle) else {
+            guard case let .recovered(result, isComplete) = ProfilingEngine.shared.recover(handle) else {
                 return XCTFail("expected .recovered")
             }
             XCTAssertEqual(result.samples.count, 2)
-            XCTAssertFalse(result.recoveryStoppedEarly, "every committed record was read")
+            XCTAssertTrue(isComplete, "every committed record was read")
         }
 
         /// A torn final record (odd seq: the writer died mid-record) stops the walk before write_pos. The
-        /// records before it come back as `.recovered`, flagged as a recovery that stopped early.
-        func test_recover_tornTail_reportsStoppedEarly() throws {
+        /// records before it come back as `.recovered`, flagged as incomplete.
+        func test_recover_tornTail_isNotComplete() throws {
             let (path, base) = makeTwoRecordCrashedSessionFile(id: sessionID(0x70))
             let fh = try XCTUnwrap(FileHandle(forUpdatingAtPath: path))
             try fh.seek(toOffset: 24)  // rec1's seq
@@ -127,12 +127,12 @@
             try fh.close()
 
             let handle = try XCTUnwrap(ProfilingEngine.shared.recoverableSessions(in: dir).first)
-            guard case let .recovered(result) = ProfilingEngine.shared.recover(handle) else {
+            guard case let .recovered(result, isComplete) = ProfilingEngine.shared.recover(handle) else {
                 return XCTFail("expected .recovered")
             }
             XCTAssertEqual(result.samples.count, 1, "the walk stops at the torn second record")
             XCTAssertEqual(result.samples[0].timestamp, base + 100)
-            XCTAssertTrue(result.recoveryStoppedEarly, "the torn record was before write_pos")
+            XCTAssertFalse(isComplete, "the torn record was before write_pos")
         }
 
         func test_recover_exposesRecordFlags() {
@@ -140,7 +140,7 @@
                                    flags: UInt8(EMB_RECORD_FLAG_TRUNCATED | EMB_RECORD_FLAG_IDLE))
             let handle = try! XCTUnwrap(ProfilingEngine.shared.recoverableSessions(in: dir).first)
 
-            guard case let .recovered(result) = ProfilingEngine.shared.recover(handle) else {
+            guard case let .recovered(result, _) = ProfilingEngine.shared.recover(handle) else {
                 return XCTFail("expected .recovered")
             }
             XCTAssertEqual(result.samples.count, 1)
@@ -163,7 +163,8 @@
             guard case let .ioError(errno) = failure else {
                 return XCTFail("expected .ioError, got \(failure)")
             }
-            XCTAssertNotEqual(errno, 0, "ioError should carry the causing errno")
+            XCTAssertNotNil(errno, "ioError should carry the causing errno")
+            XCTAssertNotEqual(errno, 0)
         }
 
         func test_recoverableSessions_skipsFinalizedForRecovery() {
@@ -222,7 +223,7 @@
             // paused → the worker isn't writing, so a direct test write is race-free.
             XCTAssertTrue(engine.writeSampleForTesting(timestamp: 100, frames: [0xAA], threadState: 3 /* waiting */))
 
-            guard case let .success(pr) = engine.retrieveSamples(from: 0, through: .max) else {
+            guard case let .success(pr, _) = engine.retrieveSamples(from: 0, through: .max) else {
                 return XCTFail("retrieve failed")
             }
             XCTAssertEqual(pr.samples.count, 1)
@@ -262,7 +263,7 @@
             // would be tombstoned (.finalized) and recover would return nothing.
             let handle = try! XCTUnwrap(engine.recoverableSessions(in: dir).first)
             XCTAssertEqual(handle.status, .recoverable)
-            guard case let .recovered(result) = engine.recover(handle) else {
+            guard case let .recovered(result, _) = engine.recover(handle) else {
                 return XCTFail("session should still be recoverable; finalize while active must be a no-op")
             }
             XCTAssertEqual(result.samples.count, 1)
@@ -299,23 +300,23 @@
 
             let handle = try! XCTUnwrap(engine.recoverableSessions(in: dir).first)
             XCTAssertEqual(handle.status, .recoverable)
-            guard case let .recovered(result) = engine.recover(handle) else {
+            guard case let .recovered(result, _) = engine.recover(handle) else {
                 return XCTFail("session should still be recoverable; finalize after a fault must be a no-op")
             }
             XCTAssertEqual(result.samples.count, 1)
             XCTAssertEqual(Array(result.frames), [0xAA])
         }
 
-        /// `start` while the previous session is still stopping reports `.samplerBusy`, never
+        /// `start` while the previous session is still stopping reports `.previousSessionStopping`, never
         /// `.alreadyActive`, and does not create the caller's file; a retry once the worker is gone
         /// starts the caller's session in the caller's file.
         ///
         /// A paused worker with a 1 s interval sleeps after its first tick and only sees the stop when it
         /// wakes, which holds STOPPING open for about a second. A stop that lands in the microseconds
         /// before that sleep ends STOPPING at once instead, and the start then returns `.started`; such a
-        /// cycle is stopped and retried with a new session id. `.samplerBusy` also covers the case where
+        /// cycle is stopped and retried with a new session id. `.previousSessionStopping` also covers the case where
         /// the worker exits mid-call: start then stops the fresh session it got on the kept backing.
-        func test_start_whileStopping_returnsSamplerBusy_thenRetryUsesCallersSession() throws {
+        func test_start_whileStopping_returnsPreviousSessionStopping_thenRetryUsesCallersSession() throws {
             let engine = ProfilingEngine.shared
             let config = try ProfilingConfiguration(samplingIntervalMs: 1_000, minSamplingIntervalMs: 10)
             let first = sessionID(0xB0)
@@ -331,14 +332,14 @@
                 engine.stop()
                 let result = engine.start(configuration: config, storage: .file(directory: dir, sessionId: second), paused: true)
                 switch result {
-                case .samplerBusy:
+                case .previousSessionStopping:
                     busySessionId = second
                     XCTAssertFalse(FileManager.default.fileExists(atPath: path(of: second)),
                                    "a busy start must not set up the caller's file")
                 case .started:
                     engine.stop()  // the worker had already exited, so this was a fresh start
                 default:
-                    XCTFail("expected .samplerBusy (or .started if the worker had already exited), got \(result)")
+                    XCTFail("expected .previousSessionStopping (or .started if the worker had already exited), got \(result)")
                 }
 
                 deadline = Date().addingTimeInterval(5)
@@ -354,7 +355,7 @@
 
         /// Forces `emb_sampler_start` to fail after the engine has created the session file: with the
         /// cached main-thread port cleared, a start from a background thread cannot resolve the main
-        /// thread, so the C layer reverts to STOPPED and returns NO_MAIN_THREAD (`.samplerStartFailed`).
+        /// thread, so the C layer reverts to STOPPED and returns NO_MAIN_THREAD (`.samplerStartFailed(.noMainThread)`).
         private func startFileBackedWithoutMainThread(sessionId: ProfilingSessionID) -> ProfilingEngine.StartResult? {
             emb_sampler_set_main_thread_for_testing(0, nil)
             defer {
@@ -387,7 +388,7 @@
         func test_fileBackedStart_samplerStartFails_leavesNoSessionFile() throws {
             let sid = sessionID(0xE1)
 
-            XCTAssertEqual(startFileBackedWithoutMainThread(sessionId: sid), .samplerStartFailed)
+            XCTAssertEqual(startFileBackedWithoutMainThread(sessionId: sid), .samplerStartFailed(.noMainThread))
 
             XCTAssertEqual(try sessionFileNames(), [])
             XCTAssertTrue(ProfilingEngine.shared.recoverableSessions(in: dir).isEmpty)
@@ -409,12 +410,12 @@
             while engine.isActive && Date() < deadline { usleep(1000) }
             XCTAssertFalse(engine.isActive)
 
-            XCTAssertEqual(startFileBackedWithoutMainThread(sessionId: failing), .samplerStartFailed)
+            XCTAssertEqual(startFileBackedWithoutMainThread(sessionId: failing), .samplerStartFailed(.noMainThread))
 
             XCTAssertEqual(try sessionFileNames(), [earlierName])
             let handle = try XCTUnwrap(engine.recoverableSessions(in: dir).first)
             XCTAssertEqual(handle.status, .recoverable)
-            guard case let .recovered(result) = engine.recover(handle) else {
+            guard case let .recovered(result, _) = engine.recover(handle) else {
                 return XCTFail("the earlier session should still be recoverable")
             }
             XCTAssertEqual(result.samples.count, 1)

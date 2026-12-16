@@ -40,16 +40,17 @@ public struct RecoverableSession: Sendable, Equatable {
 /// transient (file still locked under data protection at boot, `EINTR`, `EIO`) → leave it and retry next
 /// launch; `unsupportedVersion` → keep it for a future build that understands the format. Its
 /// `description` is a human-readable one-liner for logs.
-public enum RecoveryFailure: Sendable, CustomStringConvertible {
+public enum RecoveryFailure: Hashable, Sendable, CustomStringConvertible {
     /// The file exists but isn't one of ours (magic mismatch).
     case notOurs
     /// Ours, but written by a newer format version this build doesn't understand, or under another
-    /// page size or pointer size than this process has. Not damaged: keep it.
+    /// page size or pointer size than this process has, or the C layer reported a status this build does
+    /// not know. Not known to be damaged: keep it.
     case unsupportedVersion
     /// Ours and the right version, but failed structural validation.
     case corrupt
-    /// A syscall (open/fstat/pread/mmap) failed; carries the causing `errno` (0 if none was set).
-    case ioError(errno: Int32)
+    /// A syscall (open/fstat/pread/mmap) failed; carries the causing `errno`, or `nil` if none was set.
+    case ioError(errno: Int32?)
 
     public var description: String {
         switch self {
@@ -57,23 +58,27 @@ public enum RecoveryFailure: Sendable, CustomStringConvertible {
         case .unsupportedVersion: return "unsupported format version"
         case .corrupt: return "corrupt (failed validation)"
         case .ioError(let errno):
-            return errno != 0 ? "I/O error (errno \(errno))" : "I/O error"
+            return errno.map { "I/O error (errno \($0))" } ?? "I/O error"
         }
     }
 }
 
 /// Outcome of recovering a single ``RecoverableSession``.
-public enum SessionRecoveryResult: Sendable {
-    /// Parsed successfully; the (possibly empty) samples for this session. If the walk stopped at a torn,
-    /// zeroed or garbage record before the end of the session's data, the samples before it are here and
-    /// ``ProfilingResult/recoveryStoppedEarly`` is `true`.
-    case recovered(ProfilingResult)
+public enum SessionRecoveryResult: Equatable, Sendable {
+    /// Parsed successfully; the (possibly empty) samples for this session, oldest first. `isComplete` is
+    /// `false` when the walk stopped at an untrustworthy record (torn, zeroed or garbage) before the end
+    /// of the session's committed data, so the records after it were dropped; the samples here are still
+    /// valid.
+    ///
+    /// `false` is not a crash signal. The writer seals each record before it advances the committed end,
+    /// so a record a crash interrupted lies past that end and an ordinary crash reports `true`. `false`
+    /// means damage inside the committed data, such as power loss with the control page written back
+    /// ahead of the data pages, or corruption.
+    case recovered(ProfilingResult, isComplete: Bool)
     /// The file was cleanly finalized — nothing to recover.
     case finalized
     /// The file could not be parsed. Carries a typed ``RecoveryFailure`` so callers can act on the cause.
     case unreadable(RecoveryFailure)
-    /// Profiling is not supported on this platform (e.g. watchOS).
-    case notSupported
 }
 
 #if !os(watchOS)
@@ -99,15 +104,15 @@ public enum SessionRecoveryResult: Sendable {
     }
 
     /// Map a C recovery status (+ threaded `errno`) to a typed ``RecoveryFailure``. Only called for the
-    /// non-success, non-finalized statuses; an unexpected value is treated as `corrupt` (discardable)
-    /// rather than inventing a case, since the file is unusable by this build either way.
+    /// non-success, non-finalized statuses. A status this build does not know maps to `unsupportedVersion`,
+    /// so the file is kept for a build that does rather than treated as safe to delete.
     private func recoveryFailure(_ status: emb_profile_recover_status_t, errno errnoValue: Int32)
         -> RecoveryFailure {
         switch status {
         case EMB_PROFILE_RECOVER_NOT_OURS: return .notOurs
-        case EMB_PROFILE_RECOVER_UNSUPPORTED: return .unsupportedVersion
-        case EMB_PROFILE_RECOVER_IO_ERROR: return .ioError(errno: errnoValue)
-        default: return .corrupt
+        case EMB_PROFILE_RECOVER_CORRUPT: return .corrupt
+        case EMB_PROFILE_RECOVER_IO_ERROR: return .ioError(errno: errnoValue == 0 ? nil : errnoValue)
+        default: return .unsupportedVersion
         }
     }
 
@@ -186,12 +191,14 @@ extension ProfilingEngine {
     /// Recover one session's samples. **Read-only** — never writes, tombstones, or deletes the file.
     /// Runs synchronously; call it off the main thread. Recovering a `.finalized` handle returns
     /// ``SessionRecoveryResult/finalized``. A recovery that stopped at a damaged record before the end of
-    /// the session's committed data still returns `.recovered`, with
-    /// ``ProfilingResult/recoveryStoppedEarly`` set. An ordinary crash does not cause that: see
-    /// ``ProfilingResult/recoveryStoppedEarly``.
+    /// the session's committed data still returns `.recovered`, with `isComplete` false. An ordinary
+    /// crash does not cause that: see ``SessionRecoveryResult/recovered(_:isComplete:)``.
+    ///
+    /// On watchOS no handle can exist (``recoverableSessions(in:)`` lists none); this returns
+    /// `.unreadable(.ioError(errno: ENOTSUP))` there.
     public func recover(_ session: RecoverableSession) -> SessionRecoveryResult {
         #if os(watchOS)
-            return .notSupported
+            return .unreadable(.ioError(errno: ENOTSUP))
         #else
             let sink = FileSink()
             var errnoOut: Int32 = 0
@@ -201,7 +208,7 @@ extension ProfilingEngine {
             }
             switch status {
             case EMB_PROFILE_RECOVER_OK:
-                return .recovered(ProfilingResult(samples: sink.samples, frames: sink.frames, recoveryStoppedEarly: stoppedEarly))
+                return .recovered(ProfilingResult(samples: sink.samples, frames: sink.frames), isComplete: !stoppedEarly)
             case EMB_PROFILE_RECOVER_FINALIZED:
                 return .finalized
             default:

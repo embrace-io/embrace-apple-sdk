@@ -18,7 +18,7 @@ import Foundation  // URL / FileManager / String(format:) — used in the public
 ///
 /// - Note: On watchOS this is a no-op; Mach thread APIs are unavailable.
 /// Concurrency contract: all mutable state (`ringBuffer`, `readBuffer`,
-/// `readBufferSize`, `activeConfiguration`, `store`, `activeSessionFileName`) is
+/// `readBufferSize`, `activeSession`, `store`, `activeSessionFileName`) is
 /// protected by `gate` (atomic CAS flag). The C sampler
 /// manages its own thread safety via atomic state machine transitions.
 ///
@@ -36,53 +36,125 @@ public final class ProfilingEngine: @unchecked Sendable {
     /// File extension (without the leading dot) for a persisted profiling session file.
     internal static let sessionFileExtension = "embprof"
 
+    /// The session the sampler is running, as the `start` that began it asked for it.
+    public struct ActiveSession: Hashable, Sendable {
+        /// The configuration the session was started with.
+        public let configuration: ProfilingConfiguration
+        /// Where the session keeps its samples.
+        public let storage: ProfilingStorage
+        /// The `paused` argument the session was started with. Whether it is paused now is ``ProfilingEngine/isCapturing``.
+        public let paused: Bool
+    }
+
+    /// Why a buffer the engine needs could not be allocated, in either storage mode.
+    public enum ResourceAllocationFailure: Hashable, Sendable {
+        /// The in-memory ring buffer (a double-mapped VM region) could not be created. `kernReturn` is the
+        /// `kern_return_t` of the Mach call that failed.
+        case ringBuffer(kernReturn: Int32)
+        /// The read buffer that ``ProfilingEngine/retrieveSamples(from:through:)`` copies into, `byteCount`
+        /// bytes (the ring's capacity), could not be allocated. `errno` is what `malloc` set.
+        case readBuffer(byteCount: Int, errno: Int32)
+    }
+
+    /// Why a file-backed session's storage could not be set up.
+    public enum StorageFailure: Hashable, Sendable {
+        /// The step of creating the session file's store that failed (the C `emb_profile_store_stage_t`).
+        public enum Stage: Hashable, Sendable {
+            /// The path or capacity was rejected.
+            case invalidArguments
+            /// `open(2)` of the session file failed (it refuses to follow a symlink).
+            case open
+            /// The file could not be put in data-protection class B, or reads back as class A.
+            case protection
+            /// Pre-sizing the file with `ftruncate(2)` failed (for example, the disk is full).
+            case ftruncate
+            /// Reserving the address space failed.
+            case reserve
+            /// Mapping the data region, its alias or the footer failed.
+            case map
+            /// Allocating the store's bookkeeping failed.
+            case alloc
+            /// The C layer reported no stage, or one this build does not know.
+            case unknown(rawValue: UInt32)
+        }
+
+        /// Creating `directory` failed. `description` and `code` are the thrown error's
+        /// `localizedDescription` and `NSError` code.
+        case createDirectory(description: String, code: Int)
+        /// Creating the session file's store failed at `stage`. `errno` is the failing call's error
+        /// number, 0 for a protection class read back as A. The store removed the file it created.
+        case createStore(stage: Stage, errno: Int32)
+        /// The store was created but returned no ring buffer. The engine removed the file.
+        case storeBufferUnavailable
+    }
+
+    /// Why the C sampler refused to start.
+    public enum SamplerStartFailure: Hashable, Sendable {
+        /// The main thread's Mach port is not known: the module was loaded off the main thread and no
+        /// `start` has run on it yet. Call `start` once from the main thread.
+        case noMainThread
+        /// The sampler's frame buffer could not be allocated.
+        case noMemory
+        /// The worker thread could not be created. `errno` is the error `pthread_create` returned.
+        case threadCreateFailed(errno: Int32)
+        /// The sampler rejected the engine's arguments. A bug in the engine, not something the caller can fix.
+        case invalidArguments
+    }
+
     /// Result of calling ``start(configuration:storage:paused:)``.
     public enum StartResult: Equatable, Sendable {
         /// This call started a fresh session.
         case started
-        /// The sampler is already running with the same sampler configuration, or a previous start's
-        /// session is still coming up (its configuration is not compared then). Nothing was changed:
-        /// `storage` and `bufferCapacityBytes` were ignored. Never returned for a session
-        /// this call started, nor while a previous session is stopping (that is ``samplerBusy``).
-        case alreadyActive
-        /// Another caller is currently starting.
-        case operationInProgress
-        /// Ring buffer allocation failed.
-        case bufferCreationFailed
-        /// The underlying C sampler failed to start.
-        case samplerStartFailed
-        /// A previous sampler session is still shutting down (stopping, or not yet reaped), or a same-capacity
-        /// in-memory restart could not reset the buffer because a reader was inside it. Nothing was started
-        /// for the caller. Poll ``isActive`` until `false`, then try again.
-        case samplerBusy
-        /// The sampler is already running with a different configuration.
-        case configMismatch
-        /// The sampler has entered an unrecoverable faulted state (bug or broken runtime).
-        /// The associated string describes the fault reason.
+        /// A session is already running with the same configuration and `paused` argument, or a previous
+        /// start's session is still coming up (neither is compared then). Nothing was changed: this call's
+        /// `storage` and `bufferCapacityBytes` were ignored. Carries the session that is running. Never
+        /// returned for a session this call started, nor while a previous session is stopping (that is
+        /// ``previousSessionStopping``).
+        case alreadyActive(ActiveSession)
+        /// Another call held the engine's gate past the timeout (a concurrent `start`, `retrieveSamples`,
+        /// `flush`, `finalizeStorage`, listing or `delete`), or an in-memory restart with the same capacity
+        /// could not reset the buffer because a reader was inside it. Nothing was changed. Retry shortly.
+        case busy
+        /// A previous session is still shutting down (stopping, or its worker not yet reaped). Nothing was
+        /// started and no backing was set up for this call. Wait until ``isActive`` is `false`, then try again.
+        case previousSessionStopping
+        /// The sampler is running with a different configuration or `paused` argument. Carries the session
+        /// that is running.
+        case configMismatch(active: ActiveSession)
+        /// A ring buffer or read buffer could not be allocated. The engine is left with no backing.
+        case resourceAllocationFailed(ResourceAllocationFailure)
+        /// File-backed only: the session's directory or file could not be set up. The engine is left with
+        /// no backing.
+        case storageSetupFailed(StorageFailure)
+        /// The C sampler refused to start. A file this call created was removed.
+        case samplerStartFailed(SamplerStartFailure)
+        /// The sampler has entered an unrecoverable faulted state (bug or broken runtime). The associated
+        /// string describes the fault, with the Mach error when a thread suspend or resume failed.
         case faulted(reason: String)
-        /// File-backed storage setup failed (mkdir/open/ftruncate/mmap). The associated
-        /// string describes the cause (e.g. an errno). Only returned for file-backed starts.
-        case storageSetupFailed(reason: String)
-        /// Profiling is not supported on this platform (e.g. watchOS).
+        /// Profiling is not supported on this platform (watchOS).
         case notSupported
     }
 
     /// Result of calling ``retrieveSamples(from:through:)``.
     public enum RetrieveResult: Equatable, Sendable {
-        /// Samples were successfully retrieved (may be empty if none match the time range).
-        case success(ProfilingResult)
-        /// The engine has not been started (no buffers allocated).
-        case notStarted
-        /// Another operation (start or retrieve) is in progress. Retry shortly.
+        /// The samples in the range, oldest first (empty if none match). `isComplete` is `false` when the
+        /// read returned fewer samples than the range held: it met a record it could not trust, or the
+        /// writer evicted part of the range while it read. The samples returned are valid either way.
+        case success(ProfilingResult, isComplete: Bool)
+        /// Another call held the engine's gate past the timeout, or the buffer was being reset. Retry shortly.
         case busy
-        /// The sampler has entered an unrecoverable faulted state (bug or broken runtime).
-        /// The associated string describes the fault reason.
+        /// The engine has no buffer: never started (always so on watchOS), or its backing was torn down.
+        case notStarted
+        /// The sampler has entered an unrecoverable faulted state (bug or broken runtime). The associated
+        /// string describes the fault.
         case faulted(reason: String)
-        /// Profiling is not supported on this platform (e.g. watchOS).
-        case notSupported
+        /// The ring buffer's positions are inconsistent, so nothing could be read. A bug or memory
+        /// corruption; the next start resets or replaces the buffer.
+        case corrupt
     }
 
-    internal var activeConfiguration: ProfilingConfiguration?
+    /// The running session's configuration, storage and `paused` argument; nil when the engine has no backing.
+    internal var activeSession: ActiveSession?
 
     #if !os(watchOS)
         internal var ringBuffer: OpaquePointer?
@@ -145,8 +217,7 @@ public final class ProfilingEngine: @unchecked Sendable {
         #if os(watchOS)
             return nil
         #else
-            guard let cStr = emb_sampler_get_fault_reason() else { return nil }
-            return String(cString: cStr)
+            return faultDescription()
         #endif
     }
 
@@ -186,12 +257,22 @@ public final class ProfilingEngine: @unchecked Sendable {
     internal func releaseBackingGate() {
         emb_atomic_bool_store(gateIsAcquired, false, .release)
     }
+
+    /// The sampler's fault reason, or nil if it is not faulted. When the fault was a failed
+    /// `thread_suspend` or `thread_resume`, the Mach error is appended, as in
+    /// `thread_suspend failed (kern_return_t 268435459)`.
+    private func faultDescription() -> String? {
+        guard let cStr = emb_sampler_get_fault_reason() else { return nil }
+        let reason = String(cString: cStr)
+        let kr = emb_sampler_get_fault_kern_return()
+        return kr == KERN_SUCCESS ? reason : "\(reason) (kern_return_t \(kr))"
+    }
     #endif
 
     /// Start sampling.
     ///
-    /// If another caller holds the engine's gate (a concurrent `start`, `stop`, `retrieveSamples`
-    /// and so on), this waits up to about 10 ms and then returns `.operationInProgress` rather
+    /// If another caller holds the engine's gate (a concurrent `start`, `retrieveSamples`
+    /// and so on), this waits up to about 10 ms and then returns ``StartResult/busy`` rather
     /// than blocking further. Not suitable for hot-path use; uncontested acquisition is
     /// sub-microsecond.
     ///
@@ -218,12 +299,12 @@ public final class ProfilingEngine: @unchecked Sendable {
         #if os(watchOS)
             return .notSupported
         #else
-            if let reason = faultReason {
+            if let reason = faultDescription() {
                 return .faulted(reason: reason)
             }
 
             guard acquireBackingGate() else {
-                return .operationInProgress
+                return .busy
             }
             defer { releaseBackingGate() }
 
@@ -243,10 +324,10 @@ public final class ProfilingEngine: @unchecked Sendable {
             // only after the code below had reset or replaced the backing and destroyed the previous
             // session's samples. Refuse first. STOPPED is stable while we hold the gate.
             if !backingInUse && emb_sampler_get_state() != EMB_SAMPLER_STOPPED {
-                if let reason = faultReason {
+                if let reason = faultDescription() {
                     return .faulted(reason: reason)
                 }
-                return .samplerBusy
+                return .previousSessionStopping
             }
 
             let createdNewBacking: Bool
@@ -269,7 +350,7 @@ public final class ProfilingEngine: @unchecked Sendable {
                 // IN-MEMORY. If we were previously file-backed, drop the store first.
                 if store != nil { tearDownBacking() }
                 if let existing = ringBuffer,
-                    configuration.bufferCapacityBytes == activeConfiguration?.bufferCapacityBytes {
+                    configuration.bufferCapacityBytes == activeSession?.configuration.bufferCapacityBytes {
                     // Same-capacity restart: reuse the buffer. Retry briefly — the Dekker protocol in
                     // reset can fail if a concurrent reader is briefly inside read_range.
                     var resetOK = false
@@ -277,13 +358,13 @@ public final class ProfilingEngine: @unchecked Sendable {
                         if emb_ring_buffer_reset(existing) { resetOK = true; break }
                         usleep(200)
                     }
-                    if !resetOK { return .samplerBusy }
+                    if !resetOK { return .busy }
                     createdNewBacking = false
                 } else {
                     // First start, or capacity changed → fresh in-memory buffer.
                     if ringBuffer != nil { tearDownBacking() }
-                    guard setUpInMemoryBuffer(configuration: configuration) else {
-                        return .bufferCreationFailed
+                    if let failure = setUpInMemoryBuffer(configuration: configuration) {
+                        return .resourceAllocationFailed(failure)
                     }
                     createdNewBacking = true
                 }
@@ -301,7 +382,8 @@ public final class ProfilingEngine: @unchecked Sendable {
                 start_paused: paused
             )
 
-            let startResult = emb_sampler_start(ringBuffer, config, nil)
+            var startErrno: Int32 = 0
+            let startResult = emb_sampler_start(ringBuffer, config, &startErrno)
 
             if startResult != EMB_SAMPLER_START_OK, createdNewBacking {
                 tearDownBacking()
@@ -314,7 +396,7 @@ public final class ProfilingEngine: @unchecked Sendable {
             case EMB_SAMPLER_START_OK:
                 // OK always means this call started a fresh session.
                 guard backingInUse else {
-                    activeConfiguration = configuration
+                    activeSession = ActiveSession(configuration: configuration, storage: storage, paused: paused)
                     return .started
                 }
                 // The worker we saw as active exited after the snapshot, so the fresh session is running
@@ -322,35 +404,68 @@ public final class ProfilingEngine: @unchecked Sendable {
                 // asked for. Stop it rather than report it as theirs. A worker still
                 // in STARTING sees STOPPING and exits without sampling; one that already reached RUNNING
                 // can write about one sample into the kept backing before it sees the stop. The backing
-                // stays as it is (its new worker is alive), and activeConfiguration still describes it.
-                // From the caller's side the sampler was stopping when they called, so report busy:
+                // stays as it is (its new worker is alive), and activeSession still describes it.
+                // From the caller's side the sampler was stopping when they called, so report that:
                 // a retry once isActive is false sets up the backing they asked for.
                 emb_sampler_stop()
-                return .samplerBusy
+                return .previousSessionStopping
             case EMB_SAMPLER_START_ALREADY_RUNNING:
-                // Same sampler config and buffer. activeConfiguration is left alone: it describes the
-                // running session's backing, and the caller's bufferCapacityBytes was not applied.
-                return .alreadyActive
+                // Same sampler config and buffer. activeSession is left alone: it describes the
+                // running session's backing, and the caller's storage and bufferCapacityBytes were not applied.
+                return runningSessionResult { .alreadyActive($0) }
             case EMB_SAMPLER_START_IN_PROGRESS:
                 // STARTING. Swift starts hold the gate until emb_sampler_start() returns, so this is a
                 // previous start that already returned .started and whose worker has not reached RUNNING
                 // yet. The C layer cannot compare configs in this state, so a different configuration
                 // also reports .alreadyActive here rather than .configMismatch.
-                return .alreadyActive
+                return runningSessionResult { .alreadyActive($0) }
             case EMB_SAMPLER_START_BUSY:
                 // STOPPING, ZOMBIE or REAPING: a previous session is going away, nothing runs for the
                 // caller. With backingInUse false this is a reap another thread had not finished.
-                return .samplerBusy
+                return .previousSessionStopping
             case EMB_SAMPLER_START_CONFIG_MISMATCH:
-                return .configMismatch
-            default:
-                if let reason = faultReason {
+                return runningSessionResult { .configMismatch(active: $0) }
+            case EMB_SAMPLER_START_FAULTED:
+                return .faulted(reason: faultDescription() ?? Self.missingFaultReason)
+            case EMB_SAMPLER_START_NO_MAIN_THREAD:
+                return .samplerStartFailed(.noMainThread)
+            case EMB_SAMPLER_START_NO_MEMORY:
+                return .samplerStartFailed(.noMemory)
+            case EMB_SAMPLER_START_THREAD_CREATE_FAILED:
+                // err_out 0: the worker was created but could not be resumed, and the sampler is now
+                // FAULTED, which is permanent. Report it as such.
+                if startErrno == 0, let reason = faultDescription() {
                     return .faulted(reason: reason)
                 }
-                return .samplerStartFailed
+                return .samplerStartFailed(.threadCreateFailed(errno: startErrno))
+            case EMB_SAMPLER_START_INVALID_ARGS:
+                // A NULL buffer or a config emb_sampler_config_validate rejects: ProfilingConfiguration
+                // validates the same rules and every path above leaves a buffer, so this is an engine bug.
+                return .samplerStartFailed(.invalidArguments)
+            default:
+                // Not a value emb_sampler_start returns (3, the retired ERROR, included).
+                if let reason = faultDescription() {
+                    return .faulted(reason: reason)
+                }
+                return .samplerStartFailed(.invalidArguments)
             }
         #endif
     }
+
+    #if !os(watchOS)
+    /// Reported by `.faulted` when the C layer says FAULTED but gives no reason (it always gives one).
+    private static let missingFaultReason = "no reason given"
+
+    /// Wraps ``activeSession`` for a C result that says a session is running: ALREADY_RUNNING, IN_PROGRESS
+    /// or CONFIG_MISMATCH. The sampler leaves STOPPED only through a `start` that returned `.started` and
+    /// set activeSession, and the backing (with activeSession) is torn down only while it is inactive, so
+    /// activeSession is set whenever those come back. Should that ever not hold, the call reports `.busy`
+    /// rather than invent a session.
+    private func runningSessionResult(_ make: (ActiveSession) -> StartResult) -> StartResult {
+        guard let activeSession else { return .busy }
+        return make(activeSession)
+    }
+    #endif
 
     #if !os(watchOS)
     /// Tear down whatever backing exists (in-memory ring buffer or file-backed store) + the read buffer.
@@ -368,24 +483,27 @@ public final class ProfilingEngine: @unchecked Sendable {
         if let ptr = readBuffer { free(ptr) }
         readBuffer = nil
         readBufferSize = 0
-        activeConfiguration = nil
+        activeSession = nil
         activeSessionFileName = nil
     }
 
-    /// Create a fresh in-memory ring buffer + read buffer. Returns false on allocation failure.
-    private func setUpInMemoryBuffer(configuration: ProfilingConfiguration) -> Bool {
-        guard let buffer = emb_ring_buffer_create(Int(configuration.bufferCapacityBytes), nil) else {
-            return false
+    /// Create a fresh in-memory ring buffer + read buffer. Returns nil on success, or what could not be
+    /// allocated (the engine is left with no new backing).
+    private func setUpInMemoryBuffer(configuration: ProfilingConfiguration) -> ResourceAllocationFailure? {
+        var kr: kern_return_t = KERN_SUCCESS
+        guard let buffer = emb_ring_buffer_create(Int(configuration.bufferCapacityBytes), &kr) else {
+            return .ringBuffer(kernReturn: kr)
         }
         let capacity = emb_ring_buffer_capacity(buffer)
         guard let rb = malloc(capacity) else {
+            let mallocErrno = errno
             emb_ring_buffer_destroy(buffer)
-            return false
+            return .readBuffer(byteCount: capacity, errno: mallocErrno)
         }
         ringBuffer = buffer
         readBuffer = UnsafeMutableRawPointer(rb)
         readBufferSize = capacity
-        return true
+        return nil
     }
 
     /// Create a file-backed store + read buffer in `directory`. Returns nil on success, or a failing
@@ -396,33 +514,36 @@ public final class ProfilingEngine: @unchecked Sendable {
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         } catch {
-            return .storageSetupFailed(reason: "mkdir failed: \(error.localizedDescription)")
+            return .storageSetupFailed(.createDirectory(description: error.localizedDescription, code: (error as NSError).code))
         }
 
         let fileName = Self.sessionFileName(for: sessionId)
         let path = directory.appendingPathComponent(fileName).path
 
         var err: Int32 = 0
+        var stage = EMB_PROFILE_STORE_STAGE_NONE
         // A session id is always 16 bytes; the C parameter requires that many, never NULL.
         let sid = sessionId.bytes
         let storePtr: OpaquePointer? = path.withCString { cpath in
-            emb_profile_store_create(cpath, Int(configuration.bufferCapacityBytes), sid, &err, nil)
+            emb_profile_store_create(cpath, Int(configuration.bufferCapacityBytes), sid, &err, &stage)
         }
         guard let storePtr else {
-            return .storageSetupFailed(reason: "store create failed (errno \(err))")
+            // The store removes any file it created before it fails.
+            return .storageSetupFailed(.createStore(stage: Self.storageStage(stage), errno: err))
         }
         // From here on the store has created the file and committed its identity, so each failure below
         // also removes the file: it holds no samples, and next launch would list it as recoverable.
         guard let buf = emb_profile_store_buffer(storePtr) else {
             emb_profile_store_destroy(storePtr)
             removeSessionFile(at: URL(fileURLWithPath: path))
-            return .storageSetupFailed(reason: "store buffer unavailable")
+            return .storageSetupFailed(.storeBufferUnavailable)
         }
         let capacity = emb_ring_buffer_capacity(buf)
         guard let rb = malloc(capacity) else {
+            let mallocErrno = errno
             emb_profile_store_destroy(storePtr)
             removeSessionFile(at: URL(fileURLWithPath: path))
-            return .storageSetupFailed(reason: "read-buffer allocation failed (\(capacity) bytes)")
+            return .resourceAllocationFailed(.readBuffer(byteCount: capacity, errno: mallocErrno))
         }
         store = storePtr
         ringBuffer = buf
@@ -430,6 +551,20 @@ public final class ProfilingEngine: @unchecked Sendable {
         readBufferSize = capacity
         activeSessionFileName = fileName
         return nil
+    }
+
+    /// The public form of the C store's failing stage.
+    private static func storageStage(_ stage: emb_profile_store_stage_t) -> StorageFailure.Stage {
+        switch stage {
+        case EMB_PROFILE_STORE_STAGE_INVALID_ARGS: return .invalidArguments
+        case EMB_PROFILE_STORE_STAGE_OPEN: return .open
+        case EMB_PROFILE_STORE_STAGE_PROTECTION: return .protection
+        case EMB_PROFILE_STORE_STAGE_FTRUNCATE: return .ftruncate
+        case EMB_PROFILE_STORE_STAGE_RESERVE: return .reserve
+        case EMB_PROFILE_STORE_STAGE_MAP: return .map
+        case EMB_PROFILE_STORE_STAGE_ALLOC: return .alloc
+        default: return .unknown(rawValue: UInt32(truncatingIfNeeded: stage.rawValue))
+        }
     }
 
     /// The file name of a file-backed session: its id's hex string plus ``sessionFileExtension``.
@@ -597,8 +732,9 @@ public final class ProfilingEngine: @unchecked Sendable {
     /// restart with the same capacity resets the existing buffer, any other start replaces it, and a
     /// file-backed start always creates a new session file. This happens even if that start then
     /// fails. A start that finds the sampler still active (it returns `.alreadyActive`, `.configMismatch`
-    /// or `.samplerBusy`) leaves the samples alone, though in the rare `.samplerBusy` case where the old
-    /// worker exits mid-call, about one sample of a session that start stops at once can be added.
+    /// or `.previousSessionStopping`) leaves the samples alone, though in the rare `.previousSessionStopping`
+    /// case where the old worker exits mid-call, about one sample of a session that start stops at once can
+    /// be added.
     /// Retrieve what you need before starting again.
     ///
     /// - Note: This method acquires an internal gate using a sleep-based
@@ -612,9 +748,9 @@ public final class ProfilingEngine: @unchecked Sendable {
     /// - Returns: A ``RetrieveResult`` indicating the outcome.
     public func retrieveSamples(from startTime: UInt64, through endTime: UInt64) -> RetrieveResult {
         #if os(watchOS)
-            return .notSupported
+            return .notStarted
         #else
-            if let reason = faultReason {
+            if let reason = faultDescription() {
                 return .faulted(reason: reason)
             }
 
@@ -629,8 +765,30 @@ public final class ProfilingEngine: @unchecked Sendable {
                                                     readBuffer.assumingMemoryBound(to: UInt8.self),
                                                     readBufferSize)
 
+            // Whether the C read returned every record of the range; the parse below can still stop short.
+            let readEveryRecord: Bool
+            switch result.status {
+            case EMB_RING_READ_OK:
+                readEveryRecord = !result.stopped_early
+            case EMB_RING_READ_TRUNCATED:
+                // The output buffer was too small. It is the ring's capacity, so this does not happen.
+                readEveryRecord = false
+            case EMB_RING_READ_EMPTY:
+                return .success(ProfilingResult(samples: [], frames: []), isComplete: true)
+            case EMB_RING_READ_RESETTING:
+                return .busy
+            case EMB_RING_READ_CORRUPT:
+                return .corrupt
+            case EMB_RING_READ_BAD_ARGS:
+                // A NULL buffer or an empty output: both exist above, so this means there is nothing to read.
+                return .notStarted
+            default:
+                // Not a status this build knows: nothing it returned can be trusted.
+                return .corrupt
+            }
+
             guard result.record_count > 0 else {
-                return .success(ProfilingResult(samples: [], frames: []))
+                return .success(ProfilingResult(samples: [], frames: []), isComplete: readEveryRecord)
             }
 
             let headerSize = MemoryLayout<emb_ring_record_header_t>.size
@@ -691,7 +849,10 @@ public final class ProfilingEngine: @unchecked Sendable {
                 offset += recordSize
             }
 
-            return .success(ProfilingResult(samples: samples, frames: frames))
+            // Each pass stops at an implausible or overrunning record, so fewer samples than records means
+            // the parse dropped the rest.
+            return .success(ProfilingResult(samples: samples, frames: frames),
+                            isComplete: readEveryRecord && samples.count == result.record_count)
         #endif
     }
 

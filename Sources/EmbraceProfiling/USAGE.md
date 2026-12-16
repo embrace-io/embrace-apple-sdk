@@ -65,7 +65,7 @@ func profileOnce() {
     engine.stop()                                // non-blocking
     // Poll `engine.isActive` until it is false before restarting (section 4).
 
-    if case let .success(result) = engine.retrieveSamples(from: 0, through: end) {
+    if case let .success(result, _) = engine.retrieveSamples(from: 0, through: end) {
         for sample in result.samples {
             let addresses = result.frames(for: sample)   // top of stack first
             print(sample.timestamp, sample.threadState, addresses.count)
@@ -138,14 +138,14 @@ on for at most 10 ms). With `.inMemory` storage it does no filesystem I/O.
 | Result | Meaning | What to do |
 |---|---|---|
 | `.started` | This call began a fresh session. The worker reaches `RUNNING` asynchronously, so `isCapturing` can be `false` for a moment; `pause()` and `resume()` already work. | Nothing. |
-| `.alreadyActive` | A session is already running with the same configuration and `paused` argument, or a previous `start`'s session is still coming up (neither is compared then). Nothing changed: `storage` and `bufferCapacityBytes` were **ignored**. Never returned while the previous session is stopping. | Treat as success. |
-| `.operationInProgress` | Another thread holds the internal gate (a concurrent `start`, `retrieveSamples`, `flush`, `finalizeStorage` or `recoverableSessions`/`delete`) for more than 10 ms. | Retry shortly. |
-| `.bufferCreationFailed` | In-memory only: the ring buffer or the read buffer could not be allocated. | Treat as memory pressure; try a smaller `bufferCapacityBytes` later, not in a loop. |
-| `.samplerStartFailed` | The C sampler refused: thread creation failed, or the main thread's Mach port is not known (section 8). | Log it. Do not loop. |
-| `.samplerBusy` | The previous session is still being stopped and reaped (`STOPPING` or later, including another thread mid-reap), or an in-memory restart could not reset the buffer because a reader was inside it. Nothing was started and no backing was set up for this call; apart from the reset case, the previous session's samples are untouched. | Poll `isActive` until `false`, then retry once. |
-| `.configMismatch` | The sampler is running with a different configuration or `paused` argument. | `stop()`, wait until `!isActive`, start again. |
+| `.alreadyActive(ActiveSession)` | A session is already running with the same configuration and `paused` argument, or a previous `start`'s session is still coming up (neither is compared then). Nothing changed: `storage` and `bufferCapacityBytes` were **ignored**. The associated `ActiveSession` is the running session's `configuration`, `storage` and `paused`. Never returned while the previous session is stopping. | Treat as success, checking `storage` if you need your own file. |
+| `.busy` | Another thread held the internal gate (a concurrent `start`, `retrieveSamples`, `flush`, `finalizeStorage` or `recoverableSessions`/`delete`) for more than 10 ms, or an in-memory restart with the same capacity could not reset the buffer because a reader was inside it. Nothing changed. | Retry shortly. |
+| `.previousSessionStopping` | The previous session is still being stopped and reaped (`STOPPING` or later, including another thread mid-reap). Nothing was started, no backing was set up for this call, and the previous session's samples are untouched. | `waitUntilInactive`, then retry once. |
+| `.configMismatch(active:)` | The sampler is running with a different configuration or `paused` argument; `active` is the running session. | `stop()`, wait until `!isActive`, start again. |
+| `.resourceAllocationFailed(_)` | `.ringBuffer(kernReturn:)`: the in-memory ring could not be mapped. `.readBuffer(byteCount:errno:)`: the read buffer (the ring's size, either mode) could not be allocated. The engine is left with **no backing**. | Treat as memory pressure; try a smaller `bufferCapacityBytes` later, not in a loop. |
+| `.storageSetupFailed(_)` | File-backed only. `.createDirectory(description:code:)`: the directory could not be created. `.createStore(stage:errno:)`: the session file could not be created, opened, protected, sized or mapped, `stage` says which. `.storeBufferUnavailable`: an internal inconsistency. The engine is left with **no backing** and no file. | Fix the cause (disk full, bad path) before retrying. Do not loop. |
+| `.samplerStartFailed(_)` | The C sampler refused. `.noMainThread`: the main thread's Mach port is not known (section 8). `.noMemory`: its frame buffer could not be allocated. `.threadCreateFailed(errno:)`: the worker thread could not be created. `.invalidArguments`: an engine bug. | Log it. Do not loop. |
 | `.faulted(reason:)` | The sampler is permanently faulted (section 9). | Stop trying for this process. |
-| `.storageSetupFailed(reason:)` | File-backed only: mkdir failed, the store could not be created (the reason carries `errno`), or the read buffer could not be allocated. The engine is left with **no backing**. | Fix the cause (disk full, bad path) before retrying. Do not loop. |
 | `.notSupported` | watchOS. | Nothing to do. |
 
 ### Stopping and restarting
@@ -237,11 +237,11 @@ func retrieveSamples(from startTime: UInt64, through endTime: UInt64) -> Profili
 
 | Result | Meaning | What to do |
 |---|---|---|
-| `.success(ProfilingResult)` | The samples whose timestamp is in `[startTime, endTime]` (**both ends inclusive**), oldest first. Empty if none match, or if `startTime > endTime`. | Use it. |
-| `.notStarted` | The engine has no buffer: never started, or its backing was torn down. | Nothing to read. |
-| `.busy` | The internal gate was held for more than 10 ms. | Retry shortly. |
+| `.success(ProfilingResult, isComplete:)` | The samples whose timestamp is in `[startTime, endTime]` (**both ends inclusive**), oldest first. Empty if none match, or if `startTime > endTime`. `isComplete` is `false` when the read returned fewer samples than the range held: it met a record it could not trust, or the writer evicted part of the range while it read. What is returned is valid either way. | Use it. |
+| `.notStarted` | The engine has no buffer: never started, its backing was torn down, or watchOS. | Nothing to read. |
+| `.busy` | The internal gate was held for more than 10 ms, or the buffer was being reset. | Retry shortly. |
 | `.faulted(reason:)` | The sampler faulted. **Returned even for samples captured before the fault.** | See section 9. |
-| `.notSupported` | watchOS. | |
+| `.corrupt` | The ring buffer's positions are inconsistent, so nothing could be read. A bug or memory corruption. | Log it. The next `start` resets or replaces the buffer. |
 
 Retrieval is a **non-destructive copy**. You can call it repeatedly, while running, paused or stopped, and
 the same samples come back until the ring overwrites them. It is not per-session filtering: it returns
@@ -254,7 +254,6 @@ allocates in proportion to the result.
 public struct ProfilingResult {
     public let samples: [ProfilingSample]
     public let frames: [UInt]
-    public let recoveryStoppedEarly: Bool   // recover(_:) only; always false from retrieveSamples
     public func frames(for sample: ProfilingSample) -> ArraySlice<UInt>
 }
 public struct ProfilingSample {
@@ -347,8 +346,9 @@ DispatchQueue.global(qos: .utility).async {                  // never on the mai
   session**: the file is created with `O_TRUNC`, so reusing an id destroys the earlier file's contents.
 - **`start` does blocking filesystem work on the calling thread** (`createDirectory`, `open`, `ftruncate`,
   `mmap`, `mprotect`) and never hops to another queue. Call it off the main thread.
-- A `start` on a running engine returns `.alreadyActive` (or `.configMismatch`) and ignores `storage`. On an engine that is still stopping it returns `.samplerBusy` and creates no file; start
-  again once `isActive` is `false`.
+- A `start` on a running engine returns `.alreadyActive` (or `.configMismatch`) and ignores `storage`. On
+  an engine that is still stopping it returns `.previousSessionStopping` and creates no file; start again
+  once `isActive` is `false`.
 - A file-backed `start` that fails after creating its session file (for example `.samplerStartFailed`)
   removes that file, so it is not listed as recoverable next launch. It never removes an earlier
   session's file.
@@ -380,7 +380,7 @@ func stopCleanly(from start: UInt64, through end: UInt64) -> ProfilingResult? {
     let engine = ProfilingEngine.shared
     engine.stop()
     guard waitUntilInactive() else { return nil }            // 1. worker exited; no more writes
-    guard case let .success(result) = engine.retrieveSamples(from: start, through: end)
+    guard case let .success(result, _) = engine.retrieveSamples(from: start, through: end)
     else { return nil }                                      // 2. take the live copy first
     // persist or forward `result` here, then:
     engine.finalizeStorage()                                 // 3. tombstone
@@ -435,27 +435,26 @@ file, so call it off the main thread.
 
 | `SessionRecoveryResult` | Meaning | Action |
 |---|---|---|
-| `.recovered(ProfilingResult)` | Samples parsed, oldest first. May be empty. `recoveryStoppedEarly` is `true` if the walk stopped at a torn or corrupt record and dropped the rest. | Hand them off, then `delete`. |
+| `.recovered(ProfilingResult, isComplete:)` | Samples parsed, oldest first. May be empty. `isComplete` is `false` if the walk stopped at a torn or corrupt record and dropped the rest. | Hand them off, then `delete`. |
 | `.finalized` | Cleanly finalized. | `delete`. |
 | `.unreadable(.notOurs)` | Magic mismatch. | `delete`. |
 | `.unreadable(.corrupt)` | Ours, failed validation. | `delete`. |
-| `.unreadable(.unsupportedVersion)` | Written by a newer build. | Keep it for a build that can read it, subject to your retention. |
-| `.unreadable(.ioError(errno:))` | A syscall failed; often transient. | Leave it and retry next launch. |
-| `.notSupported` | watchOS. | |
+| `.unreadable(.unsupportedVersion)` | Written by a newer build, under another page or pointer size, or a status this build does not know. | Keep it for a build that can read it, subject to your retention. |
+| `.unreadable(.ioError(errno:))` | A syscall failed; often transient. `errno` is `nil` when none was set. | Leave it and retry next launch. |
 
 A torn, zeroed or garbage record inside the committed data stops the walk at that record. Everything before
-it is returned as `.recovered`, with `result.recoveryStoppedEarly == true` to say the rest was dropped. A walk
-that read every committed record, including an empty file, reports `false`. Don't read the flag as "the app
-crashed": the writer seals each record before advancing the committed end, so the record a crash interrupts
-is past that end and an ordinary crash reports `false`. `true` means damage such as power loss with the
-control page written back ahead of the data, or corruption.
+it is returned as `.recovered`, with `isComplete == false` to say the rest was dropped. A walk that read
+every committed record, including an empty file, reports `true`. Don't read `false` as "the app crashed":
+the writer seals each record before advancing the committed end, so the record a crash interrupts is past
+that end and an ordinary crash reports `true`. `false` means damage such as power loss with the control
+page written back ahead of the data, or corruption.
 
 ```swift
 func recoverPreviousSessions(in directory: URL) {
     let engine = ProfilingEngine.shared
     for handle in engine.recoverableSessions(in: directory) {   // oldest first
         switch engine.recover(handle) {                         // one handle at a time
-        case .recovered(let result):
+        case .recovered(let result, _):
             if persist(result, forSession: handle.sessionId) {  // your code
                 engine.delete(handle)
             }
@@ -466,8 +465,6 @@ func recoverPreviousSessions(in directory: URL) {
             case .notOurs, .corrupt:            engine.delete(handle)
             case .unsupportedVersion, .ioError: break           // keep, and let retention decide
             }
-        case .notSupported:
-            break
         }
     }
 }
@@ -510,11 +507,12 @@ thread.
 
 The internal gate is a plain atomic flag, never a kernel-owned lock, so a contended call sleeps and times
 out instead of blocking behind a suspended main thread; that is why contended calls return
-`.operationInProgress` / `.busy` or do nothing. The reasoning is in
+`.busy` or do nothing. The reasoning is in
 [ARCHITECTURE.md section 8](ARCHITECTURE.md#8-concurrency-model).
 
 **The sampler only ever samples the main thread.** If the module was loaded from a background thread
-(such as `dlopen`), the first `start` must come from the main thread, or it returns `.samplerStartFailed`;
+(such as `dlopen`), the first `start` must come from the main thread, or it returns
+`.samplerStartFailed(.noMainThread)`;
 that first call would then also do file I/O on the main thread if it is file-backed. An app that links the
 package normally loads it on the main thread and does not hit this
 ([ARCHITECTURE.md section 4.3](ARCHITECTURE.md#43-emb_sampler--orchestration)).
@@ -553,7 +551,9 @@ APIs it relies on are unavailable. Every call is a harmless no-op:
 
 | API | watchOS |
 |---|---|
-| `start` / `retrieveSamples` / `recover` | `.notSupported` |
+| `start` | `.notSupported` |
+| `retrieveSamples` | `.notStarted` |
+| `recover` | `.unreadable(.ioError(errno: ENOTSUP))` (unreachable: no handle can exist) |
 | `recoverableSessions(in:)` | `[]` |
 | `delete(_:)` | `false` |
 | `pause()` / `resume()` | `false` |
@@ -570,7 +570,7 @@ tracked in [DECISIONS.md section 8](DECISIONS.md#8-open-issues-and-follow-ups).
 
 1. **`stop()` is not "stopped".** Wait for `isActive == false` before restarting, finalizing or assuming the
    buffer is quiet; `isCapturing == false` is not enough, and `start` right after `stop` can return
-   `.samplerBusy` or `.started` depending on timing (section 4).
+   `.previousSessionStopping` or `.started` depending on timing (section 4).
 2. **Retrieve before any successful `start`.** A restart discards the previous samples, and a failed
    file-backed `start` has already torn down the old backing (section 4).
 3. **Finalize last, and only after retrieving.** `finalizeStorage()` discards the on-disk samples, and is a
@@ -587,7 +587,7 @@ tracked in [DECISIONS.md section 8](DECISIONS.md#8-open-issues-and-follow-ups).
 8. **Count pause/resume yourself,** apart from the engine's state, and treat a `false` return as "nothing
    happened" (section 5).
 9. **Treat recovery as lossy.** Timestamps and ASLR slides belong to a dead process; check
-    `recoveryStoppedEarly` for a cut-short session; some files are hidden from the API, so keep your own
+    `isComplete` for a cut-short session; some files are hidden from the API, so keep your own
     directory sweep; `[]` from `recoverableSessions` can mean a contended gate, so retry before concluding
     there is nothing. Process one session at a time and release it (section 7.4).
 10. **Other main-thread suspenders.** The sampler suspends the main thread on every tick. Another sampler

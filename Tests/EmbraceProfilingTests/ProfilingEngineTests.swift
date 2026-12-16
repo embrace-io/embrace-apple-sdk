@@ -127,7 +127,7 @@
             XCTAssertEqual(engine.start(), .started)
             XCTAssertTrue(waitForCapturing(true))
 
-            XCTAssertEqual(engine.start(), .alreadyActive)
+            XCTAssertEqual(engine.start(), .alreadyActive(ProfilingEngine.ActiveSession(configuration: .default, storage: .inMemory, paused: false)))
 
             engine.stop()
             XCTAssertTrue(waitForCapturing(false))
@@ -215,12 +215,13 @@
             }
 
             let result = engine.retrieveSamples(from: 0, through: UInt64.max)
-            guard case .success(let profilingResult) = result else {
+            guard case .success(let profilingResult, let isComplete) = result else {
                 XCTFail("Expected .success, got \(result)")
                 return
             }
 
             XCTAssertEqual(profilingResult.samples.count, 3)
+            XCTAssertTrue(isComplete)
 
             for (i, sample) in profilingResult.samples.enumerated() {
                 XCTAssertEqual(sample.timestamp, testSamples[i].ts)
@@ -241,7 +242,7 @@
                 flags: UInt8(EMB_RECORD_FLAG_IDLE | EMB_RECORD_FLAG_SWAPPED)))
 
             let result = engine.retrieveSamples(from: 0, through: UInt64.max)
-            guard case .success(let pr) = result else {
+            guard case .success(let pr, _) = result else {
                 XCTFail("Expected .success, got \(result)")
                 return
             }
@@ -260,7 +261,7 @@
 
             // Retrieve only timestamps 200..400.
             let result = engine.retrieveSamples(from: 200, through: 400)
-            guard case .success(let profilingResult) = result else {
+            guard case .success(let profilingResult, _) = result else {
                 XCTFail("Expected .success, got \(result)")
                 return
             }
@@ -295,7 +296,7 @@
             XCTAssertTrue(engine.writeSampleForTesting(timestamp: 30, frames: framesC))
 
             let result = engine.retrieveSamples(from: 0, through: UInt64.max)
-            guard case .success(let pr) = result else {
+            guard case .success(let pr, _) = result else {
                 XCTFail("Expected .success, got \(result)")
                 return
             }
@@ -321,7 +322,7 @@
             XCTAssertTrue(waitForCapturing(false))
 
             let result = engine.retrieveSamples(from: 0, through: UInt64.max)
-            guard case .success(let pr) = result else {
+            guard case .success(let pr, _) = result else {
                 XCTFail("Expected .success, got \(result)")
                 return
             }
@@ -351,7 +352,7 @@
                 timestamp: 100, frames: [0xAAAA]))
 
             // Verify the synthetic data is readable.
-            if case .success(let before) = engine.retrieveSamples(
+            if case .success(let before, _) = engine.retrieveSamples(
                 from: 100, through: 100)
             {
                 XCTAssertEqual(before.samples.count, 1)
@@ -366,7 +367,7 @@
 
             // The old synthetic sample (ts=100) should be gone.
             let result = engine.retrieveSamples(from: 100, through: 100)
-            if case .success(let after) = result {
+            if case .success(let after, _) = result {
                 XCTAssertEqual(after.samples.count, 0,
                     "Old samples should be cleared after restart with same capacity")
             }
@@ -425,7 +426,7 @@
 
             // Retrieve while the sampler is still actively writing.
             let result = engine.retrieveSamples(from: 0, through: UInt64.max)
-            guard case .success(let pr) = result else {
+            guard case .success(let pr, _) = result else {
                 XCTFail("Expected .success while running, got \(result)")
                 engine.stop()
                 _ = waitForCapturing(false)
@@ -454,7 +455,7 @@
                 label: "test.engine.concurrent.start", attributes: .concurrent)
             var startedCount = 0
             var alreadyActiveCount = 0
-            var operationInProgressCount = 0
+            var busyCount = 0
             var otherCount = 0
             let lock = NSLock()
 
@@ -470,7 +471,7 @@
                     switch result {
                     case .started: startedCount += 1
                     case .alreadyActive: alreadyActiveCount += 1
-                    case .operationInProgress: operationInProgressCount += 1
+                    case .busy: busyCount += 1
                     default: otherCount += 1
                     }
                     lock.unlock()
@@ -483,9 +484,9 @@
             XCTAssertLessThanOrEqual(startedCount, 1,
                 "At most one concurrent start should succeed")
             XCTAssertEqual(
-                startedCount + alreadyActiveCount + operationInProgressCount,
+                startedCount + alreadyActiveCount + busyCount,
                 threadCount,
-                "All calls should be started/alreadyActive/operationInProgress"
+                "All calls should be started/alreadyActive/busy"
                     + " (unexpected: \(otherCount))")
 
             engine.stop()
@@ -517,7 +518,7 @@
                         from: 0, through: UInt64.max)
                     lock.lock()
                     switch result {
-                    case .success(let pr):
+                    case .success(let pr, _):
                         successCount += 1
                         // Verify data integrity for each successful read.
                         for sample in pr.samples {
@@ -569,7 +570,7 @@
             }
 
             let result = engine.retrieveSamples(from: 0, through: UInt64.max)
-            guard case .success(let pr) = result else {
+            guard case .success(let pr, _) = result else {
                 XCTFail("Expected .success, got \(result)")
                 return
             }
@@ -617,7 +618,7 @@
                     let result = self.engine.retrieveSamples(
                         from: 0, through: UInt64.max)
                     lock.lock()
-                    if case .success(let pr) = result {
+                    if case .success(let pr, _) = result {
                         successCount += 1
                         // Verify timestamps are strictly ordered.
                         if pr.samples.count > 1 {
@@ -659,7 +660,7 @@
         func test_start_immediatelyAfterStop_handlesGracefully() throws {
             // Start, then immediately stop + start again. The second start
             // should get either .started (if shutdown completed) or
-            // .samplerBusy (if still shutting down, including when the worker
+            // .previousSessionStopping (if still shutting down, including when the worker
             // exits mid-call). Never an error, and never .alreadyActive: the
             // previous session is stopping and nothing runs for the caller.
             let config = try ProfilingConfiguration(
@@ -673,7 +674,7 @@
                 // Don't wait for full stop. Immediately try to start again.
                 let result = engine.start(configuration: config)
                 switch result {
-                case .started, .samplerBusy, .operationInProgress:
+                case .started, .previousSessionStopping, .busy:
                     break // All acceptable outcomes during shutdown race.
                 default:
                     XCTFail("Unexpected result during shutdown race: \(result)")
@@ -726,7 +727,7 @@
             // Retrieve immediately. No time for samples to be written.
             let result = engine.retrieveSamples(from: 0, through: UInt64.max)
             switch result {
-            case .success(let pr):
+            case .success(let pr, _):
                 // Empty or very few samples is acceptable; the key assertion
                 // is that we get .success, not .notStarted or .busy.
                 _ = pr
@@ -751,7 +752,7 @@
 
             // Retrieve with start > end (inverted range).
             let result = engine.retrieveSamples(from: 500, through: 100)
-            guard case .success(let pr) = result else {
+            guard case .success(let pr, _) = result else {
                 XCTFail("Expected .success, got \(result)")
                 return
             }
@@ -774,7 +775,7 @@
 
             // First retrieval after stop.
             let result1 = engine.retrieveSamples(from: 0, through: UInt64.max)
-            guard case .success(let pr1) = result1 else {
+            guard case .success(let pr1, _) = result1 else {
                 XCTFail("Expected .success, got \(result1)")
                 return
             }
@@ -783,7 +784,7 @@
 
             // Second retrieval. Samples should still be there.
             let result2 = engine.retrieveSamples(from: 0, through: UInt64.max)
-            guard case .success(let pr2) = result2 else {
+            guard case .success(let pr2, _) = result2 else {
                 XCTFail("Expected .success on second retrieve, got \(result2)")
                 return
             }
@@ -869,7 +870,7 @@
             XCTAssertTrue(waitForCapturing(false))
 
             let result = engine.retrieveSamples(from: 0, through: UInt64.max)
-            guard case .success(let pr) = result else {
+            guard case .success(let pr, _) = result else {
                 XCTFail("Expected .success, got \(result)")
                 return
             }
@@ -923,7 +924,7 @@
             // Retrieve should still return valid data (not crash or corrupt).
             if let result = retrieveResult {
                 switch result {
-                case .success(let pr):
+                case .success(let pr, _):
                     // If we got data, timestamps must be ordered.
                     if pr.samples.count > 1 {
                         for i in 1..<pr.samples.count {
@@ -952,7 +953,7 @@
                 timestamp: 42, frames: emptyFrames))
 
             let result = engine.retrieveSamples(from: 0, through: UInt64.max)
-            guard case .success(let pr) = result else {
+            guard case .success(let pr, _) = result else {
                 XCTFail("Expected .success, got \(result)")
                 return
             }
@@ -998,7 +999,7 @@
                     let result = self.engine.retrieveSamples(
                         from: 0, through: UInt64.max)
                     lock.lock()
-                    if case .success(let pr) = result {
+                    if case .success(let pr, _) = result {
                         successCount += 1
                         if pr.samples.count > 1 {
                             for i in 1..<pr.samples.count {
@@ -1069,7 +1070,7 @@
             }
 
             wait(for: [expectation], timeout: 2.0)
-            XCTAssertEqual(result, .samplerStartFailed,
+            XCTAssertEqual(result, .samplerStartFailed(.noMainThread),
                 "Starting from non-main thread without cached info should fail")
         }
 
@@ -1079,7 +1080,7 @@
             // Exercise the retry loop in start() that retries ring buffer
             // reset up to 3 times when a concurrent reader blocks the Dekker
             // protocol. The outcome should be either .started (reset succeeded)
-            // or .samplerBusy (all retries failed). Never a crash or fault.
+            // or .busy (all retries failed, or the gate was contended). Never a crash or fault.
             let config = try ProfilingConfiguration(
                 samplingIntervalMs: 50, minSamplingIntervalMs: 10)
 
@@ -1127,7 +1128,7 @@
                     startedCount += 1
                     engine.stop()
                     XCTAssertTrue(waitForFullStop())
-                case .samplerBusy, .operationInProgress:
+                case .busy, .previousSessionStopping:
                     busyCount += 1
                 default:
                     XCTFail("Unexpected result during reset contention: \(result)")
@@ -1138,7 +1139,7 @@
             group.wait()
 
             XCTAssertEqual(startedCount + busyCount, 10,
-                "All attempts should return .started or .samplerBusy")
+                "All attempts should return .started or .busy")
             XCTAssertFalse(engine.isFaulted,
                 "Engine should not fault during reset contention")
         }
@@ -1156,7 +1157,7 @@
 
             // Verify both are readable before corruption.
             let before = engine.retrieveSamples(from: 0, through: UInt64.max)
-            guard case .success(let prBefore) = before else {
+            guard case .success(let prBefore, _) = before else {
                 XCTFail("Expected .success, got \(before)")
                 return
             }
@@ -1186,7 +1187,7 @@
 
             // retrieveSamples should stop parsing at the corrupted record.
             let after = engine.retrieveSamples(from: 0, through: UInt64.max)
-            guard case .success(let prAfter) = after else {
+            guard case .success(let prAfter, _) = after else {
                 XCTFail("Expected .success even with corruption, got \(after)")
                 return
             }
@@ -1214,7 +1215,7 @@
             XCTAssertTrue(waitForCapturing(false))
 
             let result = engine.retrieveSamples(from: 0, through: UInt64.max)
-            guard case .success(let pr) = result else {
+            guard case .success(let pr, _) = result else {
                 XCTFail("Expected .success, got \(result)")
                 return
             }
@@ -1235,7 +1236,7 @@
             XCTAssertTrue(waitForCapturing(false))
 
             let result = engine.retrieveSamples(from: 0, through: UInt64.max)
-            guard case .success(let pr) = result else {
+            guard case .success(let pr, _) = result else {
                 XCTFail("Expected .success, got \(result)")
                 return
             }
@@ -1262,7 +1263,7 @@
             XCTAssertTrue(waitForCapturing(false))
 
             let result = engine.retrieveSamples(from: 0, through: UInt64.max)
-            guard case .success(let pr) = result else {
+            guard case .success(let pr, _) = result else {
                 XCTFail("Expected .success, got \(result)")
                 return
             }
@@ -1319,7 +1320,7 @@
                             from: 0, through: UInt64.max)
                         lock.lock()
                         if case .faulted = result { faultSeen = true }
-                        if case .success(let pr) = result, pr.samples.count > 1 {
+                        if case .success(let pr, _) = result, pr.samples.count > 1 {
                             for i in 1..<pr.samples.count {
                                 if pr.samples[i].timestamp
                                     <= pr.samples[i - 1].timestamp
