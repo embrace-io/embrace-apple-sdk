@@ -13,8 +13,7 @@ import Foundation
 typealias FrameDisplayedHandler = (_ uptime: TimeInterval) -> Void
 
 /// Reports the first frame displayed after a request, keeping the screen-load tracker free of
-/// QuartzCore and run-loop timing. The Android equivalent is the first `Choreographer` frame after
-/// navigation end.
+/// QuartzCore and run-loop timing.
 protocol FrameDisplayedSource: AnyObject {
 
     /// Calls `handler` once, at the first frame displayed after the next Core Animation commit.

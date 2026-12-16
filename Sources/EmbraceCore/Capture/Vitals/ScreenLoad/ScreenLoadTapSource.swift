@@ -5,7 +5,6 @@
 import Foundation
 
 /// Reports committed taps (touch up) to the screen-load tracker, keeping the tracker free of UIKit.
-/// The Android equivalent is `VitalsWindowCallback`'s `ACTION_UP`.
 protocol ScreenLoadTapSource: AnyObject {
 
     /// Called with the time of each tap up, in seconds on the system uptime base

@@ -9,15 +9,17 @@
     #endif
 
     /// Turns `UIViewController` lifecycle callbacks into the screen-load tracker's navigation signals, and
-    /// connects the tracker to the tap and frame-displayed sources. The Android equivalent is
-    /// `ActivityNavigationSource` plus the wiring in `VitalsDataSource`.
+    /// connects the tracker to the tap and frame-displayed sources.
     ///
-    /// - Navigation start: the start of `viewDidLoad` on an eligible view controller. Starts before the app
-    ///   first becomes active are skipped, since that's the cold start, which startup measures. This is
-    ///   Android's `skipNextCreate`, widened to cover every controller loaded during launch (for example a
-    ///   navigation controller and its root).
+    /// - Navigation start: the start of an eligible view controller's first `viewWillAppear`. Loading
+    ///   isn't enough: a controller can load its view without ever appearing (for example one preloaded,
+    ///   or whose `view` is read early), and that must not open a load nothing will end. Starts before the
+    ///   app first becomes active are skipped, since that's the cold start, which startup measures. This
+    ///   covers every controller shown during launch (for example a navigation controller and its root).
     /// - Navigation end: the end of `viewIsAppearing` (iOS 17+) or `viewWillAppear` (earlier), only on a
-    ///   controller whose navigation start was reported and not yet ended. Reappearances produce neither.
+    ///   controller whose navigation start was reported and not yet ended. Both are part of the same
+    ///   appearance transition, so a navigation start is always followed closely by its end. Reappearances
+    ///   produce neither.
     ///   An override of `viewIsAppearing` that calls `super` runs every swizzled class's implementation, so
     ///   navigation end waits for the outermost one to finish.
     ///
@@ -181,7 +183,7 @@
 
         // MARK: - Navigation
 
-        /// The start of `viewDidLoad` on an eligible view controller loading for the first time.
+        /// The start of `viewWillAppear` on an eligible view controller appearing for the first time.
         func navigationStart(_ vc: UIViewController) {
             guard Thread.isMainThread, let tracker, !vc.emb_screenLoadNavigationPending else {
                 return

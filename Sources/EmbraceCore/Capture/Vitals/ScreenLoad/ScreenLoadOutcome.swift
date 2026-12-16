@@ -8,14 +8,13 @@ import Foundation
     import EmbraceSemantics
 #endif
 
-/// How a screen load ended. Mirrors Android's `ScreenLoadOutcome`.
+/// How a screen load ended.
 enum ScreenLoadOutcome {
     /// The destination settled. Never produced on iOS until settle detection exists.
     case settled
 
     /// The load ended at the first frame after navigation end, or at navigation end when no frame
-    /// arrived within the timeout. Android reports its first-frame fallback with this outcome, so it is
-    /// iOS's normal outcome.
+    /// arrived within the timeout. Without settle detection, this is the normal outcome.
     case timedOut
 
     /// The user tapped again after navigation end, before the load completed. The load ends at its

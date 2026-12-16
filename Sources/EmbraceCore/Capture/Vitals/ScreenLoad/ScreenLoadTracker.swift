@@ -5,9 +5,8 @@
 import Foundation
 
 /// Tracks the screen-load vital: the time from a user's tap until the destination screen's first frame
-/// after navigation end. A port of Android's `ScreenLoadTracker`, minus settle detection: where Android
-/// waits for the destination to go quiet, iOS completes at the first frame and reports it as
-/// ``ScreenLoadOutcome/timedOut``, which is what Android reports for that same first-frame end.
+/// after navigation end. There is no settle detection: rather than waiting for the destination to go
+/// quiet, a load completes at the first frame and is reported as ``ScreenLoadOutcome/timedOut``.
 ///
 /// The tracker is a pure state machine with no UIKit or QuartzCore dependency. Navigation start and end
 /// are plain inputs, so any navigation source (UIKit now, possibly SwiftUI later) can drive it.
@@ -51,8 +50,8 @@ final class ScreenLoadTracker {
     // When navigation end moved the load to waiting for its first frame.
     private var navigationEndUptime: TimeInterval = 0
 
-    // The latest activity while waiting: the latest navigation end. Interrupted loads end here. Android
-    // also counts frames and window focus, but on iOS the first frame completes the load.
+    // The latest activity while waiting: the latest navigation end. Interrupted loads end here. Frames
+    // don't count as activity, since the first frame completes the load.
     private var lastActivity: TimeInterval = 0
 
     // The first frame after navigation end, set only as the load completes on it.
@@ -168,7 +167,7 @@ final class ScreenLoadTracker {
             return
         }
 
-        // As on Android, the frame's timestamp is used as is, even if it is stamped before navigation end.
+        // The frame's timestamp is used as is, even if it is stamped before navigation end.
         firstFrame = time
         complete(end: time, outcome: .timedOut)
     }
@@ -265,7 +264,7 @@ final class ScreenLoadTracker {
         /// A navigation start confirmed the load, awaiting a navigation end.
         case confirmed
 
-        /// A navigation end was reached, awaiting the destination's first frame. Android's `SETTLING`.
+        /// A navigation end was reached, awaiting the destination's first frame.
         case waitingForFrame
     }
 }

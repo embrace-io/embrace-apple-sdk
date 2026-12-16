@@ -84,7 +84,14 @@
             tapSource.tap(at: time(ms))
         }
 
+        /// The start of `viewWillAppear`, which is navigation start.
         private func navigationStart(_ vc: UIViewController, _ ms: Int) {
+            advance(to: ms)
+            handler.onViewWillAppearStart(vc)
+        }
+
+        /// The start of `viewDidLoad`, which is not a navigation start.
+        private func viewDidLoadStart(_ vc: UIViewController, _ ms: Int) {
             advance(to: ms)
             handler.onViewDidLoadStart(vc)
         }
@@ -315,6 +322,37 @@
             XCTAssertEqual(attribute(SpanSemantics.View.keyViewName, of: span), "ScreenC")
         }
 
+        func test_viewDidLoad_isNotNavigationStart() {
+            startHandler()
+            let vc = ScreenA()
+
+            viewDidLoadStart(vc, 0)
+            viewIsAppearingEnd(vc, 100)
+            frame(150)
+
+            XCTAssertTrue(screenLoadSpans.isEmpty)
+        }
+
+        func test_loadedControllerThatNeverAppears_doesNotHoldUpNextLoad() throws {
+            startHandler()
+            let preloaded = ScreenA()
+            let destination = ScreenB()
+
+            // e.g. a controller whose view is loaded early but which is never shown
+            viewDidLoadStart(preloaded, 0)
+
+            tap(1000)
+            navigationStart(destination, 1100)
+            viewIsAppearingEnd(destination, 1300)
+            frame(1350)
+
+            let span = try XCTUnwrap(screenLoadSpans.first)
+            XCTAssertEqual(screenLoadSpans.count, 1)
+            XCTAssertEqual(attribute(SpanSemantics.View.keyViewName, of: span), "ScreenB")
+            XCTAssertEqual(span.startTime, date(1000))
+            XCTAssertEqual(span.endTime, date(1350))
+        }
+
         func test_reappearance_isSkipped() {
             startHandler()
             let vc = ScreenA()
@@ -411,11 +449,11 @@
             XCTAssertEqual(span.endTime, date(350))
         }
 
-        func test_repeatedViewDidLoadStart_keepsFirstNavigationStart() throws {
+        func test_repeatedNavigationStart_keepsFirstNavigationStart() throws {
             startHandler()
             let vc = ScreenA()
 
-            // an override of `viewDidLoad` calling `super` reaches the handler once per swizzled class
+            // a second navigation start for a controller still pending is ignored
             navigationStart(vc, 0)
             navigationStart(vc, 40)
             viewIsAppearingEnd(vc, 100)
@@ -530,7 +568,8 @@
             startHandler()
             let vc = ScreenA()
 
-            navigationStart(vc, 0)
+            viewDidLoadStart(vc, 0)
+            navigationStart(vc, 10)
 
             let timeToFirstRenderName = SpanSemantics.View.timeToFirstRenderName
                 .replacingOccurrences(of: "NAME", with: vc.className)

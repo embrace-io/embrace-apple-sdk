@@ -100,10 +100,6 @@
         }
 
         func onViewDidLoadStart(_ vc: UIViewController, now: Date = Date()) {
-            if shouldMeasureScreenLoad(vc) {
-                screenLoadHandler.navigationStart(vc)
-            }
-
             guard dataSource?.serviceState == .active,
                 dataSource?.instrumentFirstRender == true,
                 vc.emb_shouldCaptureView,
@@ -174,6 +170,10 @@
         }
 
         func onViewWillAppearStart(_ vc: UIViewController, now: Date = Date()) {
+            if shouldMeasureScreenLoad(vc) {
+                screenLoadHandler.navigationStart(vc)
+            }
+
             guard let id = vc.emb_instrumentation_state?.identifier else {
                 return
             }
@@ -446,8 +446,8 @@
                 && dataSource.instrumentScreenLoad
         }
 
-        /// Whether `vc` loading counts as a screen-load navigation start: the same eligibility as view
-        /// capture, minus containers, which load alongside the screen they show.
+        /// Whether `vc` appearing counts as a screen-load navigation start: the same eligibility as view
+        /// capture, minus containers, which appear alongside the screen they show.
         private func shouldMeasureScreenLoad(_ vc: UIViewController) -> Bool {
             guard isScreenLoadEnabled,
                 vc.emb_shouldCaptureView,
@@ -459,7 +459,7 @@
             return !ViewCaptureService.isContainer(vc)
         }
 
-        /// Records a completed load as a private `screen-load` span, as Android's `emitScreenLoadResult` does.
+        /// Records a completed load as a private `screen-load` span.
         private func recordScreenLoad(_ result: ScreenLoadResult) {
             guard isScreenLoadEnabled, let otel = dataSource?.otel else {
                 return

@@ -9,7 +9,7 @@ import Foundation
 #endif
 
 /// A completed screen-load measurement: the time from the initial interaction until the destination
-/// screen loaded. Mirrors Android's `ScreenLoadResult`.
+/// screen loaded.
 struct ScreenLoadResult: Equatable {
     /// Wall-clock start of the load, typically the tap that triggered the navigation.
     let startTime: Date
@@ -43,7 +43,7 @@ struct ScreenLoadResult: Equatable {
     /// The maximum tap-to-navigation-start gap that was applied to link the two into one load.
     let navTimeoutMs: Int
 
-    /// The span attributes for this result, keyed as Android keys them.
+    /// The span attributes for this result, keyed by ``SpanSemantics/ScreenLoad``.
     var attributes: [String: String] {
         [
             SpanSemantics.View.keyViewName: screenName,

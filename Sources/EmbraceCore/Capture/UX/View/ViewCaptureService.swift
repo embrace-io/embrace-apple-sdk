@@ -227,8 +227,9 @@
                             }
 
                             // Start and end a `viewWillAppear` span.
-                            // Before iOS 17, `onViewWillAppearEnd` is also screen load's navigation end, so
-                            // that relies on this latch: screen load is only on when first render is.
+                            // `onViewWillAppearStart` is also screen load's navigation start, and before iOS 17
+                            // `onViewWillAppearEnd` is its navigation end. Both rely on this latch to see only
+                            // first appearances: screen load is only on when first render is.
                             self.handler.onViewWillAppearStart(viewController)
                             originalImplementation(viewController, selector, animated)
                             self.handler.onViewWillAppearEnd(viewController)

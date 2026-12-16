@@ -10,13 +10,12 @@ extension SpanSemantics {
     /// Attribute keys and values for the screen-load vital: the time from the user's tap (or the
     /// navigation itself, when there was no tap) until the destination screen is loaded.
     ///
-    /// These names, keys and values are a cross-platform wire contract shared with the Android SDK
-    /// (`EmbScreenLoadAttributes`, `SchemaType.ScreenLoad`): renaming or extending them needs a
-    /// matching change on Android and downstream. The destination's name is written to
+    /// These names, keys and values are a cross-platform wire contract: renaming or extending them
+    /// needs a matching change on the other platforms and downstream. The destination's name is written to
     /// ``SpanSemantics/View/keyViewName``.
     public struct ScreenLoad {
         /// Name of the screen-load span. Deliberately not `emb-`-prefixed like other iOS spans,
-        /// because Android emits this exact name.
+        /// because it is part of the cross-platform contract.
         public static let name = "screen-load"
 
         /// How the screen load ended. One of the `outcome*` values.

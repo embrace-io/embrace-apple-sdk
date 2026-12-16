@@ -11,9 +11,8 @@ import XCTest
 /// The screen-load tracker is a pure state machine, so it is driven with explicit timestamps and only
 /// the results it emits are asserted.
 ///
-/// The scenarios mirror Android's `ScreenLoadTrackerTest`, with the first frame standing in for settle:
-/// where Android settles, iOS completes at the first frame after navigation end as `timed_out`.
-/// Android's window-focus case has no iOS equivalent.
+/// The first frame stands in for settle: a load completes at the first frame after navigation end as
+/// `timed_out`.
 final class ScreenLoadTrackerTests: XCTestCase {
 
     /// One input to the tracker. Times are milliseconds after ``ScreenLoadTrackerTests/origin``.
@@ -127,7 +126,7 @@ final class ScreenLoadTrackerTests: XCTestCase {
                 expected: [result(start: 0, duration: 40, name: "b", outcome: .timedOut, navStartDelay: 10, navDuration: 20, firstFrame: 10)]
             ),
             Scenario(
-                name: "a frame stamped before navigation end is used as is, like Android",
+                name: "a frame stamped before navigation end is used as is",
                 steps: [.tap(0), .navStart("home", 10), .navEnd("home", 30), .frame(25)],
                 expected: [result(start: 0, duration: 25, name: "home", outcome: .timedOut, navStartDelay: 10, navDuration: 20, firstFrame: -5)]
             ),

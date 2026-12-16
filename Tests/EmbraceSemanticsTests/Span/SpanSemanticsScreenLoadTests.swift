@@ -7,7 +7,7 @@ import XCTest
 
 @testable import EmbraceSemantics
 
-/// The screen-load semantics are a wire contract shared with Android, so every literal is pinned here.
+/// The screen-load semantics are a cross-platform wire contract, so every literal is pinned here.
 class SpanSemanticsScreenLoadTests: XCTestCase {
 
     func test_spanNameAndType() {

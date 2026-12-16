@@ -12,8 +12,8 @@
     /// `CACurrentMediaTime()` base, which is the system uptime base.
     ///
     /// `timestamp` (the vsync that started the frame carrying the commit) is used rather than
-    /// `targetTimestamp` (about one frame later) to match Android, which reports the first frame's
-    /// `FrameMetrics.VSYNC_TIMESTAMP`, the vsync its draw started on.
+    /// `targetTimestamp` (about one frame later), so the frame is reported at the vsync its rendering
+    /// started on.
     ///
     /// The run-loop observer and display link exist only while a request is waiting, so an idle source
     /// costs nothing per frame. Requests are batched: every request waiting when a commit happens is
