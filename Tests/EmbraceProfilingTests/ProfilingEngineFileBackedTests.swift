@@ -401,6 +401,81 @@
             XCTAssertTrue(isComplete)
         }
 
+        // MARK: Storage setup failures
+
+        /// A storage directory that exists as a regular file cannot be created.
+        func test_fileBackedStart_directoryIsAFile_returnsCreateDirectoryFailure() throws {
+            let file = dir.appendingPathComponent("not-a-directory")
+            XCTAssertTrue(FileManager.default.createFile(atPath: file.path, contents: Data([1])))
+
+            let result = ProfilingEngine.shared.start(storage: .file(directory: file, sessionId: sessionID(0x61)), paused: true)
+            guard case .storageSetupFailed(.createDirectory) = result else {
+                return XCTFail("expected .storageSetupFailed(.createDirectory), got \(result)")
+            }
+            XCTAssertEqual(ProfilingEngine.shared.state, .idle)
+        }
+
+        /// The store opens its file with O_NOFOLLOW: a symlink at the session's file name fails the open
+        /// with ELOOP, and the file it points to is neither truncated nor written.
+        func test_fileBackedStart_symlinkAtSessionFile_failsOpenWithELOOP_andLeavesTargetAlone() throws {
+            let sid = sessionID(0x62)
+            let target = dir.appendingPathComponent("target")
+            let contents = Data([1, 2, 3, 4])
+            try contents.write(to: target)
+            try FileManager.default.createSymbolicLink(atPath: path(of: sid), withDestinationPath: target.path)
+
+            let result = ProfilingEngine.shared.start(storage: .file(directory: dir, sessionId: sid), paused: true)
+            XCTAssertEqual(result, .storageSetupFailed(.createStore(stage: .open, errno: ELOOP)))
+            XCTAssertEqual(try Data(contentsOf: target), contents)
+            XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: path(of: sid)), target.path)
+        }
+
+        // MARK: Recovery failure mapping
+
+        /// A listed crashed session's file, changed on disk after the listing, recovers as the failure its
+        /// change makes it: each C status maps to its RecoveryFailure.
+        private func recoverAfterMutating(_ mutate: (_ path: String, _ fileSize: Int) throws -> Void) throws
+            -> SessionRecoveryResult {
+            let id = sessionID(0x90)
+            makeCrashedSessionFile(id: id, frames: [0x11], ts: 100)
+            let handle = try XCTUnwrap(ProfilingEngine.shared.recoverableSessions(in: dir).first)
+            XCTAssertEqual(handle.status, .recoverable)
+            try mutate(handle.url.path, handle.byteSize)
+            return ProfilingEngine.shared.recover(handle)
+        }
+
+        private func overwrite(_ path: String, at offset: Int, with bytes: Data) throws {
+            let fh = try XCTUnwrap(FileHandle(forUpdatingAtPath: path))
+            try fh.seek(toOffset: UInt64(offset))
+            fh.write(bytes)
+            try fh.close()
+        }
+
+        func test_recover_formatVersionFromANewerBuild_isUnsupportedVersion() throws {
+            let result = try recoverAfterMutating { path, size in
+                // format_version is the identity's second u64, the file's last 8 bytes.
+                try self.overwrite(path, at: size - 8, with: withUnsafeBytes(of: UInt64(2).littleEndian) { Data($0) })
+            }
+            XCTAssertEqual(result, .unreadable(.unsupportedVersion))
+        }
+
+        func test_recover_zeroedFile_isNotOurs() throws {
+            let result = try recoverAfterMutating { path, size in
+                try self.overwrite(path, at: 0, with: Data(count: size))
+            }
+            XCTAssertEqual(result, .unreadable(.notOurs))
+        }
+
+        func test_recover_corruptControlBlock_isCorrupt() throws {
+            let result = try recoverAfterMutating { path, _ in
+                // write_pos, the control page's first u64 at data_capacity (256 KB), far past oldest_pos.
+                let dataCapacity = 256 * 1024
+                try self.overwrite(path, at: dataCapacity,
+                                   with: withUnsafeBytes(of: UInt64(dataCapacity * 4).littleEndian) { Data($0) })
+            }
+            XCTAssertEqual(result, .unreadable(.corrupt))
+        }
+
         // MARK: Live session guards
 
         /// The live session's file is never handed out: the listing leaves it out, and a delete of a handle
