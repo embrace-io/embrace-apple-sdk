@@ -486,6 +486,10 @@
             let recOffset = Int(oldestPos % UInt64(dataCapacity))
             patch(path, recOffset, leBytes(UInt32(0)))             // seq = 0 (even → committed)
             patch(path, recOffset + 4, leBytes(UInt16(1024)))      // frame_count = EMB_MAX_STACK_FRAMES
+            // timestamp_ns @ +8: the walk's time-order check (timestamp < the descriptor's created time, or
+            // < the previous record's) comes after the overrun guard. Left at 0 it would stop the walk
+            // even with the guard broken, so give it the largest timestamp, which no check can reject.
+            patch(path, recOffset + 8, leBytes(UInt64.max))
 
             let (status, recs, stoppedEarly) = recoverAllWithStoppedEarly(path)
             XCTAssertEqual(status, EMB_PROFILE_RECOVER_OK)

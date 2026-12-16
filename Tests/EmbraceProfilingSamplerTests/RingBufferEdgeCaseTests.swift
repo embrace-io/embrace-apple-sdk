@@ -798,7 +798,15 @@
             let buf = emb_ring_buffer_create(4 * Int(getpagesize()), nil)!
             defer { emb_ring_buffer_destroy(buf) }
 
-            let n = 200
+            // Write three times the ring's real capacity (page size dependent) so it wraps at least
+            // twice whatever the page size is; a fixed count would fit in one 16 KB-page ring.
+            let capacity = emb_ring_buffer_capacity(buf)
+            var n = 0
+            var plannedBytes = 0
+            while plannedBytes < 3 * capacity {
+                plannedBytes += RingBufferEdgeCaseTests.recordSize(n % 16)
+                n += 1
+            }
             var defs: [(ts: UInt64, fc: Int, sentinel: UInt)] = []
             for i in 0..<n {
                 let fc = i % 16
@@ -818,6 +826,9 @@
             let records = testReadRange(buf, 0, UINT64_MAX)
 
             XCTAssertGreaterThan(records.count, 0)
+            XCTAssertLessThan(records.count, n, "the ring must have wrapped, evicting the oldest records")
+            XCTAssertGreaterThan(records.first?.timestamp_ns ?? 0, defs[0].ts,
+                "the first record written must have been evicted")
 
             for i in 0..<records.count {
                 let rec = records[i]

@@ -215,13 +215,25 @@
                     }
                 },
                 writerBlock: { _ in
-                    for i in 0..<60 {
+                    // Write three times the ring's real capacity (page size dependent), so it wraps at
+                    // least twice whatever the page size is.
+                    let capacity = emb_ring_buffer_capacity(buf)
+                    var written = 0
+                    var i = 0
+                    while written < 3 * capacity {
                         let fc = (i % 12) + 1
                         let f = self.makeFrames(writeIndex: i, count: fc)
                         ringWrite(buf, UInt64(i + 1) * 100_000_000, f, fc)
-                        // timed-wait: paces the writer so the readers overlap it; nothing waits on it.
-                        Thread.sleep(forTimeInterval: 0.001)
+                        written += Int(emb_ring_record_size(UInt32(fc)))
+                        i += 1
+                        if i % 16 == 0 {
+                            // timed-wait: paces the writer so the readers overlap it; nothing waits on it.
+                            Thread.sleep(forTimeInterval: 0.001)
+                        }
                     }
+                    // The oldest records were evicted: fewer survive than were written.
+                    XCTAssertLessThan(testReadRange(buf, 0, UInt64.max).count, i,
+                        "the ring must have wrapped, evicting the oldest records")
                 }
             )
 
@@ -251,12 +263,21 @@
                     }
                 },
                 writerBlock: { _ in
-                    for i in 0..<40 {
+                    // Write three times the ring's real capacity (page size dependent), so it evicts
+                    // repeatedly whatever the page size is.
+                    let recordBytes = Int(emb_ring_record_size(10))
+                    let writeCount = 3 * emb_ring_buffer_capacity(buf) / recordBytes + 1
+                    for i in 0..<writeCount {
                         let f = self.makeFrames(writeIndex: i, count: 10)
                         ringWrite(buf, UInt64(i + 1) * 100_000_000, f, 10)
-                        // timed-wait: paces the writer so the readers overlap it; nothing waits on it.
-                        Thread.sleep(forTimeInterval: 0.001)
+                        if i % 16 == 0 {
+                            // timed-wait: paces the writer so the readers overlap it; nothing waits on it.
+                            Thread.sleep(forTimeInterval: 0.001)
+                        }
                     }
+                    // The oldest records were evicted: fewer survive than were written.
+                    XCTAssertLessThan(testReadRange(buf, 0, UInt64.max).count, writeCount,
+                        "the ring must have evicted its oldest records")
                 }
             )
 
