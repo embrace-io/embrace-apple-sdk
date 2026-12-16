@@ -59,7 +59,7 @@
             defer { try? FileManager.default.removeItem(atPath: path) }
 
             var err: Int32 = 0
-            guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err) else {
+            guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err, nil) else {
                 return XCTFail("create failed, errno=\(err)")
             }
             let buf = emb_profile_store_buffer(store)
@@ -84,7 +84,7 @@
             defer { try? FileManager.default.removeItem(atPath: path) }
 
             var err: Int32 = 0
-            guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err) else { return XCTFail() }
+            guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err, nil) else { return XCTFail() }
             ringWrite(emb_profile_store_buffer(store), 100, [0x11], 1, 1, 0)
             emb_profile_store_finalize(store)   // clean stop → version 0
             emb_profile_store_destroy(store)
@@ -99,7 +99,7 @@
             defer { try? FileManager.default.removeItem(atPath: path) }
 
             var err: Int32 = 0
-            guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err) else { return XCTFail() }
+            guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err, nil) else { return XCTFail() }
             emb_profile_store_destroy(store)  // never wrote anything
 
             let (status, recs, stoppedEarly) = recoverAllWithStoppedEarly(path)
@@ -139,7 +139,7 @@
             defer { try? FileManager.default.removeItem(atPath: path) }
 
             var err: Int32 = 0
-            guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err) else { return XCTFail() }
+            guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err, nil) else { return XCTFail() }
             ringWrite(emb_profile_store_buffer(store), 100, [0x11], 1, 1, 0)
             emb_profile_store_destroy(store)  // crash-like: version stays 1
 
@@ -151,7 +151,7 @@
             defer { try? FileManager.default.removeItem(atPath: path) }
 
             var err: Int32 = 0
-            guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err) else { return XCTFail() }
+            guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err, nil) else { return XCTFail() }
             emb_profile_store_finalize(store)  // clean stop → version 0
             emb_profile_store_destroy(store)
 
@@ -189,7 +189,7 @@
             defer { try? FileManager.default.removeItem(atPath: path) }
 
             var err: Int32 = 0
-            guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err) else {
+            guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err, nil) else {
                 return XCTFail("create failed, errno=\(err)")
             }
             defer { emb_profile_store_destroy(store) }
@@ -211,7 +211,7 @@
         /// Writes two 1-frame records and tears down (flush), leaving a valid "crashed" file on disk.
         private func makeTwoRecordFile(_ path: String) {
             var err: Int32 = 0
-            guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err) else {
+            guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err, nil) else {
                 return XCTFail("create failed, errno=\(err)")
             }
             let buf = emb_profile_store_buffer(store)

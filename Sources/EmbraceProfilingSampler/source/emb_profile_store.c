@@ -62,14 +62,19 @@ static size_t round_up_to_page(size_t n, size_t page)
 emb_profile_store_t *emb_profile_store_create(const char *path,
                                               size_t capacity_bytes,
                                               const uint8_t session_id[16],
-                                              int *errno_out)
+                                              int *errno_out,
+                                              emb_profile_store_stage_t *stage_out)
 {
     int dummy_errno = 0;
     if (errno_out == NULL) { errno_out = &dummy_errno; }
     *errno_out = 0;
+    emb_profile_store_stage_t dummy_stage = EMB_PROFILE_STORE_STAGE_NONE;
+    if (stage_out == NULL) { stage_out = &dummy_stage; }
+    *stage_out = EMB_PROFILE_STORE_STAGE_NONE;
 
     if (path == NULL || capacity_bytes == 0) {
         *errno_out = EINVAL;
+        *stage_out = EMB_PROFILE_STORE_STAGE_INVALID_ARGS;
         return NULL;
     }
 
@@ -85,11 +90,16 @@ emb_profile_store_t *emb_profile_store_create(const char *path,
     // O_NOFOLLOW: the directory is caller-provided, so refuse to follow a symlink at the final
     // path component and truncate an unexpected file (matches the symlink hardening in recovery).
     int fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
-    if (fd < 0) { *errno_out = errno; return NULL; }
+    if (fd < 0) {
+        *errno_out = errno;
+        *stage_out = EMB_PROFILE_STORE_STAGE_OPEN;
+        return NULL;
+    }
 
     // Every failure after a successful open removes the file it created: it holds no samples, and a
     // partly built one would be left behind invisible to the recovery API (peek reports NOT_OURS) or,
-    // on a late failure, listed as recoverable.
+    // on a late failure, listed as recoverable. The unlink and close results are ignored: the create
+    // has already failed, and the caller is told why by errno_out and stage_out.
 
 #if !TARGET_OS_OSX
     // Class B = NSFileProtectionCompleteUnlessOpen: an open file keeps accepting writes while the
@@ -106,12 +116,19 @@ emb_profile_store_t *emb_profile_store_create(const char *path,
     // set stays best-effort.
     if (fcntl(fd, F_SETPROTECTIONCLASS, EMB_PROTECTION_CLASS_B) != 0) {
 #if !TARGET_OS_SIMULATOR
-        if (errno != ENOTSUP && errno != EINVAL) { *errno_out = errno; close(fd); unlink(path); return NULL; }
+        if (errno != ENOTSUP && errno != EINVAL) {
+            *errno_out = errno;
+            *stage_out = EMB_PROFILE_STORE_STAGE_PROTECTION;
+            close(fd);
+            unlink(path);
+            return NULL;
+        }
 #endif
     } else {
 #if !TARGET_OS_SIMULATOR
         if (fcntl(fd, F_GETPROTECTIONCLASS) == EMB_PROTECTION_CLASS_A) {
             *errno_out = 0;  // not an errno failure
+            *stage_out = EMB_PROFILE_STORE_STAGE_PROTECTION;
             close(fd);
             unlink(path);
             return NULL;
@@ -119,15 +136,28 @@ emb_profile_store_t *emb_profile_store_create(const char *path,
 #endif
     }
 #endif
-    if (ftruncate(fd, file_size) != 0) { *errno_out = errno; close(fd); unlink(path); return NULL; }
+    if (ftruncate(fd, file_size) != 0) {
+        *errno_out = errno;
+        *stage_out = EMB_PROFILE_STORE_STAGE_FTRUNCATE;
+        close(fd);
+        unlink(path);
+        return NULL;
+    }
 
     // --- reserve address space, then place the double-mapped data + guard + footer ---
     void *base = mmap(NULL, reserve_size, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
-    if (base == MAP_FAILED) { *errno_out = errno; close(fd); unlink(path); return NULL; }
+    if (base == MAP_FAILED) {
+        *errno_out = errno;
+        *stage_out = EMB_PROFILE_STORE_STAGE_RESERVE;
+        close(fd);
+        unlink(path);
+        return NULL;
+    }
 
     uint8_t *b = (uint8_t *)base;
     // Lower half + aliased upper half: both MAP_SHARED over file offset 0, so a record that
     // wraps past the end is written through the alias into the single file region.
+    *stage_out = EMB_PROFILE_STORE_STAGE_MAP;  // until the mappings below are all in place
     if (mmap(b, data_capacity, PROT_READ | PROT_WRITE,
              MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED) { goto fail; }
     if (mmap(b + data_capacity, data_capacity, PROT_READ | PROT_WRITE,
@@ -136,6 +166,7 @@ emb_profile_store_t *emb_profile_store_create(const char *path,
     uint8_t *footer = b + 2 * data_capacity + guard_bytes;
     if (mmap(footer, footer_bytes, PROT_READ | PROT_WRITE,
              MAP_SHARED | MAP_FIXED, fd, (off_t)data_capacity) == MAP_FAILED) { goto fail; }
+    *stage_out = EMB_PROFILE_STORE_STAGE_NONE;
 
     // --- footer layout: [control page][write-once metadata page] ---
     // Control block at the start of the footer (its own RW page); zero from ftruncate, so the
@@ -179,10 +210,19 @@ emb_profile_store_t *emb_profile_store_create(const char *path,
 
     // --- attach a ring buffer over the data region + mapped control block ---
     emb_ring_buffer_t *ring = emb_ring_buffer_attach(b, data_capacity, control);
-    if (ring == NULL) { *errno_out = ENOMEM; goto fail; }
+    if (ring == NULL) {
+        *errno_out = ENOMEM;
+        *stage_out = EMB_PROFILE_STORE_STAGE_ALLOC;
+        goto fail;
+    }
 
     emb_profile_store_t *store = calloc(1, sizeof(*store));
-    if (store == NULL) { *errno_out = ENOMEM; emb_ring_buffer_destroy(ring); goto fail; }
+    if (store == NULL) {
+        *errno_out = ENOMEM;
+        *stage_out = EMB_PROFILE_STORE_STAGE_ALLOC;
+        emb_ring_buffer_destroy(ring);
+        goto fail;
+    }
     store->fd            = fd;
     store->base          = base;
     store->reserve_size  = reserve_size;

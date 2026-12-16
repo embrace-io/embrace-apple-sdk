@@ -74,19 +74,37 @@ typedef struct {
 /// control block, and the attached ring buffer.
 typedef struct emb_profile_store emb_profile_store_t;
 
+/// The step of `emb_profile_store_create` that failed, so a caller can report it beside the errno
+/// (for example "ftruncate: No space left on device (28)").
+typedef enum {
+    EMB_PROFILE_STORE_STAGE_NONE         = 0, // success
+    EMB_PROFILE_STORE_STAGE_INVALID_ARGS = 1, // NULL path or zero capacity (errno EINVAL)
+    EMB_PROFILE_STORE_STAGE_OPEN         = 2, // open(2) of the session file
+    EMB_PROFILE_STORE_STAGE_PROTECTION   = 3, // setting data-protection class B, or the file read back as
+                                              // class A (errno 0 for the latter)
+    EMB_PROFILE_STORE_STAGE_FTRUNCATE    = 4, // pre-sizing the file
+    EMB_PROFILE_STORE_STAGE_RESERVE      = 5, // reserving the address space (anonymous mmap)
+    EMB_PROFILE_STORE_STAGE_MAP          = 6, // mapping the data region, its alias or the footer
+    EMB_PROFILE_STORE_STAGE_ALLOC        = 7, // allocating the ring wrapper or the store (errno ENOMEM)
+} emb_profile_store_stage_t;
+
 /// Create a fresh file-backed store at `path` (the caller-injected directory must already
 /// exist; the file is created/truncated). On success, returns a store whose ring buffer
-/// (`emb_profile_store_buffer`) is ready for the sampler.
+/// (`emb_profile_store_buffer`) is ready for the sampler. Every failure after the open removes
+/// the file it created.
 ///
 /// @param path          Filesystem path for this session's file.
 /// @param capacity_bytes Minimum data-region capacity; rounded up to a page boundary.
 /// @param session_id    Opaque 128-bit session id recorded in the descriptor.
 /// @param errno_out     On failure, receives `errno` (or 0 for a non-errno failure). May be NULL.
+/// @param stage_out     On failure, receives the step that failed; EMB_PROFILE_STORE_STAGE_NONE on
+///                      success. May be NULL.
 /// @return A new store, or NULL on failure.
 emb_profile_store_t *emb_profile_store_create(const char *path,
                                               size_t capacity_bytes,
                                               const uint8_t session_id[16],
-                                              int *errno_out);
+                                              int *errno_out,
+                                              emb_profile_store_stage_t *stage_out);
 
 /// The ring buffer wired to this store's mapped data region. Owned by the store; do not
 /// destroy it directly — use `emb_profile_store_destroy`.

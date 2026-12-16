@@ -34,7 +34,7 @@
         private func makeCrashedSessionFile(named name: String, frames: [UInt], ts: UInt64, flags: UInt8 = 0) {
             let path = dir.appendingPathComponent(name).path
             var err: Int32 = 0
-            guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err) else {
+            guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err, nil) else {
                 return XCTFail("store create failed, errno=\(err)")
             }
             let buf = emb_profile_store_buffer(store)
@@ -68,7 +68,7 @@
         private func makeTwoRecordCrashedSessionFile(named name: String) -> String {
             let path = dir.appendingPathComponent(name).path
             var err: Int32 = 0
-            guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err) else {
+            guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err, nil) else {
                 XCTFail("store create failed, errno=\(err)")
                 return path
             }
@@ -146,7 +146,7 @@
             // A finalized (cleanly-stopped) file: listed with .finalized status, recover → .finalized.
             let path = dir.appendingPathComponent("ccdd.embprof").path
             var err: Int32 = 0
-            let store = try! XCTUnwrap(emb_profile_store_create(path, 256 * 1024, nil, &err))
+            let store = try! XCTUnwrap(emb_profile_store_create(path, 256 * 1024, nil, &err, nil))
             [0x11 as UInt].withUnsafeBufferPointer {
                 _ = emb_ring_buffer_write(emb_profile_store_buffer(store), 100, $0.baseAddress, 1, 1, 0)
             }

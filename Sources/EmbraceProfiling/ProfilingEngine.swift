@@ -415,7 +415,7 @@ public final class ProfilingEngine: @unchecked Sendable {
         var err: Int32 = 0
         let storePtr: OpaquePointer? = path.withCString { cpath in
             sid.withUnsafeBufferPointer { sidBuf in
-                emb_profile_store_create(cpath, Int(configuration.bufferCapacityBytes), sidBuf.baseAddress, &err)
+                emb_profile_store_create(cpath, Int(configuration.bufferCapacityBytes), sidBuf.baseAddress, &err, nil)
             }
         }
         guard let storePtr else {

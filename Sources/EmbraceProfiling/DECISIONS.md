@@ -1047,8 +1047,10 @@ Unanswered design questions:
   returned, and `O_TRUNC` on create means reusing an id overwrites the earlier file. fnewberg
   was torn on whether the core SDK should own id generation.
   [#652 r3526855254](https://github.com/embrace-io/embrace-apple-sdk/pull/652#discussion_r3526855254).
-- **Recovery observability.** No logging for which check rejected a file, nor for failed `msync`,
-  `ftruncate` or similar calls. (A partial recovery is now flagged; see PS-14.)
+- **Recovery observability.** No logging for which check rejected a file, nor for a failed `msync`.
+  (A partial recovery is now flagged; see PS-14. A failed `emb_profile_store_create` reports the step
+  that failed, such as `ftruncate`, beside its errno through `stage_out`; the engine does not pass it
+  on yet.)
   [#652 r3526756391](https://github.com/embrace-io/embrace-apple-sdk/pull/652#discussion_r3526756391),
   [#652 r3526862213](https://github.com/embrace-io/embrace-apple-sdk/pull/652#discussion_r3526862213).
 - **A dedicated "finalized" format version.** See PS-3, which also covers why `.finalized` cannot mean a

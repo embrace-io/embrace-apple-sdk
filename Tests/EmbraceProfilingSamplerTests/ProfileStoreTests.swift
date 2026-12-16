@@ -22,7 +22,7 @@
 
             let sid = [UInt8](repeating: 0xAB, count: 16)
             var err: Int32 = 0
-            guard let store = emb_profile_store_create(path, 256 * 1024, sid, &err) else {
+            guard let store = emb_profile_store_create(path, 256 * 1024, sid, &err, nil) else {
                 return XCTFail("store create failed, errno=\(err)")
             }
             defer { emb_profile_store_destroy(store) }
@@ -45,7 +45,7 @@
             defer { try? FileManager.default.removeItem(atPath: path) }
 
             var err: Int32 = 0
-            guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err) else {
+            guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err, nil) else {
                 return XCTFail("create failed, errno=\(err)")
             }
             // Write a record, then tear down — munmap flushes the dirty pages to the file.
@@ -68,7 +68,7 @@
             defer { try? FileManager.default.removeItem(atPath: path) }
 
             var err: Int32 = 0
-            let store = emb_profile_store_create(path, 256 * 1024, nil, &err)
+            let store = emb_profile_store_create(path, 256 * 1024, nil, &err, nil)
             XCTAssertNotNil(store, "create failed, errno=\(err)")
             emb_profile_store_destroy(store)
 
@@ -79,8 +79,34 @@
 
         func test_create_badArgs_returnsNilWithErrno() {
             var err: Int32 = 0
-            XCTAssertNil(emb_profile_store_create(nil, 256 * 1024, nil, &err))
+            var stage = EMB_PROFILE_STORE_STAGE_NONE
+            XCTAssertNil(emb_profile_store_create(nil, 256 * 1024, nil, &err, &stage))
             XCTAssertEqual(err, EINVAL)
+            XCTAssertEqual(stage, EMB_PROFILE_STORE_STAGE_INVALID_ARGS)
+        }
+
+        /// A failed open names the step and its errno, so a caller can say which call failed.
+        func test_create_missingDirectory_reportsOpenStageAndErrno() {
+            let path = (NSTemporaryDirectory() as NSString)
+                .appendingPathComponent("embprof-missing-\(UUID().uuidString)/session.embprof")
+            var err: Int32 = 0
+            var stage = EMB_PROFILE_STORE_STAGE_NONE
+            XCTAssertNil(emb_profile_store_create(path, 256 * 1024, nil, &err, &stage))
+            XCTAssertEqual(err, ENOENT)
+            XCTAssertEqual(stage, EMB_PROFILE_STORE_STAGE_OPEN)
+        }
+
+        func test_create_success_reportsNoStage() {
+            let path = tempPath()
+            defer { try? FileManager.default.removeItem(atPath: path) }
+
+            var err: Int32 = -1
+            var stage = EMB_PROFILE_STORE_STAGE_OPEN  // pre-set to prove it is overwritten
+            let store = emb_profile_store_create(path, 256 * 1024, nil, &err, &stage)
+            XCTAssertNotNil(store)
+            emb_profile_store_destroy(store)
+            XCTAssertEqual(err, 0)
+            XCTAssertEqual(stage, EMB_PROFILE_STORE_STAGE_NONE)
         }
 
         // MARK: - Step 4: reset + finalize
@@ -90,7 +116,7 @@
             defer { try? FileManager.default.removeItem(atPath: path) }
 
             var err: Int32 = 0
-            guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err) else {
+            guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err, nil) else {
                 return XCTFail("create failed, errno=\(err)")
             }
             defer { emb_profile_store_destroy(store) }
@@ -114,7 +140,7 @@
             defer { try? FileManager.default.removeItem(atPath: path) }
 
             var err: Int32 = 0
-            guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err) else {
+            guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err, nil) else {
                 return XCTFail("create failed, errno=\(err)")
             }
             ringWrite(emb_profile_store_buffer(store), 1_000, [0xCC], 1, 1, 0)
