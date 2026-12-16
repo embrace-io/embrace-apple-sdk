@@ -163,6 +163,14 @@ allocation on the read path.
 **Alternatives.** A bounded retry loop, and a per-record seqlock copy (seq before and after), were
 suggested and not adopted.
 
+**Later hardening.** "Load write_pos before oldest_pos and flag partial ring reads": the writer publishes
+an eviction (`oldest_pos`) before the matching `write_pos`, so a reader that loaded `oldest_pos` first
+could see one write between its two loads and compute `write_pos - oldest_pos > capacity`, which it
+reported as `EMPTY`. The reader now loads `write_pos` first, and a span larger than the capacity under
+that order is real corruption: the read returns the new status `EMB_RING_READ_CORRUPT` (surfaced as
+`RetrieveResult.corrupt`). A read that returns fewer records than the range held (an untrustworthy header,
+or an eviction mid-read) sets `stopped_early` instead of looking like a full `OK` (EN-11).
+
 **Status.** In effect; supersedes the 1 ms cadence argument. Source:
 [#555 r3008922605](https://github.com/embrace-io/embrace-apple-sdk/pull/555#discussion_r3008922605),
 [#555 r3168666203](https://github.com/embrace-io/embrace-apple-sdk/pull/555#discussion_r3168666203),
@@ -174,11 +182,20 @@ suggested and not adopted.
 
 **Decision.** The writer loads `oldest_pos` and `write_pos` with `memory_order_relaxed` (it is the
 only thread that advances them), publishes each eviction with a release store, and issues a
-`seq_cst` fence before writing record data.
+`seq_cst` fence before writing record data. Readers pair that with an acquire fence before each
+`oldest_pos` re-check (see RB-2).
 
 **Why.** An acquire on the writer's own variable only costs fence time on the hot path. The fence is
 needed on ARM64: without it the new data can become visible before the `oldest_pos` advance, and a
 reader that checks `oldest_pos` would see a stale position over overwritten data.
+
+**Later hardening.** "Fence ring reads before each oldest_pos re-check": the re-check loads were acquire
+loads, but on ARM64 that does not stop the earlier plain header reads and the phase-2 `memcpy` from being
+satisfied after them. Each re-check is now preceded by `atomic_thread_fence(memory_order_acquire)`, the
+seqlock reader pattern (data reads, acquire fence, re-check). The same commit corrected the comment that
+credited the writer's release store with ordering the data writes that follow it: a release store orders
+earlier stores, and correctness rests on `oldest_pos` plus the writer's `seq_cst` fence, with the per-record
+seqlock advisory.
 
 **Status.** In effect. Source:
 [#555 r3159162256](https://github.com/embrace-io/embrace-apple-sdk/pull/555#discussion_r3159162256),
@@ -282,6 +299,23 @@ benefit.
 [#555 r3159221687](https://github.com/embrace-io/embrace-apple-sdk/pull/555#discussion_r3159221687),
 [#555 r3160612758](https://github.com/embrace-io/embrace-apple-sdk/pull/555#discussion_r3160612758).
 
+### RB-10. The ring buffer is opaque and the on-disk layouts are pinned
+
+**Decision.** `emb_ring_buffer_t` is an incomplete type in the public header (`OpaquePointer` in Swift).
+Its definition, `emb_ring_control_t`, `emb_ring_buffer_attach` and the file format's descriptor, trailer
+and identity structs live in the private `source/emb_profiling_internal.h`; capacity is read through
+`emb_ring_buffer_capacity()`. `_Static_assert`s on `sizeof` and `offsetof` pin the control block, the
+descriptor, the identity and the v1 trailer to `PROFILING-DISK-FORMAT.md`. Tests reach inside through the
+accessors in `emb_ring_buffer_testing.h` (TS-3), and `emb_profile_store_reset`, which the engine never
+calls, moved there too. The sampler target excludes its two format documents from SwiftPM.
+
+**Why.** Public struct fields let any caller depend on the layout, and the persisted layout is a frozen
+contract: a change that moves a field now breaks the build instead of silently changing the file format.
+`emb_profile_store_create` takes the session id as `const uint8_t session_id[static 16]`.
+
+**Status.** In effect. Source: commits "Make the ring buffer opaque and pin the on-disk layouts" and
+"Exclude the sampler's format docs from its SwiftPM target".
+
 ## 3. Sampler
 
 ### SA-1. One worker thread suspends the main thread for microseconds
@@ -310,7 +344,7 @@ on write failure, `STARTING` to `FAULTED` on a state violation).
 poll, and if it failed (already stopping, faulted) the state is already observable, so a return value
 adds nothing. A state violation does not overwrite an existing, more specific fault reason.
 
-**Status.** In effect. Since #909 `emb_sampler_stop` retries its CAS while the state it lost to is still
+**Status.** In effect; the CAS ordering is SA-11. Since #909 `emb_sampler_stop` retries its CAS while the state it lost to is still
 `RUNNING` or `STARTING`: trying `RUNNING` then `STARTING` once each could miss a worker moving
 `STARTING -> RUNNING` between the two attempts and lose the stop, and the engine now stops a session
 right after starting it (EN-2). Source: [#579 body](https://github.com/embrace-io/embrace-apple-sdk/pull/579),
@@ -365,7 +399,7 @@ that would starve the main thread; the ceiling guards against a deadline miscalc
 huge sleep. The doc recommended about 10% without stating the enforced bound (under 50%); the header comment
 states it.
 
-**Status.** In effect. Source: [#579 body](https://github.com/embrace-io/embrace-apple-sdk/pull/579),
+**Status.** In effect; the rules are enforced by one shared validator (SA-13). Source: [#579 body](https://github.com/embrace-io/embrace-apple-sdk/pull/579),
 [#579 r3179586750](https://github.com/embrace-io/embrace-apple-sdk/pull/579#discussion_r3179586750).
 
 ### SA-6. Pause is a flag, not a state
@@ -397,7 +431,7 @@ see EN-2) tell a fresh session apart from one that was already there. `STARTING`
 because its owner may still be writing `g_config` and `g_buffer`, which are plain stores.
 
 **Status.** In effect (the `memcmp` in the thread was replaced). Until #909 the idempotent call returned
-`OK` and `STARTING` returned `BUSY`. Source:
+`OK` and `STARTING` returned `BUSY`. The failure results are split by cause (SA-13). Source:
 [#579 r3179068877](https://github.com/embrace-io/embrace-apple-sdk/pull/579#discussion_r3179068877),
 [#579 r3189106860](https://github.com/embrace-io/embrace-apple-sdk/pull/579#discussion_r3189106860).
 
@@ -455,6 +489,70 @@ it before the suspend (the `mach_msg` RPC, XNU's `run_state` on a suspended thre
 [#652 r3526663658](https://github.com/embrace-io/embrace-apple-sdk/pull/652#discussion_r3526663658),
 `PROFILING-THREAD-STATE.md`.
 
+### SA-11. Successful state CASes are `acq_rel`
+
+**Decision.** Every successful sampler state CAS uses `memory_order_acq_rel` (a failed one stays relaxed).
+
+**Why.** The non-atomic globals (`g_worker`, `g_stack_frames`, `g_buffer`, `g_config`) are handed from
+owner to owner by the state transitions. A winning `STOPPED -> STARTING` CAS must synchronize with the
+reaper's release CAS to `STOPPED`, or the starter could read `g_stack_frames` and `g_buffer` values the
+previous session's reaper had not yet finished writing; likewise the reaper's acquire CAS has to see the
+worker's and the starter's writes before it joins `g_worker`.
+
+**Status.** In effect. Source: commit "Make successful sampler state CASes acq_rel".
+
+### SA-12. The worker's handle is stored before the worker can run
+
+**Decision.** `emb_sampler_start` creates the worker with `pthread_create_suspended_np` into a local,
+stores it in `g_worker`, and only then resumes it with `thread_resume` on its Mach port. A failed
+create reverts to `STOPPED`; a worker that was created but cannot be resumed faults the sampler (it can
+never run or be joined, so the thread and frame buffer are leaked as in SA-3), and `err_out` is 0 in
+that case.
+
+**Why.** With a plain `pthread_create`, a `stop()` followed by a reap could run before the create
+returned and stored the handle, so the reaper joined a stale or zero `g_worker` and leaked the real
+worker. A suspended worker cannot reach `ZOMBIE` before the store, and the `thread_resume` call orders
+the store before the worker's first instruction. A "handle published" flag the worker waits on was the
+alternative; creating the thread suspended needs no wait in the worker.
+
+**Status.** In effect. Source: commit "Store the worker handle before the worker can run".
+
+### SA-13. Each start failure has its own result, and one validator holds the config rules
+
+**Decision.** The retired `EMB_SAMPLER_START_ERROR` (3, never returned now) is split into
+`INVALID_ARGS`, `FAULTED`, `NO_MAIN_THREAD`, `NO_MEMORY` and `THREAD_CREATE_FAILED`, appended after the
+existing values so none changed number. `emb_sampler_start` takes a nullable `err_out` that carries
+the `pthread_create` error. Those failures log with `os_log_error`, since they happen outside the
+suspend window. `emb_sampler_config_validate` returns the first rule a config breaks
+(`EMB_SAMPLER_CONFIG_*`): interval at least `EMB_SAMPLER_MIN_INTERVAL_MS` (10),
+`0 < min_sampling_interval_ms < sampling_interval_ms / 2`, `1 <= max_frames <= EMB_MAX_STACK_FRAMES`,
+and `min_frames <= max_frames`; `emb_sampler_start` runs it after clamping `max_frames`.
+
+**Why.** One code for six causes left the Swift layer unable to tell a missing main thread (the caller can
+fix it) from an allocation failure or an engine bug. The rules lived only in Swift while the C header
+described a looser one (it said the minimum interval had to be at most the interval, the code needed it
+under half), so a C caller could start a config Swift would reject. The validator is a pure function with
+no state or logging.
+
+**Status.** In effect. The engine maps each result to a `StartResult` case (EN-11). Source: commit "Name
+each sampler start failure and share the config validator".
+
+### SA-14. Fault causes are recorded; a zero timebase is guarded
+
+**Decision.** A failed `thread_suspend` or `thread_resume` stores its `kern_return_t` in an atomic int,
+read through `emb_sampler_get_fault_kern_return()` (`KERN_SUCCESS` for any other fault), and the fault
+reason names the step that failed ("thread_suspend failed") instead of a cause the code never checked.
+`emb_sampler_start` falls back to a 1:1 timebase, with an error log, when `mach_timebase_info` fails or
+returns a zero numerator or denominator.
+
+**Why.** The Mach error is the only evidence of what broke the main thread's suspension, and a fault is
+permanent (SA-3), so it is worth keeping. A zero timebase would divide by zero when converting the
+intervals; 1:1 is the real ratio on Intel, and on Apple silicon it makes intervals about 41x longer, so
+the sampler suspends the main thread less often, never more.
+
+**Status.** In effect. Source: commits "Record the Mach error behind a suspend or resume fault" and
+"Guard the sampler against a zero mach timebase".
+
 ## 4. Swift engine
 
 ### EN-1. A CAS gate guards engine state, never `os_unfair_lock`
@@ -496,7 +594,7 @@ on the old backing, dropping a file-backed caller's directory and session id, an
 snapshot the engine stops that session and returns `.previousSessionStopping`, and `BUSY` maps to it
 (the reasoning is in [ARCHITECTURE.md section 7.1](ARCHITECTURE.md#71-start-semantics-in-the-engine)).
 
-**Status.** In effect. Source: [#579 body](https://github.com/embrace-io/embrace-apple-sdk/pull/579),
+**Status.** In effect; the case lists changed (EN-11, EN-12). Source: [#579 body](https://github.com/embrace-io/embrace-apple-sdk/pull/579),
 [#579 r3138152961](https://github.com/embrace-io/embrace-apple-sdk/pull/579#discussion_r3138152961),
 [#579 r3179180439](https://github.com/embrace-io/embrace-apple-sdk/pull/579#discussion_r3179180439),
 [#652 r3525362562](https://github.com/embrace-io/embrace-apple-sdk/pull/652#discussion_r3525362562)
@@ -544,7 +642,8 @@ reaps the worker. `stop()` points callers at `isActive` for teardown.
 
 **Why.** `isCapturing` flips false when `stop()` moves to `STOPPING`, while the worker may still be
 suspended on the main thread or about to write; destroying the buffer then would be a use-after-free.
-`isCapturing` keeps its meaning ("samples are flowing right now").
+`isCapturing` keeps its meaning ("samples are flowing right now"). `state` (EN-14) reads the state
+without reaping; only `isActive` and `waitUntilInactive` reap.
 
 **Status.** In effect. Source:
 [#579 r3179084690](https://github.com/embrace-io/embrace-apple-sdk/pull/579#discussion_r3179084690),
@@ -556,10 +655,10 @@ suspended on the main thread or about to write; destroying the buffer then would
 [USAGE.md section 3](USAGE.md#3-configuration)) and throws `ValidationError` for invalid input.
 `minFramesPerSample` is internal and fixed at 3 until a fallback walker is wired.
 
-**Why.** A bad config should fail at `start`, not as a fault later; below 128 KB the ring churns, above
+**Why.** A bad config should fail up front, not as a fault later; below 128 KB the ring churns, above
 10 MB it wastes RAM. The doc minimum of 10 ms was not enforced at first.
 
-**Status.** In effect. Source:
+**Status.** In effect, now checked at construction instead of at `start` (EN-10). Source:
 [#579 r3138153095](https://github.com/embrace-io/embrace-apple-sdk/pull/579#discussion_r3138153095),
 [#579 r3165875249](https://github.com/embrace-io/embrace-apple-sdk/pull/579#discussion_r3165875249),
 [#579 r3189094123](https://github.com/embrace-io/embrace-apple-sdk/pull/579#discussion_r3189094123).
@@ -596,6 +695,114 @@ only ever one engine. `thread_suspend` and `thread_resume` are unavailable on wa
 
 **Status.** In effect. Source: [#652 body](https://github.com/embrace-io/embrace-apple-sdk/pull/652),
 [#717 body](https://github.com/embrace-io/embrace-apple-sdk/pull/717).
+
+### EN-9. A session id is a typed value, and storage is an enum
+
+**Decision.** `ProfilingSessionID` wraps a `UUID` (`init(_:)`, `init?(hexString:)`, `random()`,
+`hexString`). `start` takes `storage: ProfilingStorage`, either `.inMemory` or
+`.file(directory:sessionId:)`. `RecoverableSession.sessionId` is a `ProfilingSessionID`, and the listing
+skips a file whose name stem does not parse as one. The id must be unique per session: create uses
+`O_TRUNC`, so reusing one destroys the earlier file (PS-11), and the type documents that.
+
+**Why.** The `[UInt8]?` id could be the wrong length, a missing one gave a session whose id nobody could
+see, and the file-backed arguments were two optional parameters that had to be given together. The enum
+makes the invalid combinations unrepresentable, and the same type goes out at `start` and comes back from
+recovery. The core SDK owning id generation (the open question in #652) is still the host's call:
+`random()` is for a host that has no id of its own.
+
+**Status.** In effect; supersedes PS-7. Source: commit "Give profiling sessions a typed id and storage
+choice".
+
+### EN-10. `ProfilingConfiguration` is valid by construction
+
+**Decision.** The initializer throws `ValidationError`, whose cases name the field, the value given and the
+accepted range, so a `ProfilingConfiguration` value is always valid and `start` has no invalid-configuration
+result. `minSamplingIntervalMs` defaults to `nil`, meaning `max(1, samplingIntervalMs / 10)`, so changing
+only the interval stays valid. `ProfilingConfiguration.default` is a static. `minFramesPerSample` is internal
+and fixed at 3 (clamped to `maxFramesPerSample`) until a fallback walker exists. The rules are the ones
+`emb_sampler_config_validate` enforces (SA-13), in the same order, with the buffer bounds as this layer's
+own.
+
+**Why.** Checking at `start` made the invalid state representable everywhere upstream of it. A fixed
+floor would make a short interval such as `samplingIntervalMs: 20` invalid on its own, which the
+derived default avoids. The fallback threshold has no effect today, so it is not a parameter.
+
+**Status.** In effect; supersedes the up-front check in EN-6. Source: commit "Make ProfilingConfiguration
+valid by construction".
+
+### EN-11. Start, read and recovery outcomes are typed, with an `isComplete` flag
+
+**Decision.** `StartResult` has `started`, `alreadyActive(ActiveSession)`, `busy`, `previousSessionStopping`,
+`configMismatch(active:)`, `resourceAllocationFailed`, `storageSetupFailed(StorageFailure)`,
+`samplerStartFailed(SamplerStartFailure)`, `faulted(reason:)` and `notSupported`; the failure types carry the
+`kern_return_t`, errno and store-create stage. `RetrieveResult.success` and `SessionRecoveryResult.recovered`
+carry `isComplete: Bool`, which is false when the C read set `stopped_early` or the Swift parse stopped at a
+record it could not trust, and when the recovery walk stopped before `write_pos`; `RetrieveResult` also has
+`corrupt` (the C `CORRUPT` status; an unknown status maps there too). `RESETTING` maps to `busy`. The
+recovery enum drops `notSupported` (no handle can exist on watchOS) and `ProfilingResult` no longer
+carries `recoveryStoppedEarly`. An unknown C recovery status maps to `unsupportedVersion`, so the file is
+kept.
+
+**Why.** One outcome per cause lets a caller log, retry or give up correctly, and a partial read can no
+longer pass for a complete one. `isComplete` is on the success case, not on `ProfilingResult`, because it
+describes the read and not the samples. Mapping the C `ALREADY_RUNNING` and `IN_PROGRESS` to
+`alreadyActive` keeps the engine's snapshot and the C result consistent (EN-2).
+
+**Status.** In effect; supersedes the case lists in EN-2 and the `recoveryStoppedEarly` field of PS-14.
+Source: commit "Report every start, read and recovery outcome as a typed result".
+
+### EN-12. The calls that used to do nothing silently say what happened
+
+**Decision.** `flush()` returns `FlushResult` (`flushed`, `notFileBacked`, `busy`), `finalizeStorage()`
+`FinalizeResult` (`finalized`, `notFileBacked`, `stillActive`, `faulted`, `busy`), `delete(_:)`
+`DeleteResult` (`deleted`, `alreadyGone`, `isActiveSession`, `busy`, `failed(errno:)`) and
+`recoverableSessions(in:)` throws `RecoveryListError` (`busy`, `ioError(errno:)`); a directory that does not
+exist lists as empty. All are `@discardableResult` where they return. `recoverableSessions` and `delete`
+wait up to 250 ms for the gate, since they run off main at launch.
+
+**Why.** A skipped finalize and a successful one looked the same, and a caller could not tell contention
+from "nothing to do". The longer recovery timeout trades a slower failure for fewer spurious `busy`
+results when a concurrent `start` holds the gate.
+
+**Status.** In effect; supersedes the skip-silently behaviour in PS-8 to PS-10. Source: commit "Say what
+flush, finalize, delete and the listing did".
+
+### EN-13. A sample's frames are a zero-based `StackFrames` view
+
+**Decision.** `ProfilingSample.frames` is a `StackFrames` (a `RandomAccessCollection` of `UInt`, `Hashable`
+and `Sendable`) that views a range of the result's shared flat array, so `frames[0]` is the sample's first
+frame. The range is internal, and equality compares the addresses, not the ranges.
+
+**Why.** The flat array stays (EN-3) but callers no longer index it with a range they must keep
+alongside the sample. The view holds the shared array and copies nothing per sample.
+
+**Status.** In effect; supersedes `frameRange` and `frames(for:)` in EN-3. Source: commit "Give each
+sample a zero-based StackFrames view".
+
+### EN-14. The sampler's state is one enum, and callers can wait for it to settle
+
+**Decision.** `ProfilingEngine.State` is `idle`, `starting`, `running(paused:)`, `stopping` or
+`faulted(reason:)`, read from one C state read, and replaces `isPaused`, `isFaulted` and `faultReason`.
+`isActive` and `isCapturing` stay. `waitUntilInactive(timeout:)` polls `isActive` every millisecond until
+the worker is reaped or the timeout passes; it blocks, so it is not for the main thread.
+
+**Why.** Three properties read at different moments could contradict one another; one read cannot.
+`stopping` covers `STOPPING`, `ZOMBIE` and `REAPING`, since a caller can do nothing different in them.
+The wait gives the finalize recipe (PS-9) a call to sequence on instead of a hand-written poll loop.
+
+**Status.** In effect. Source: commit "Expose the sampler's state as one enum and add waitUntilInactive".
+
+### EN-15. `ThreadState` is nested, and the engine's backing is private
+
+**Decision.** The thread state is `ProfilingSample.ThreadState`, with `.unknown` documented as "not
+captured, or a raw value this build does not recognize". The engine's backing variables (ring buffer,
+read buffer, store, active file name) are private or `private(set)`; the test target reaches them through
+the `+Testing` helpers.
+
+**Why.** The thread state is a field of a sample, so it belongs to that type. A private backing means only
+the engine, under its gate, changes the ring buffer, store and read buffer.
+
+**Status.** In effect. Source: commit "Nest ThreadState in ProfilingSample and hide the engine's backing".
 
 ## 5. Persistence and recovery
 
@@ -666,9 +873,12 @@ works.
 **Alternatives.** Other protection classes (A, C, D) exist and are unused because only B fits this
 file's lifetime. A file that stays in class A (for example under a `NSFileProtectionComplete`
 default) would fault the sampler's writes once the device locks, so on a device the create checks
-the class it set and fails rather than run with it.
+the class it set and fails rather than run with it: a failed `F_SETPROTECTIONCLASS` is an error (except
+where the platform has no data protection), and the create reads the class back and fails, removing the
+file, if it is class A. The failure is reported as the `protection` stage (PS-17).
 
-**Status.** In effect. Source: [#652 body](https://github.com/embrace-io/embrace-apple-sdk/pull/652),
+**Status.** In effect; the class check is from commit "Check the session file's data-protection class".
+Source: [#652 body](https://github.com/embrace-io/embrace-apple-sdk/pull/652),
 [#652 r3593923414](https://github.com/embrace-io/embrace-apple-sdk/pull/652#discussion_r3593923414),
 [#652 r3594034826](https://github.com/embrace-io/embrace-apple-sdk/pull/652#discussion_r3594034826),
 [#652 r3593929443](https://github.com/embrace-io/embrace-apple-sdk/pull/652#discussion_r3593929443).
@@ -701,17 +911,17 @@ fnewberg gave; kstenerud confirmed it was already the design).
 
 ### PS-7. The session id is a caller-supplied opaque 16 bytes
 
-**Decision.** A file-backed session is `ProfilingStorage.file(directory:sessionId:)` with a
-`ProfilingSessionID`; recovery reports the same type back.
+**Decision.** The session id was a caller-supplied opaque `[UInt8]?` of 16 bytes (a wrong length returned
+`.storageSetupFailed`, a nil one was random), and recovery reported it back as a hex string.
 
 **Why.** It names the file, so it cannot change mid-session; supplying it lets the caller tie a file
 back to the app session that produced it.
 
-**Alternatives.** A `ProfilingSessionID` value type (fixed 16 bytes, `init(uuid:)`, `hexString`) used
-for both sides was proposed, together with making the core SDK always pass an id. Not adopted; see
-Open questions.
+**Alternatives.** A `ProfilingSessionID` value type (fixed 16 bytes, `hexString`) used for both sides was
+proposed, together with making the core SDK always pass an id.
 
-**Status.** In effect; the typed-id alternative is open. Source:
+**Status.** Superseded by EN-9: the typed id was adopted (a `UUID` wrapper), the host still chooses whether
+to pass its own. Source:
 [#652 r3525320803](https://github.com/embrace-io/embrace-apple-sdk/pull/652#discussion_r3525320803),
 [#652 r3593153953](https://github.com/embrace-io/embrace-apple-sdk/pull/652#discussion_r3593153953),
 [#652 r3526855254](https://github.com/embrace-io/embrace-apple-sdk/pull/652#discussion_r3526855254).
@@ -796,7 +1006,8 @@ safe to delete.
 ### PS-13. Typed recovery failures carry `errno`
 
 **Decision.** `recover(_:)` returns `.unreadable(RecoveryFailure)` with `.notOurs`,
-`.unsupportedVersion`, `.corrupt` or `.ioError(errno:)`. `emb_profile_recover` takes an `errno_out`,
+`.unsupportedVersion`, `.corrupt` or `.ioError(errno:)` (`.unsupportedVersion` also covers a file written
+under another page or pointer size, PS-18). `emb_profile_recover` takes an `errno_out`,
 retries `EINTR`, and treats a short read as an I/O error, not corruption.
 
 **Why.** Callers need a different action per cause (delete a corrupt file, retry a transient one,
@@ -830,7 +1041,8 @@ damage inside the committed span (power loss with the control page written back 
 pages, or corruption), and everything after it is dropped. The overrun test compares the remaining
 span by subtraction to avoid `uint64` overflow on a crafted file.
 
-**Status.** In effect. Source:
+**Status.** In effect; the timestamp check is from commit "Stop the recovery walk when timestamps run
+backwards" and the `isComplete` flag is EN-11. Source:
 [#652 r3526772720](https://github.com/embrace-io/embrace-apple-sdk/pull/652#discussion_r3526772720)
 (rationale is in the `emb_profile_recover` comment), `PROFILING-DISK-FORMAT.md` §6. Until #909 no
 signal reached the caller, so a partial recovery looked the same as a complete one. The signal is a
@@ -863,6 +1075,30 @@ callers should not unwrap for a case that does not meaningfully occur. The senti
 **Status.** In effect. Source:
 [#652 r3525751391](https://github.com/embrace-io/embrace-apple-sdk/pull/652#discussion_r3525751391)
 (rationale in the code comment; the thread has no reply).
+
+### PS-17. A failed store create says which step failed
+
+**Decision.** `emb_profile_store_create` takes a nullable `stage_out`, an `emb_profile_store_stage_t`
+(`NONE`, then invalid arguments, `OPEN`, `PROTECTION`, `FTRUNCATE`, `RESERVE`, `MAP`, `ALLOC`), beside the
+`errno` it already set. The engine reports it as `StorageFailure.createStore(stage:errno:)`, with `errno`
+0 for a protection class read back as A.
+
+**Why.** "Create failed" cannot tell a full disk (`ftruncate`, errno 28) from a locked file or a symlink
+(`open`). Ignored `unlink` results on the failure paths stay ignored: the file is already unusable.
+
+**Status.** In effect. Source: commit "Report which step of the store create failed".
+
+### PS-18. An environment mismatch is `UNSUPPORTED`, not `CORRUPT`
+
+**Decision.** Recovering a file whose trailer records another page size or pointer size than the running
+process returns `EMB_PROFILE_RECOVER_UNSUPPORTED`; an inconsistency inside a matching file stays
+`CORRUPT`. The Swift layer reports `.unsupportedVersion`.
+
+**Why.** A file written under 16 KB pages and read under 4 KB (or the reverse) is intact. `CORRUPT` tells
+retention logic it is safe to delete, which would destroy a file another build or device could read;
+`UNSUPPORTED` is the status callers keep.
+
+**Status.** In effect. Source: commit "Report a page-size or pointer-size mismatch as unsupported".
 
 ## 6. Packaging and build
 
@@ -950,7 +1186,7 @@ recursion and entered the spin loop.
 
 **Decision.** `EmbraceProfilingTestSupport` declares `emb_sampler_reset_for_testing`,
 `emb_sampler_inject_fault_for_testing` and `emb_sampler_set_main_thread_for_testing`, and, since the
-ring buffer became opaque, accessors into it (`emb_ring_buffer_*_for_testing`) and
+ring buffer became opaque (RB-10), accessors into it (`emb_ring_buffer_*_for_testing`) and
 `emb_profile_store_reset`, which the engine never calls.
 `ProfilingEngine+Testing.swift` exposes buffer and reset helpers. The injected fault reason is copied
 into a static buffer, so Swift can pass a temporary string. The declarations and the extension are
@@ -1056,15 +1292,13 @@ Unanswered design questions:
   [#652 r3525741463](https://github.com/embrace-io/embrace-apple-sdk/pull/652#discussion_r3525741463),
   [#652 r3525744462](https://github.com/embrace-io/embrace-apple-sdk/pull/652#discussion_r3525744462),
   [#652 r3525746040](https://github.com/embrace-io/embrace-apple-sdk/pull/652#discussion_r3525746040).
-- **`ProfilingSessionID` and nil ids.** A fixed-size value type would remove the runtime length check
-  and unify `start` with `RecoverableSession.sessionId`; a nil id yields a session whose id is never
-  returned, and `O_TRUNC` on create means reusing an id overwrites the earlier file. fnewberg
-  was torn on whether the core SDK should own id generation.
+- **Who generates the session id.** The typed id is settled (EN-9), and `O_TRUNC` on create means
+  reusing an id overwrites the earlier file. fnewberg was torn on whether the core SDK should own id
+  generation; the engine still accepts any id the host passes.
   [#652 r3526855254](https://github.com/embrace-io/embrace-apple-sdk/pull/652#discussion_r3526855254).
 - **Recovery observability.** No logging for which check rejected a file, nor for a failed `msync`.
-  (A partial recovery is now flagged; see PS-14. A failed `emb_profile_store_create` reports the step
-  that failed, such as `ftruncate`, beside its errno through `stage_out`; the engine does not pass it
-  on yet.)
+  (A partial recovery is flagged, PS-14, and a failed `emb_profile_store_create` reports its failing
+  step beside its errno, PS-17, through `StorageFailure`; neither is logged.)
   [#652 r3526756391](https://github.com/embrace-io/embrace-apple-sdk/pull/652#discussion_r3526756391),
   [#652 r3526862213](https://github.com/embrace-io/embrace-apple-sdk/pull/652#discussion_r3526862213).
 - **A dedicated "finalized" format version.** See PS-3, which also covers why `.finalized` cannot mean a
