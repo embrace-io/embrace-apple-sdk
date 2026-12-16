@@ -84,5 +84,6 @@ the bit positions are reassigned and one non-Mach flag (`truncated`) is added:
 | 2 | truncated | stack exceeded `max_frames` during the walk |
 | 3–7 | reserved (0) | — |
 
-In v1 these flags are **internal** — they are stored in the record but not surfaced in the public
-Swift API, which exposes `threadState` only.
+The Swift API exposes them as `ProfilingSample.flags`, an `OptionSet` (`ProfilingSample.Flags`) whose
+`.idle`, `.swapped` and `.truncated` use these bit positions, on both `retrieveSamples` and recovery.
+Reserved bits are kept in its `rawValue`.

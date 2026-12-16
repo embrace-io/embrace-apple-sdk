@@ -5,6 +5,7 @@
 #if !os(watchOS)
 
     import Darwin
+    import EmbraceProfilingSampler
     import XCTest
 
     @testable import EmbraceProfiling
@@ -25,6 +26,14 @@
         func test_threadState_unknownIsSentinel() {
             XCTAssertEqual(ThreadState.unknown.rawValue, 255)
             XCTAssertNil(ThreadState(rawValue: 254))  // unmapped values decode to nil (→ .unknown at call sites)
+        }
+
+        /// `ProfilingSample.Flags` restates the C `EMB_RECORD_FLAG_*` bits as literals (the Swift file also
+        /// builds on watchOS, where the C header is empty). This keeps the two layouts from drifting.
+        func test_sampleFlags_rawValuesMatchCRecordFlags() {
+            XCTAssertEqual(ProfilingSample.Flags.idle.rawValue, UInt8(EMB_RECORD_FLAG_IDLE))
+            XCTAssertEqual(ProfilingSample.Flags.swapped.rawValue, UInt8(EMB_RECORD_FLAG_SWAPPED))
+            XCTAssertEqual(ProfilingSample.Flags.truncated.rawValue, UInt8(EMB_RECORD_FLAG_TRUNCATED))
         }
     }
 

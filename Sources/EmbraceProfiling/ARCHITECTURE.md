@@ -263,7 +263,8 @@ large as the ring, a read never truncates.
 
 - `ProfilingConfiguration`: an immutable, validated value. Its defaults, valid ranges and the validation
   rules are in [USAGE.md section 3](USAGE.md#3-configuration).
-- `ProfilingSample`: `timestamp`, a `frameRange` into the flat frames array, and `threadState`.
+- `ProfilingSample`: `timestamp`, a `frameRange` into the flat frames array, `threadState`, and `flags`
+  (`ProfilingSample.Flags`, an `OptionSet` of `.idle`, `.swapped` and `.truncated`).
 - `ThreadState`: the Swift mirror of Mach's `TH_STATE_*`; any unrecognized stored byte maps to `.unknown`
   (cases and raw values: [PROFILING-THREAD-STATE.md](../EmbraceProfilingSampler/PROFILING-THREAD-STATE.md)
   section 3).
@@ -273,8 +274,9 @@ large as the ring, a read never truncates.
 
 Each record carries a `thread_state` byte and a `flags` byte; the layout, the source of the values and why
 they are read before the suspend are all in
-[PROFILING-THREAD-STATE.md](../EmbraceProfilingSampler/PROFILING-THREAD-STATE.md). Only the thread state
-reaches the public Swift API; both `retrieveSamples` and recovery drop the `flags` byte today.
+[PROFILING-THREAD-STATE.md](../EmbraceProfilingSampler/PROFILING-THREAD-STATE.md). Both reach the public
+Swift API, from `retrieveSamples` and from recovery alike, as `ProfilingSample.threadState` and
+`ProfilingSample.flags`.
 
 ---
 

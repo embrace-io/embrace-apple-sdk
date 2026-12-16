@@ -651,7 +651,8 @@ public final class ProfilingEngine: @unchecked Sendable {
                 samples.append(ProfilingSample(
                     timestamp: header.timestamp_ns,
                     frameRange: framesStart..<frames.count,
-                    threadState: ThreadState(rawValue: header.thread_state) ?? .unknown
+                    threadState: ThreadState(rawValue: header.thread_state) ?? .unknown,
+                    flags: ProfilingSample.Flags(rawValue: header.flags)
                 ))
 
                 offset += recordSize

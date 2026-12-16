@@ -83,7 +83,7 @@ a default, so `ProfilingConfiguration()` is valid.
 |---|---|---|---|
 | `samplingIntervalMs` | 100 | `>= 10` | Target gap between samples. |
 | `minSamplingIntervalMs` | 10 | `> 0` and `< samplingIntervalMs / 2` (integer division) | Floor for the sleep when the worker is catching up after a slow tick. At a 10 ms interval the only valid values are 1 to 4. |
-| `maxFramesPerSample` | 500 | `1 ... 1024` | A deeper stack is cut at this depth and the record is flagged truncated (the flag is not exposed in Swift). |
+| `maxFramesPerSample` | 500 | `1 ... 1024` | A deeper stack is cut at this depth and the sample's `flags` contain `.truncated`. |
 | `minFramesPerSample` | 3 | `<= maxFramesPerSample` | **Has no effect today.** It is the threshold for a fallback stack walker, and `ProfilingEngine` does not configure one. |
 | `bufferCapacityBytes` | 1 MiB | `> 131_072` and `<= 10_485_760` | Rounded up to a page. `131_072` itself is rejected. Also the size of the session file in file-backed mode. |
 | `startPaused` | `false` | | The worker comes up alive but does not sample until `resume()`. |
@@ -249,6 +249,7 @@ public struct ProfilingSample {
     public let timestamp: UInt64
     public let frameRange: Range<Int>
     public let threadState: ThreadState
+    public let flags: Flags        // OptionSet: .idle, .swapped, .truncated
 }
 ```
 
@@ -266,7 +267,8 @@ public struct ProfilingSample {
 - A tick whose walk produces no frames writes no sample, so a sample always has at least one frame.
 - `threadState` is the main thread's run state read just before the suspend (`.running`, `.waiting`, …,
   `.unknown` when `thread_info` failed). See [PROFILING-THREAD-STATE.md](../EmbraceProfilingSampler/PROFILING-THREAD-STATE.md).
-  The idle, swapped and truncated flags are stored but not exposed.
+- `flags` holds `.truncated` when the stack was deeper than `maxFramesPerSample` (the outermost frames are
+  missing), and `.idle` or `.swapped` when `thread_info` reported the main thread idle or swapped out.
 
 ### Timestamps and other clocks
 

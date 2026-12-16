@@ -82,7 +82,7 @@ public enum SessionRecoveryResult: Sendable {
         var frames: [UInt] = []
     }
 
-    private let recoverEmit: emb_profile_record_cb = { ctx, ts, state, _, framesPtr, count in
+    private let recoverEmit: emb_profile_record_cb = { ctx, ts, state, flags, framesPtr, count in
         let sink = Unmanaged<FileSink>.fromOpaque(ctx!).takeUnretainedValue()
         let start = sink.frames.count
         if let framesPtr, count > 0 {
@@ -91,7 +91,8 @@ public enum SessionRecoveryResult: Sendable {
         sink.samples.append(ProfilingSample(
             timestamp: ts,
             frameRange: start..<sink.frames.count,
-            threadState: ThreadState(rawValue: state) ?? .unknown))
+            threadState: ThreadState(rawValue: state) ?? .unknown,
+            flags: ProfilingSample.Flags(rawValue: flags)))
     }
 
     /// Map a C recovery status (+ threaded `errno`) to a typed ``RecoveryFailure``. Only called for the

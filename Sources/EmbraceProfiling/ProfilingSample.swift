@@ -22,6 +22,26 @@ public enum ThreadState: UInt8, Sendable {
 /// ``ProfilingResult``. Use ``frameRange`` to index into that array, or use
 /// ``ProfilingResult/frames(for:)`` for convenient per-sample access.
 public struct ProfilingSample: Equatable, Hashable, Sendable {
+    /// Per-sample flags stored in the record header's `flags` byte.
+    ///
+    /// Raw values mirror the C `EMB_RECORD_FLAG_*` bits (see `PROFILING-THREAD-STATE.md`). This is
+    /// the SDK's own packed layout, not Mach's `thread_basic_info.flags`. Bits this build does not
+    /// name (3-7 are reserved) are kept in ``rawValue``.
+    public struct Flags: OptionSet, Hashable, Sendable {
+        public let rawValue: UInt8
+
+        public init(rawValue: UInt8) {
+            self.rawValue = rawValue
+        }
+
+        /// The sampled thread was an idle thread (from Mach's `TH_FLAGS_IDLE`).
+        public static let idle = Flags(rawValue: 1 << 0)
+        /// The sampled thread was swapped out (from Mach's `TH_FLAGS_SWAPPED`).
+        public static let swapped = Flags(rawValue: 1 << 1)
+        /// The stack was deeper than `maxFramesPerSample`, so its outermost frames were dropped.
+        public static let truncated = Flags(rawValue: 1 << 2)
+    }
+
     /// `CLOCK_MONOTONIC_RAW` timestamp in nanoseconds when this sample was captured.
     public let timestamp: UInt64
 
@@ -31,10 +51,14 @@ public struct ProfilingSample: Equatable, Hashable, Sendable {
     /// Run state of the sampled thread when this sample was captured.
     public let threadState: ThreadState
 
-    init(timestamp: UInt64, frameRange: Range<Int>, threadState: ThreadState) {
+    /// Flags captured with this sample: idle, swapped, and whether the stack was truncated.
+    public let flags: Flags
+
+    init(timestamp: UInt64, frameRange: Range<Int>, threadState: ThreadState, flags: Flags = []) {
         self.timestamp = timestamp
         self.frameRange = frameRange
         self.threadState = threadState
+        self.flags = flags
     }
 }
 

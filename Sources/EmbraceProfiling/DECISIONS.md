@@ -105,13 +105,15 @@ splitting the Mach calls into Swift so the `kern_return_t` is visible, were prop
 
 **Decision.** When the chain still has frames after `max_frames`, the walker sets `is_truncated`
 (nullable out-parameter) and the sampler stores `EMB_RECORD_FLAG_TRUNCATED` in the record header's
-`flags` byte. The flag is internal in v1: it is persisted but not surfaced by the Swift API.
+`flags` byte. The Swift API surfaces it as `ProfilingSample.Flags.truncated`, beside `.idle` and
+`.swapped`, from both `retrieveSamples` and recovery.
 
 **Why.** In #538 kstenerud declined a marker because the main thread will not exceed 100 frames
 and the default cap is 500; fnewberg pointed out Android sampling has one, and later work added
 it. The out-parameter is nullable so a caller that does not care need not declare a temporary.
 
-**Status.** In effect; supersedes the #538 "no marker" position. Source:
+**Status.** In effect; supersedes the #538 "no marker" position. The flag was internal (persisted, dropped
+by the Swift API) until #909 exposed the `flags` byte. Source:
 [#538 r3158922211](https://github.com/embrace-io/embrace-apple-sdk/pull/538#discussion_r3158922211),
 [#538 r3162378284](https://github.com/embrace-io/embrace-apple-sdk/pull/538#discussion_r3162378284),
 [#652 r3526676265](https://github.com/embrace-io/embrace-apple-sdk/pull/652#discussion_r3526676265),
@@ -979,7 +981,7 @@ Agreed but not done:
 - **Unwind-method telemetry.** kstenerud agreed to return which method (frame pointer or KSCrash
   fallback) produced each stack, since trace quality differs. `StackCapture.swift` and its
   `StackUnwindMethod` enum were deleted in #579 and nothing replaced them; header `flags` bits 3-7 are
-  reserved, and the Swift API drops the stored `flags` byte (it exposes `threadState` only).
+  reserved, so a method bit would fit there and reach callers through `ProfilingSample.Flags`.
   [#538 r2946100039](https://github.com/embrace-io/embrace-apple-sdk/pull/538#discussion_r2946100039),
   [#538 r2964627033](https://github.com/embrace-io/embrace-apple-sdk/pull/538#discussion_r2964627033),
   [#538 r3046190564](https://github.com/embrace-io/embrace-apple-sdk/pull/538#discussion_r3046190564)

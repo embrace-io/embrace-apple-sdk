@@ -224,6 +224,26 @@
             }
         }
 
+        func test_writeSamples_withFlags_retrieveExposesFlags() {
+            XCTAssertTrue(engine.allocateBufferForTesting())
+
+            XCTAssertTrue(engine.writeSampleForTesting(timestamp: 100, frames: [0xA1]))
+            XCTAssertTrue(engine.writeSampleForTesting(
+                timestamp: 200, frames: [0xB1, 0xB2], flags: UInt8(EMB_RECORD_FLAG_TRUNCATED)))
+            XCTAssertTrue(engine.writeSampleForTesting(
+                timestamp: 300, frames: [0xC1],
+                flags: UInt8(EMB_RECORD_FLAG_IDLE | EMB_RECORD_FLAG_SWAPPED)))
+
+            let result = engine.retrieveSamples(from: 0, through: UInt64.max)
+            guard case .success(let pr) = result else {
+                XCTFail("Expected .success, got \(result)")
+                return
+            }
+
+            let expected: [ProfilingSample.Flags] = [[], .truncated, [.idle, .swapped]]
+            XCTAssertEqual(pr.samples.map { $0.flags }, expected)
+        }
+
         func test_retrieveSamples_timeRangeFiltering() {
             XCTAssertTrue(engine.allocateBufferForTesting())
 

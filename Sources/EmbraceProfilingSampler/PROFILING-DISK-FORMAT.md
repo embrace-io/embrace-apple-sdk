@@ -132,7 +132,7 @@ typedef struct {
     uint32_t seq;           // internal seqlock value (torn-read detection); ignore when reading
     uint16_t frame_count;   // number of frames that follow (1 … EMB_MAX_STACK_FRAMES = 1024)
     uint8_t  thread_state;  // main-thread run state at capture — see PROFILING-THREAD-STATE.md
-    uint8_t  flags;         // packed per-sample flags (idle / swapped / truncated) — internal in v1
+    uint8_t  flags;         // packed per-sample flags (idle / swapped / truncated)
     uint64_t timestamp_ns;  // CLOCK_MONOTONIC_RAW timestamp
 } emb_ring_record_header_t;  // exactly 16 bytes
 

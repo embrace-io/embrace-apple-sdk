@@ -31,7 +31,7 @@
 
         /// Build a "crashed previous session" file directly via the C store API: records written, then
         /// destroyed WITHOUT finalize, so format_version stays 1 (exactly what a crash leaves behind).
-        private func makeCrashedSessionFile(named name: String, frames: [UInt], ts: UInt64) {
+        private func makeCrashedSessionFile(named name: String, frames: [UInt], ts: UInt64, flags: UInt8 = 0) {
             let path = dir.appendingPathComponent(name).path
             var err: Int32 = 0
             guard let store = emb_profile_store_create(path, 256 * 1024, nil, &err) else {
@@ -39,7 +39,7 @@
             }
             let buf = emb_profile_store_buffer(store)
             frames.withUnsafeBufferPointer { fb in
-                _ = emb_ring_buffer_write(buf, ts, fb.baseAddress, fb.count, 1 /* running */, 0)
+                _ = emb_ring_buffer_write(buf, ts, fb.baseAddress, fb.count, 1 /* running */, flags)
             }
             emb_profile_store_destroy(store)
         }
@@ -61,6 +61,18 @@
             XCTAssertEqual(result.samples.count, 1)
             XCTAssertEqual(result.samples[0].threadState, .running)
             XCTAssertEqual(Array(result.frames), [0x11, 0x22])
+        }
+
+        func test_recover_exposesRecordFlags() {
+            makeCrashedSessionFile(named: "f1a9.embprof", frames: [0x11], ts: 100,
+                                   flags: UInt8(EMB_RECORD_FLAG_TRUNCATED | EMB_RECORD_FLAG_IDLE))
+            let handle = try! XCTUnwrap(ProfilingEngine.shared.recoverableSessions(in: dir).first)
+
+            guard case let .recovered(result) = ProfilingEngine.shared.recover(handle) else {
+                return XCTFail("expected .recovered")
+            }
+            XCTAssertEqual(result.samples.count, 1)
+            XCTAssertEqual(result.samples[0].flags, [.truncated, .idle])
         }
 
         /// End-to-end: a real I/O failure (permission denied) at recovery time must surface as a typed
