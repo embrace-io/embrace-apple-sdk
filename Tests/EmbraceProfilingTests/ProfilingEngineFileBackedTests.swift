@@ -5,6 +5,7 @@
 #if !os(watchOS)
 
     import EmbraceProfilingSampler
+    import EmbraceProfilingTestSupport
     import Foundation
     import XCTest
 
@@ -174,6 +175,44 @@
                 return XCTFail("session should still be recoverable; finalize while active must be a no-op")
             }
             XCTAssertEqual(result.samples.count, 1)
+        }
+
+        /// After a fault, `retrieveSamples` returns `.faulted`, so nobody has read the session's samples.
+        /// finalizeStorage() must therefore leave the file alone (version 1) for recovery next launch,
+        /// even though isActive is false in FAULTED.
+        ///
+        /// The session is stopped and its worker reaped before the fault is injected. Injecting it into a
+        /// live worker would leak that worker past resetForTesting(), where it would wake into the next
+        /// test's state machine; what finalizeStorage() sees (FAULTED, no worker, store mapped) is the same.
+        func test_finalizeStorage_afterFault_isNoOp_sessionStaysRecoverable() {
+            let engine = ProfilingEngine.shared
+            let sid = [UInt8](repeating: 0xFA, count: 16)
+
+            XCTAssertEqual(engine.start(configuration: ProfilingConfiguration(startPaused: true),
+                                        directory: dir, sessionId: sid), .started)
+            XCTAssertTrue(engine.writeSampleForTesting(timestamp: 100, frames: [0xAA], threadState: 1))
+
+            engine.stop()
+            let deadline = Date().addingTimeInterval(2)
+            while engine.isActive && Date() < deadline { usleep(1000) }
+            XCTAssertFalse(engine.isActive)
+
+            emb_sampler_inject_fault_for_testing("finalize after fault")
+            XCTAssertTrue(engine.isFaulted)
+            guard case .faulted = engine.retrieveSamples(from: 0, through: .max) else {
+                return XCTFail("a faulted engine should refuse to retrieve")
+            }
+
+            engine.finalizeStorage()  // faulted → must be a no-op (leave the session recoverable)
+            engine.resetForTesting()  // tears down the store (file persists), clears the fault and active name
+
+            let handle = try! XCTUnwrap(engine.recoverableSessions(in: dir).first)
+            XCTAssertEqual(handle.status, .recoverable)
+            guard case let .recovered(result) = engine.recover(handle) else {
+                return XCTFail("session should still be recoverable; finalize after a fault must be a no-op")
+            }
+            XCTAssertEqual(result.samples.count, 1)
+            XCTAssertEqual(Array(result.frames), [0xAA])
         }
     }
 

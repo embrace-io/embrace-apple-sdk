@@ -432,6 +432,9 @@ public final class ProfilingEngine: @unchecked Sendable {
     ///   leaves the session recoverable (reported next launch) rather than lost. Conversely, if you
     ///   never call it on a clean stop, that session is listed by ``recoverableSessions(in:)`` next
     ///   launch (a harmless false positive you can ``delete(_:)``).
+    /// - Important: This is also a NO-OP once the sampler has faulted. ``retrieveSamples(from:through:)``
+    ///   returns `.faulted` then, so nobody has read the session's samples; the file stays recoverable and
+    ///   ``recover(_:)`` returns what the worker wrote before the fault on the next launch.
     public func finalizeStorage() {
         #if !os(watchOS)
             // Gate-protected for the same reason as flush(): guards against a concurrent store teardown.
@@ -439,6 +442,10 @@ public final class ProfilingEngine: @unchecked Sendable {
             defer { releaseBackingGate() }
             // Refuse to tombstone a live buffer (see note above) — leave it recoverable instead.
             guard !emb_sampler_is_active() else { return }
+            // Refuse after a fault too: is_active() is false in FAULTED, but retrieveSamples() refuses to
+            // read a faulted session, so the tombstone would discard samples nobody has seen. FAULTED is
+            // terminal for the process, so this check cannot race a transition back to an active state.
+            guard emb_sampler_get_state() != EMB_SAMPLER_FAULTED else { return }
             if let s = store { emb_profile_store_finalize(s) }
         #endif
     }

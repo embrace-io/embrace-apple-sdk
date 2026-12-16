@@ -706,14 +706,18 @@ for guaranteed recovery and names `flush` as the best-effort mitigation. Source:
 ### PS-9. `finalizeStorage()` discards the file's samples and is a no-op while active
 
 **Decision.** `finalizeStorage()` writes the version-0 tombstone and is a no-op while the worker is
-active; the host sequences it after retrieving (the procedure is in
+active or the sampler is `FAULTED`; the host sequences it after retrieving (the procedure is in
 [USAGE.md section 7.3](USAGE.md#73-clean-stop-and-finalizestorage)). If never called, the session is
 listed as recoverable next launch.
 
 **Why.** Samples retrieved live must not be re-reported. Tombstoning a live buffer would silently drop
-unreported samples, so the safe failure is a harmless false positive that `delete(_:)` removes.
+unreported samples, so the safe failure is a harmless false positive that `delete(_:)` removes. A faulted
+session is the same case: `is_active()` is false in `FAULTED`, but `retrieveSamples` returns `.faulted`, so
+nobody has read the samples the tombstone would discard.
 
-**Status.** In effect. Source: [#652 body](https://github.com/embrace-io/embrace-apple-sdk/pull/652),
+**Status.** In effect. The `FAULTED` check was added in #909: before it, a fault left `isActive`
+false and finalize tombstoned a session that could not be read. Source:
+[#652 body](https://github.com/embrace-io/embrace-apple-sdk/pull/652),
 [#652 r3526733791](https://github.com/embrace-io/embrace-apple-sdk/pull/652#discussion_r3526733791).
 
 ### PS-10. Gate failure is fail-closed for list and delete

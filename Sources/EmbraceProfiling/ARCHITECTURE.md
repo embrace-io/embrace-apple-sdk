@@ -331,8 +331,9 @@ Both take the engine gate (section 8), do nothing in in-memory mode, and do noth
 contended. `flush()` issues `msync(MS_ASYNC)` over the data region and the footer. It runs concurrently
 with the live writer by design: a page flushed mid-write is flushed again later, and recovery discards a
 partial record. `finalizeStorage()` writes the version-0 tombstone into the identity, which marks the
-whole file "disregard", and refuses while `emb_sampler_is_active()` is true. When to call them, and the
-ordering that makes them safe (wait for `!isActive`, retrieve first), is in
+whole file "disregard", and refuses while `emb_sampler_is_active()` is true or the sampler is `FAULTED`
+(`retrieveSamples` cannot read a faulted session, so its file is left for recovery). When to call them,
+and the ordering that makes them safe (wait for `!isActive`, retrieve first), is in
 [USAGE.md sections 7.2 and 7.3](USAGE.md#72-flushing). Why `flush` is only a best-effort narrowing of the
 power-loss window is in PROFILING-DISK-FORMAT.md section 1 and DECISIONS PS-8.
 
@@ -447,9 +448,9 @@ caller wins a `start` and exactly one wins the reap.
   a failed ring write or detected corruption means the buffer is untrustworthy, and a state-machine
   violation means a bug. In each case the sampler stores `FAULTED` and abandons the worker rather
   than joining a thread that may be stuck. Production treats it as permanent for the process: `start`
-  returns `.faulted(reason:)`, `retrieveSamples` returns `.faulted(reason:)`, and the samples in a
-  file-backed buffer are still on disk for recovery next launch. Only the test-support API can
-  reset it.
+  returns `.faulted(reason:)`, `retrieveSamples` returns `.faulted(reason:)`, `finalizeStorage()` does
+  nothing, and the samples in a file-backed buffer are still on disk for recovery next launch. Only the
+  test-support API can reset it.
 
 ### 7.1 Start semantics in the engine
 

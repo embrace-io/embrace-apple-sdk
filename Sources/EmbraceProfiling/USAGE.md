@@ -364,7 +364,6 @@ func stopCleanly(from start: UInt64, through end: UInt64) -> ProfilingResult? {
     let engine = ProfilingEngine.shared
     engine.stop()
     guard waitUntilInactive() else { return nil }            // 1. worker exited; no more writes
-    guard !engine.isFaulted else { return nil }              //    never finalize a faulted session (section 9)
     guard case let .success(result) = engine.retrieveSamples(from: start, through: end)
     else { return nil }                                      // 2. take the live copy first
     // persist or forward `result` here, then:
@@ -379,6 +378,8 @@ func stopCleanly(from start: UInt64, through end: UInt64) -> ProfilingResult? {
   design, so a premature call leaves the session recoverable instead of losing samples that were never
   reported. It returns nothing, so you cannot tell that it did nothing; check `isActive` yourself.
 - It also returns without doing anything if the gate is contended.
+- After a fault it does nothing either. `retrieveSamples` refuses to read a faulted session, so the file is
+  left for recovery at the next launch instead of being discarded unread (section 9).
 - If you never finalize, that session is listed as `.recoverable` at the next launch and `recover(_:)`
   returns the samples you already took live. That is a harmless duplicate, and you can `delete(_:)` it.
 - **Finalize before starting the next file-backed session.** `start` tears the previous store down
@@ -514,14 +515,14 @@ What you see:
 | `retrieveSamples` | `.faulted(reason:)` for **every** range, including samples captured before the fault |
 | `isActive`, `isCapturing`, `isPaused` | `false` |
 | `stop`, `pause`, `resume` | no-ops; `pause`/`resume` return `false` |
-| `finalizeStorage` | **Writes the tombstone**, because `isActive` is `false` |
+| `finalizeStorage` | No-op: the file is left recoverable |
 
 What to do:
 
 1. Log `faultReason` once and stop calling the engine; do not retry `start`. The process cannot recover it.
-2. **Do not call `finalizeStorage()` on a faulted file-backed session.** `retrieveSamples` refuses to
-   read it, so finalizing would discard samples nobody has seen. Leave the file: recovery next launch
-   returns what the worker wrote before the fault.
+2. **Leave a faulted file-backed session's file.** `retrieveSamples` refuses to read it, so
+   `finalizeStorage()` does nothing after a fault rather than discard samples nobody has seen. Recovery
+   at the next launch returns what the worker wrote before the fault.
 3. Keep the host SDK running; a profiler fault is not a reason to stop anything else.
 
 ## 10. watchOS
@@ -551,10 +552,10 @@ tracked in [DECISIONS.md section 8](DECISIONS.md#8-open-issues-and-follow-ups).
    `.alreadyActive`, `.samplerBusy` or `.started` depending on timing (section 4).
 2. **Retrieve before any successful `start`.** A restart discards the previous samples, and a failed
    file-backed `start` has already torn down the old backing (section 4).
-3. **Finalize last, and only after retrieving.** `finalizeStorage()` discards the on-disk samples, is a
-   silent no-op while the worker is alive or the gate is contended, and must never be called on a faulted
-   engine. Finalize before starting the next file-backed session, or the old file is listed as recoverable;
-   forgetting it only costs a duplicate to `delete` (sections 7.3 and 9).
+3. **Finalize last, and only after retrieving.** `finalizeStorage()` discards the on-disk samples, and is a
+   silent no-op while the worker is alive, after a fault, or when the gate is contended. Finalize before
+   starting the next file-backed session, or the old file is listed as recoverable; forgetting it only
+   costs a duplicate to `delete` (sections 7.3 and 9).
 4. **Pass a fresh `sessionId` every time and keep it.** Reusing one truncates the earlier file; `nil` gives
    an id you are never told (section 7.1).
 5. **Keep disk work off the main thread:** a file-backed `start`, `recoverableSessions`, `recover` and
