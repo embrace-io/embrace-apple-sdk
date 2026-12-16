@@ -359,6 +359,7 @@ let package = Package(
         ),
         .target(
             name: "EmbraceProfilingTestSupport",
+            dependencies: ["EmbraceProfilingSampler"],
             path: "Tests/EmbraceProfilingTestSupport"
         ),
         .target(

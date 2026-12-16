@@ -10,6 +10,7 @@
 #if !TARGET_OS_WATCH
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -60,6 +61,13 @@ bool emb_ring_buffer_release_reader_for_testing(struct emb_ring_buffer *buf);
 /// TEST-ONLY: Set or clear the flag `emb_ring_buffer_reset` holds while it clears the buffer, so a test
 /// can read as if a reset were in progress. Clear it again before the test ends.
 bool emb_ring_buffer_set_resetting_for_testing(struct emb_ring_buffer *buf, bool resetting);
+
+/// TEST-ONLY: Overwrite the buffer's recorded capacity, so a test can make a record "too large" for a
+/// ring on a platform whose pages (16 KB on arm64) are bigger than the largest record the sampler
+/// writes. The mapping is not changed, so a smaller value only shrinks the usable window. Restore the
+/// original capacity (read it with `emb_ring_buffer_capacity` first) before the buffer is destroyed or
+/// anything else uses it, and only while no sampler or reader is using the buffer.
+bool emb_ring_buffer_set_capacity_for_testing(struct emb_ring_buffer *buf, size_t capacity);
 
 /// TEST-ONLY: Clear the store's buffer for reuse within the same process, reusing the same file.
 /// Transactional: format_version → 0, memset the data region + reset positions, format_version → 1.
