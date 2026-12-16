@@ -860,10 +860,7 @@ public final class ProfilingEngine: @unchecked Sendable {
             }
 
             // Pass 2: Allocate once, then populate.
-            var samples: [ProfilingSample] = []
-            samples.reserveCapacity(result.record_count)
-            var frames: [UInt] = []
-            frames.reserveCapacity(totalFrames)
+            var builder = ProfilingResultBuilder(sampleCapacity: result.record_count, frameCapacity: totalFrames)
 
             offset = result.records_offset
             for _ in 0..<result.record_count {
@@ -874,29 +871,23 @@ public final class ProfilingEngine: @unchecked Sendable {
                 let recordSize = Int(emb_ring_record_size(UInt32(header.frame_count)))
                 guard offset + recordSize <= validEnd else { break }
 
-                let framesStart = frames.count
                 // Invariant: uintptr_t and UInt are both 8 bytes on all supported
                 // platforms (64-bit only). The _Static_assert in emb_ring_buffer.h
                 // enforces this at the C layer. This assumingMemoryBound is safe
                 // because the ring buffer stores uintptr_t values at this offset.
                 let framesPtr = (rawBuffer + offset + headerSize)
                     .assumingMemoryBound(to: UInt.self)
-                frames.append(contentsOf: UnsafeBufferPointer(start: framesPtr, count: frameCount))
-
-                samples.append(ProfilingSample(
-                    timestamp: header.timestamp_ns,
-                    frameRange: framesStart..<frames.count,
-                    threadState: ThreadState(rawValue: header.thread_state) ?? .unknown,
-                    flags: ProfilingSample.Flags(rawValue: header.flags)
-                ))
+                builder.append(timestamp: header.timestamp_ns,
+                               frames: UnsafeBufferPointer(start: framesPtr, count: frameCount),
+                               threadState: header.thread_state,
+                               flags: header.flags)
 
                 offset += recordSize
             }
 
             // Each pass stops at an implausible or overrunning record, so fewer samples than records means
             // the parse dropped the rest.
-            return .success(ProfilingResult(samples: samples, frames: frames),
-                            isComplete: readEveryRecord && samples.count == result.record_count)
+            return .success(builder.build(), isComplete: readEveryRecord && builder.sampleCount == result.record_count)
         #endif
     }
 

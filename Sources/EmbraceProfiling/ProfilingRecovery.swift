@@ -13,9 +13,9 @@ import Foundation
 /// ``ProfilingEngine/recoverableSessions(in:)``. Carries identifying metadata so the caller can decide
 /// what to recover or delete without touching the underlying file directly. Recover it with
 /// ``ProfilingEngine/recover(_:)`` and remove it with ``ProfilingEngine/delete(_:)``.
-public struct RecoverableSession: Sendable, Equatable {
+public struct RecoverableSession: Hashable, Sendable {
     /// What a cheap identity peek says about the file.
-    public enum Status: Sendable {
+    public enum Status: Hashable, Sendable {
         /// Has (or may have) un-reported samples — worth recovering.
         case recoverable
         /// Nothing to recover, safe to delete. Reached by a clean stop (`finalize`), and — because
@@ -113,21 +113,13 @@ public enum DeleteResult: Hashable, Sendable {
     /// Per-file accumulator the C recovery callback writes into (a class so it can be mutated via the
     /// opaque `ctx` pointer from a non-capturing C function pointer).
     private final class FileSink {
-        var samples: [ProfilingSample] = []
-        var frames: [UInt] = []
+        var builder = ProfilingResultBuilder()
     }
 
     private let recoverEmit: emb_profile_record_cb = { ctx, ts, state, flags, framesPtr, count in
         let sink = Unmanaged<FileSink>.fromOpaque(ctx!).takeUnretainedValue()
-        let start = sink.frames.count
-        if let framesPtr, count > 0 {
-            sink.frames.append(contentsOf: UnsafeBufferPointer(start: framesPtr, count: Int(count)))
-        }
-        sink.samples.append(ProfilingSample(
-            timestamp: ts,
-            frameRange: start..<sink.frames.count,
-            threadState: ThreadState(rawValue: state) ?? .unknown,
-            flags: ProfilingSample.Flags(rawValue: flags)))
+        let frames = framesPtr.map { UnsafeBufferPointer(start: $0, count: Int(count)) } ?? UnsafeBufferPointer(start: nil, count: 0)
+        sink.builder.append(timestamp: ts, frames: frames, threadState: state, flags: flags)
     }
 
     /// Map a C recovery status (+ threaded `errno`) to a typed ``RecoveryFailure``. Only called for the
@@ -249,7 +241,7 @@ extension ProfilingEngine {
             }
             switch status {
             case EMB_PROFILE_RECOVER_OK:
-                return .recovered(ProfilingResult(samples: sink.samples, frames: sink.frames), isComplete: !stoppedEarly)
+                return .recovered(sink.builder.build(), isComplete: !stoppedEarly)
             case EMB_PROFILE_RECOVER_FINALIZED:
                 return .finalized
             default:

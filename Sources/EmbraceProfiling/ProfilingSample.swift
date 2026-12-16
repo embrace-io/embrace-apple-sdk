@@ -16,12 +16,55 @@ public enum ThreadState: UInt8, Sendable {
     case unknown = 255
 }
 
+/// One sample's return addresses, top of the stack first. Frame 0 is the program counter at the moment
+/// the thread was suspended.
+///
+/// A zero-based view into the flat frame array its ``ProfilingResult`` shares among all its samples, so
+/// building it allocates nothing: `frames[0]` is always this sample's first frame. Two values are equal
+/// when they hold the same addresses in the same order, whatever array they view.
+public struct StackFrames: RandomAccessCollection, Hashable, Sendable {
+    public typealias Element = UInt
+    public typealias Index = Int
+    public typealias Indices = Range<Int>
+    public typealias SubSequence = Slice<StackFrames>
+
+    /// The result's shared frame array.
+    private let storage: [UInt]
+    /// This sample's range within `storage`.
+    let storageRange: Range<Int>
+
+    init(storage: [UInt], range: Range<Int>) {
+        precondition(range.lowerBound >= 0 && range.upperBound <= storage.count, "StackFrames range outside its storage")
+        self.storage = storage
+        self.storageRange = range
+    }
+
+    public var startIndex: Int { 0 }
+
+    public var endIndex: Int { storageRange.count }
+
+    public subscript(position: Int) -> UInt {
+        precondition(position >= 0 && position < storageRange.count, "StackFrames index out of range")
+        return storage[storageRange.lowerBound + position]
+    }
+
+    public static func == (lhs: StackFrames, rhs: StackFrames) -> Bool {
+        lhs.elementsEqual(rhs)
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(count)
+        for frame in self {
+            hasher.combine(frame)
+        }
+    }
+}
+
 /// A single profiling sample containing a stack trace captured at a point in time.
 ///
-/// Frame addresses are stored in a flat array shared across all samples in a
-/// ``ProfilingResult``. Use ``frameRange`` to index into that array, or use
-/// ``ProfilingResult/frames(for:)`` for convenient per-sample access.
-public struct ProfilingSample: Equatable, Hashable, Sendable {
+/// Two samples are equal when their timestamp, frames, thread state and flags are, whichever results
+/// they came from.
+public struct ProfilingSample: Hashable, Sendable {
     /// Per-sample flags stored in the record header's `flags` byte.
     ///
     /// Raw values mirror the C `EMB_RECORD_FLAG_*` bits (see `PROFILING-THREAD-STATE.md`). This is
@@ -45,8 +88,8 @@ public struct ProfilingSample: Equatable, Hashable, Sendable {
     /// `CLOCK_MONOTONIC_RAW` timestamp in nanoseconds when this sample was captured.
     public let timestamp: UInt64
 
-    /// Index range into the shared frames array for this sample's return addresses.
-    public let frameRange: Range<Int>
+    /// This sample's return addresses, top of the stack first.
+    public let frames: StackFrames
 
     /// Run state of the sampled thread when this sample was captured.
     public let threadState: ThreadState
@@ -54,37 +97,76 @@ public struct ProfilingSample: Equatable, Hashable, Sendable {
     /// Flags captured with this sample: idle, swapped, and whether the stack was truncated.
     public let flags: Flags
 
-    init(timestamp: UInt64, frameRange: Range<Int>, threadState: ThreadState, flags: Flags = []) {
+    /// This sample's range in its result's shared ``ProfilingResult/frames`` array.
+    var frameRange: Range<Int> { frames.storageRange }
+
+    init(timestamp: UInt64, frames: StackFrames, threadState: ThreadState, flags: Flags = []) {
         self.timestamp = timestamp
-        self.frameRange = frameRange
+        self.frames = frames
         self.threadState = threadState
         self.flags = flags
     }
 }
 
-/// Container for profiling results that couples samples with their frame data.
+/// Container for profiling results: the samples, and the flat frame array they share.
 ///
-/// Each ``ProfilingSample`` in ``samples`` has a ``ProfilingSample/frameRange``
-/// that indexes into the shared ``frames`` array. Use ``frames(for:)`` for
-/// convenient access per sample.
-///
-/// - Important: The ``ProfilingSample/frameRange`` values are only meaningful
-///   relative to **this** result's ``frames`` array. Do not use them with
-///   frames from a different retrieval.
-public struct ProfilingResult: Equatable, Hashable, Sendable {
+/// Each sample's ``ProfilingSample/frames`` is a view into ``frames``; read a sample's addresses from it.
+/// Results are equal when their samples are.
+public struct ProfilingResult: Equatable, Sendable {
     /// The profiling samples in chronological order.
     public let samples: [ProfilingSample]
 
-    /// Flat buffer of return addresses shared across all samples.
+    /// Flat buffer of return addresses shared across all samples, each sample's frames in order.
     public let frames: [UInt]
-
-    /// Access the frame addresses for a specific sample.
-    public func frames(for sample: ProfilingSample) -> ArraySlice<UInt> {
-        frames[sample.frameRange]
-    }
 
     init(samples: [ProfilingSample], frames: [UInt]) {
         self.samples = samples
         self.frames = frames
+    }
+
+    public static func == (lhs: ProfilingResult, rhs: ProfilingResult) -> Bool {
+        lhs.samples == rhs.samples
+    }
+}
+
+/// Collects records into one shared frame array, then builds a ``ProfilingResult`` whose samples all
+/// view that array. Used by the live read and by recovery.
+struct ProfilingResultBuilder {
+    private struct PendingSample {
+        let timestamp: UInt64
+        let range: Range<Int>
+        let threadState: UInt8
+        let flags: UInt8
+    }
+
+    private var frames: [UInt] = []
+    private var pending: [PendingSample] = []
+
+    init(sampleCapacity: Int = 0, frameCapacity: Int = 0) {
+        pending.reserveCapacity(sampleCapacity)
+        frames.reserveCapacity(frameCapacity)
+    }
+
+    /// The number of samples appended so far.
+    var sampleCount: Int { pending.count }
+
+    /// Append one record: its timestamp, its frames, and the raw thread-state and flags bytes.
+    mutating func append(timestamp: UInt64, frames recordFrames: UnsafeBufferPointer<UInt>, threadState: UInt8, flags: UInt8) {
+        let start = frames.count
+        frames.append(contentsOf: recordFrames)
+        pending.append(PendingSample(timestamp: timestamp, range: start..<frames.count, threadState: threadState, flags: flags))
+    }
+
+    func build() -> ProfilingResult {
+        let shared = frames
+        let samples = pending.map { record in
+            ProfilingSample(
+                timestamp: record.timestamp,
+                frames: StackFrames(storage: shared, range: record.range),
+                threadState: ThreadState(rawValue: record.threadState) ?? .unknown,
+                flags: ProfilingSample.Flags(rawValue: record.flags)
+            )
+        }
+        return ProfilingResult(samples: samples, frames: shared)
     }
 }

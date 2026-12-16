@@ -235,7 +235,7 @@
 
             for (i, sample) in profilingResult.samples.enumerated() {
                 XCTAssertEqual(sample.timestamp, testSamples[i].ts)
-                let frames = profilingResult.frames(for: sample)
+                let frames = sample.frames
                 XCTAssertEqual(Array(frames), testSamples[i].frames,
                     "Frames for sample \(i) should round-trip")
             }
@@ -293,7 +293,7 @@
             }
         }
 
-        func test_retrieveSamples_framesAccessor_returnsCorrectSlice() {
+        func test_retrieveSamples_sampleFrames_areEachSamplesOwn() {
             XCTAssertTrue(engine.allocateBufferForTesting())
 
             // Write samples with varying frame counts.
@@ -312,9 +312,9 @@
             }
 
             XCTAssertEqual(pr.samples.count, 3)
-            XCTAssertEqual(Array(pr.frames(for: pr.samples[0])), framesA)
-            XCTAssertEqual(Array(pr.frames(for: pr.samples[1])), framesB)
-            XCTAssertEqual(Array(pr.frames(for: pr.samples[2])), framesC)
+            XCTAssertEqual(Array(pr.samples[0].frames), framesA)
+            XCTAssertEqual(Array(pr.samples[1].frames), framesB)
+            XCTAssertEqual(Array(pr.samples[2].frames), framesC)
         }
 
         // MARK: Real Sampler Integration
@@ -347,7 +347,7 @@
 
             // Verify each sample has non-empty frames.
             for (i, sample) in pr.samples.enumerated() {
-                let frames = pr.frames(for: sample)
+                let frames = sample.frames
                 XCTAssertFalse(frames.isEmpty,
                     "Sample \(i) should have at least one frame")
             }
@@ -532,7 +532,7 @@
                         successCount += 1
                         // Verify data integrity for each successful read.
                         for sample in pr.samples {
-                            let frames = pr.frames(for: sample)
+                            let frames = sample.frames
                             if frames.count == 1 {
                                 if frames.first != UInt(sample.timestamp) {
                                     corruptionCount += 1
@@ -597,7 +597,7 @@
                     pr.samples[i - 1].timestamp)
             }
             for sample in pr.samples {
-                XCTAssertEqual(Array(pr.frames(for: sample)), frames,
+                XCTAssertEqual(Array(sample.frames), frames,
                     "Frame data should survive eviction intact")
             }
         }
@@ -888,7 +888,7 @@
             XCTAssertGreaterThan(pr.samples.count, 0)
 
             for (i, sample) in pr.samples.enumerated() {
-                let frames = pr.frames(for: sample)
+                let frames = sample.frames
                 XCTAssertFalse(frames.isEmpty,
                     "Sample \(i) should have frames")
                 for (j, addr) in frames.enumerated() {
@@ -951,9 +951,9 @@
             }
         }
 
-        // MARK: Zero-Frame Sample Via frames(for:)
+        // MARK: Zero-Frame Sample Frames
 
-        func test_framesAccessor_zeroFrameSample_returnsEmptySlice() {
+        func test_sampleFrames_zeroFrameSample_isEmpty() {
             XCTAssertTrue(engine.allocateBufferForTesting())
 
             // Write a sample by constructing a zero-frame record.
@@ -969,9 +969,9 @@
             }
 
             XCTAssertEqual(pr.samples.count, 1)
-            let frames = pr.frames(for: pr.samples[0])
+            let frames = pr.samples[0].frames
             XCTAssertTrue(frames.isEmpty,
-                "frames(for:) on a zero-frame sample should return empty slice")
+                "a zero-frame sample's frames should be empty")
         }
 
         // MARK: Singleton Identity
@@ -1253,7 +1253,7 @@
             XCTAssertGreaterThan(pr.samples.count, 0,
                 "Should capture samples with maxFrames=1")
             for (i, sample) in pr.samples.enumerated() {
-                let frames = pr.frames(for: sample)
+                let frames = sample.frames
                 XCTAssertLessThanOrEqual(frames.count, 1,
                     "Sample \(i) should have at most 1 frame")
             }

@@ -67,7 +67,7 @@ func profileOnce() {
 
     if case let .success(result, _) = engine.retrieveSamples(from: 0, through: end) {
         for sample in result.samples {
-            let addresses = result.frames(for: sample)   // top of stack first
+            let addresses = sample.frames                // StackFrames, top of stack first
             print(sample.timestamp, sample.threadState, addresses.count)
         }
     }
@@ -251,25 +251,23 @@ allocates in proportion to the result.
 ### `ProfilingResult`
 
 ```swift
-public struct ProfilingResult {
+public struct ProfilingResult: Equatable, Sendable {
     public let samples: [ProfilingSample]
-    public let frames: [UInt]
-    public func frames(for sample: ProfilingSample) -> ArraySlice<UInt>
+    public let frames: [UInt]      // every sample's frames, in order, in one flat array
 }
-public struct ProfilingSample {
+public struct ProfilingSample: Hashable, Sendable {
     public let timestamp: UInt64
-    public let frameRange: Range<Int>
+    public let frames: StackFrames // RandomAccessCollection of UInt, zero-based
     public let threadState: ThreadState
     public let flags: Flags        // OptionSet: .idle, .swapped, .truncated
 }
 ```
 
-`frames` is one flat array shared by every sample. `frames(for:)` slices it with the sample's
-`frameRange`.
+`sample.frames` is a `StackFrames`: a zero-based, read-only view into the result's flat `frames` array,
+so `sample.frames[0]` is that sample's frame 0 and building it copies nothing. Two `StackFrames` (and two
+samples) are equal when they hold the same addresses, whichever result they came from. Two results are
+equal when their samples are.
 
-- **The slice keeps the parent array's indices.** `result.frames(for: sample)[0]` is wrong for every
-  sample except the first. Iterate it, use `.first`, or copy it with `Array(...)`.
-- `frameRange` values are meaningful only against the same `ProfilingResult`'s `frames`.
 - Frame 0 is the program counter of the main thread at the instant it was suspended; the rest are return
   addresses from the top of the stack down. Return-address pointer authentication bits are stripped.
 - Addresses are **raw, runtime (ASLR-slid) addresses**. The result has no image list and no symbols. To
@@ -610,15 +608,14 @@ tracked in [DECISIONS.md section 8](DECISIONS.md#8-open-issues-and-follow-ups).
    (section 7.1).
 5. **Keep disk work off the main thread:** a file-backed `start`, `recoverableSessions`, `recover` and
    `delete` (sections 7.1 and 7.4).
-6. **`ArraySlice` indexing.** `frames(for:)[0]` is only valid for the first sample (section 6).
-7. **Use one clock.** Only `CLOCK_MONOTONIC_RAW` matches sample timestamps; converting from `Date` is
+6. **Use one clock.** Only `CLOCK_MONOTONIC_RAW` matches sample timestamps; converting from `Date` is
    approximate (section 6).
-8. **Count pause/resume yourself,** apart from the engine's state, and treat a `false` return as "nothing
+7. **Count pause/resume yourself,** apart from the engine's state, and treat a `false` return as "nothing
    happened" (section 5).
-9. **Treat recovery as lossy.** Timestamps and ASLR slides belong to a dead process; check
+8. **Treat recovery as lossy.** Timestamps and ASLR slides belong to a dead process; check
     `isComplete` for a cut-short session; some files are hidden from the API, so keep your own
     directory sweep; a `.busy` from `recoverableSessions` means try again, not "nothing there". Process one
     session at a time and release it (section 7.4).
-10. **Other main-thread suspenders.** The sampler suspends the main thread on every tick. Another sampler
+9. **Other main-thread suspenders.** The sampler suspends the main thread on every tick. Another sampler
     doing the same (for example a hang sampler) doubles the suspensions; Mach suspend counts nest, so it is
     safe, but not free.

@@ -96,6 +96,51 @@
             let error = ProfilingConfiguration.ValidationError.maxFramesOutOfRange(maxFramesPerSample: 0, validRange: 1...1024)
             XCTAssertEqual(error.description, "maxFramesPerSample 0 is outside 1...1024")
         }
+
+        // MARK: - StackFrames
+
+        /// Builds a result from (timestamp, frames) pairs through the builder the engine uses.
+        private func makeResult(_ records: [(UInt64, [UInt])]) -> ProfilingResult {
+            var builder = ProfilingResultBuilder()
+            for (timestamp, frames) in records {
+                frames.withUnsafeBufferPointer { builder.append(timestamp: timestamp, frames: $0, threadState: 1, flags: 0) }
+            }
+            return builder.build()
+        }
+
+        func test_stackFrames_areZeroBasedForEverySample() {
+            let result = makeResult([(1, [0xA1, 0xA2]), (2, [0xB1, 0xB2, 0xB3]), (3, [])])
+
+            let second = result.samples[1].frames
+            XCTAssertEqual(second.startIndex, 0)
+            XCTAssertEqual(second.endIndex, 3)
+            XCTAssertEqual(second.count, 3)
+            XCTAssertEqual(second[0], 0xB1)
+            XCTAssertEqual(second[2], 0xB3)
+            XCTAssertEqual(second.first, 0xB1)
+            XCTAssertEqual(second.last, 0xB3)
+            XCTAssertEqual(Array(second.reversed()), [0xB3, 0xB2, 0xB1])
+            XCTAssertEqual(Array(second[1...]), [0xB2, 0xB3])
+            XCTAssertTrue(result.samples[2].frames.isEmpty)
+            XCTAssertEqual(result.frames, [0xA1, 0xA2, 0xB1, 0xB2, 0xB3])
+        }
+
+        func test_stackFrames_equalityAndHashingCompareAddressesNotPositions() {
+            // The same addresses at different offsets of different shared arrays.
+            let first = makeResult([(1, [0x10]), (2, [0xB1, 0xB2])]).samples[1]
+            let second = makeResult([(2, [0xB1, 0xB2])]).samples[0]
+
+            XCTAssertNotEqual(first.frameRange, second.frameRange)
+            XCTAssertEqual(first.frames, second.frames)
+            XCTAssertEqual(first.frames.hashValue, second.frames.hashValue)
+            XCTAssertEqual(first, second, "samples compare their frames, not their ranges")
+            XCTAssertNotEqual(first.frames, makeResult([(2, [0xB1])]).samples[0].frames)
+        }
+
+        func test_profilingResult_equalityComparesSamples() {
+            XCTAssertEqual(makeResult([(1, [0x1, 0x2]), (2, [0x3])]), makeResult([(1, [0x1, 0x2]), (2, [0x3])]))
+            XCTAssertNotEqual(makeResult([(1, [0x1, 0x2]), (2, [0x3])]), makeResult([(1, [0x1]), (2, [0x2, 0x3])]))
+        }
     }
 
 #endif
