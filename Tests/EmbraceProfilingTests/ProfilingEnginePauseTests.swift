@@ -224,7 +224,7 @@
             // The worker samples immediately on reaching RUNNING (the cadence sleep is at the
             // end of its loop), so it can win the race against this pause() and land exactly
             // one sample. That is inherent to starting unpaused and is not what this test
-            // pins down — `startPaused: true` is the race-free way to begin at zero, covered
+            // pins down — `paused: true` is the race-free way to begin at zero, covered
             // by test_resume_immediatelyAfterStartPaused_takesEffect. What must hold here is
             // that pause() is honoured rather than lost: at a 50ms cadence the 0.25s above
             // would have produced ~5 samples if it were.
@@ -241,15 +241,12 @@
         }
 
         func test_resume_immediatelyAfterStartPaused_takesEffect() {
-            // Symmetric companion: start with startPaused: true, then call
+            // Symmetric companion: start with paused: true, then call
             // resume() synchronously. Without the C1 widening, resume would
             // return false and the engine would stay paused indefinitely.
-            let config = ProfilingConfiguration(
-                samplingIntervalMs: 50, minSamplingIntervalMs: 5,
-                startPaused: true)
-            XCTAssertEqual(engine.start(configuration: config), .started)
+            XCTAssertEqual(engine.start(configuration: Self.fastConfig, paused: true), .started)
             XCTAssertTrue(engine.resume(),
-                "resume() called immediately after start(startPaused:) must"
+                "resume() called immediately after start(paused: true) must"
                 + " succeed even when the worker is still in STARTING")
 
             Thread.sleep(forTimeInterval: 0.25)
@@ -261,13 +258,10 @@
             XCTAssertTrue(waitForFullStop())
         }
 
-        // MARK: - startPaused config
+        // MARK: - start(paused: true)
 
         func test_startPaused_isPausedAndNotCapturing() {
-            let config = ProfilingConfiguration(
-                samplingIntervalMs: 50, minSamplingIntervalMs: 5,
-                startPaused: true)
-            XCTAssertEqual(engine.start(configuration: config), .started)
+            XCTAssertEqual(engine.start(configuration: Self.fastConfig, paused: true), .started)
             XCTAssertTrue(engine.isPaused,
                 "Pause flag is set in start() before pthread_create, so it's"
                 + " observable as soon as start returns")
@@ -287,10 +281,7 @@
         }
 
         func test_startPaused_resumeCaptures() {
-            let config = ProfilingConfiguration(
-                samplingIntervalMs: 50, minSamplingIntervalMs: 5,
-                startPaused: true)
-            XCTAssertEqual(engine.start(configuration: config), .started)
+            XCTAssertEqual(engine.start(configuration: Self.fastConfig, paused: true), .started)
             XCTAssertTrue(engine.isPaused)
             XCTAssertEqual(currentSampleCount(), 0)
 
@@ -378,11 +369,11 @@
                 Thread.sleep(forTimeInterval: 0.001)
             }
 
-            // Restart with default (non-paused) config.
+            // Restart unpaused.
             XCTAssertEqual(engine.start(configuration: Self.fastConfig), .started)
             XCTAssertTrue(waitForCapturing(true))
             XCTAssertFalse(engine.isPaused,
-                "Pause flag should reset to start_paused config value on restart")
+                "Pause flag should reset to start's paused argument on restart")
 
             engine.stop()
             XCTAssertTrue(waitForCapturing(false))

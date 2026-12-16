@@ -58,7 +58,7 @@
         }
 
         /// TEST-ONLY: Write a synthetic sample directly to the ring buffer.
-        /// Buffer must have been allocated (via ``allocateBufferForTesting(configuration:)`` or ``start(configuration:directory:sessionId:)``).
+        /// Buffer must have been allocated (via ``allocateBufferForTesting(configuration:)`` or ``start(configuration:storage:paused:)``).
         /// Does NOT acquire the gate. Caller must ensure no concurrent access.
         func writeSampleForTesting(timestamp: UInt64, frames: [UInt],
                                    threadState: UInt8 = 0, flags: UInt8 = 0) -> Bool {

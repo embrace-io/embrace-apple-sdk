@@ -86,7 +86,6 @@ a default, so `ProfilingConfiguration()` is valid.
 | `maxFramesPerSample` | 500 | `1 ... 1024` | A deeper stack is cut at this depth and the sample's `flags` contain `.truncated`. |
 | `minFramesPerSample` | 3 | `<= maxFramesPerSample` | **Has no effect today.** It is the threshold for a fallback stack walker, and `ProfilingEngine` does not configure one. |
 | `bufferCapacityBytes` | 1 MiB | `> 131_072` and `<= 10_485_760` | Rounded up to a page. `131_072` itself is rejected. Also the size of the session file in file-backed mode. |
-| `startPaused` | `false` | | The worker comes up alive but does not sample until `resume()`. |
 
 An invalid configuration makes `start` return `.invalidConfiguration` before anything else happens. It is
 never retried into success.
@@ -107,8 +106,8 @@ still wakes on the same cadence, it just skips the suspend, walk and write.
 ```swift
 @discardableResult
 func start(configuration: ProfilingConfiguration = ProfilingConfiguration(),
-           directory: URL? = nil,
-           sessionId: [UInt8]? = nil) -> ProfilingEngine.StartResult
+           storage: ProfilingStorage = .inMemory,      // or .file(directory:sessionId:), section 7
+           paused: Bool = false) -> ProfilingEngine.StartResult
 
 func stop()                    // non-blocking, idempotent
 var isActive: Bool             // STARTING, RUNNING or STOPPING
@@ -119,22 +118,22 @@ var faultReason: String?
 ```
 
 `start` checks the configuration, then the fault state, then takes an internal gate (a CAS flag it spins
-on for at most 10 ms). With `directory == nil` it does no filesystem I/O.
+on for at most 10 ms). With `.inMemory` storage it does no filesystem I/O.
 
 ### `StartResult`
 
 | Result | Meaning | What to do |
 |---|---|---|
 | `.started` | This call began a fresh session. The worker reaches `RUNNING` asynchronously, so `isCapturing` can be `false` for a moment; `pause()` and `resume()` already work. | Nothing. |
-| `.alreadyActive` | A session is already running with the same configuration, or a previous `start`'s session is still coming up (its configuration is not compared then). Nothing changed: `directory`, `sessionId` and `bufferCapacityBytes` were **ignored**. Never returned while the previous session is stopping. | Treat as success. |
+| `.alreadyActive` | A session is already running with the same configuration and `paused` argument, or a previous `start`'s session is still coming up (neither is compared then). Nothing changed: `storage` and `bufferCapacityBytes` were **ignored**. Never returned while the previous session is stopping. | Treat as success. |
 | `.operationInProgress` | Another thread holds the internal gate (a concurrent `start`, `retrieveSamples`, `flush`, `finalizeStorage` or `recoverableSessions`/`delete`) for more than 10 ms. | Retry shortly. |
 | `.bufferCreationFailed` | In-memory only: the ring buffer or the read buffer could not be allocated. | Treat as memory pressure; try a smaller `bufferCapacityBytes` later, not in a loop. |
 | `.invalidConfiguration` | Fails the rules in section 3. | Fix the configuration. |
 | `.samplerStartFailed` | The C sampler refused: thread creation failed, or the main thread's Mach port is not known (section 8). | Log it. Do not loop. |
 | `.samplerBusy` | The previous session is still being stopped and reaped (`STOPPING` or later, including another thread mid-reap), or an in-memory restart could not reset the buffer because a reader was inside it. Nothing was started and no backing was set up for this call; apart from the reset case, the previous session's samples are untouched. | Poll `isActive` until `false`, then retry once. |
-| `.configMismatch` | The sampler is running with a different configuration. | `stop()`, wait until `!isActive`, start again. |
+| `.configMismatch` | The sampler is running with a different configuration or `paused` argument. | `stop()`, wait until `!isActive`, start again. |
 | `.faulted(reason:)` | The sampler is permanently faulted (section 9). | Stop trying for this process. |
-| `.storageSetupFailed(reason:)` | File-backed only: mkdir failed, `sessionId` was not 16 bytes, the store could not be created (the reason carries `errno`), or the read buffer could not be allocated. The engine is left with **no backing**. | Fix the cause (disk full, bad path) before retrying. Do not loop. |
+| `.storageSetupFailed(reason:)` | File-backed only: mkdir failed, the store could not be created (the reason carries `errno`), or the read buffer could not be allocated. The engine is left with **no backing**. | Fix the cause (disk full, bad path) before retrying. Do not loop. |
 | `.notSupported` | watchOS. | Nothing to do. |
 
 ### Stopping and restarting
@@ -170,11 +169,10 @@ var isPaused: Bool
 ```
 
 Use these when sampling is driven by events, such as the lifetime of a span, instead of running for the
-whole session. Start the engine once with `startPaused: true`, then bracket the work:
+whole session. Start the engine once with `paused: true`, then bracket the work:
 
 ```swift
-let config = ProfilingConfiguration(startPaused: true)
-ProfilingEngine.shared.start(configuration: config)
+ProfilingEngine.shared.start(paused: true)
 
 ProfilingEngine.shared.resume()    // work begins
 // …
@@ -188,9 +186,10 @@ ProfilingEngine.shared.pause()     // work ends
   nothing.
 - The worker reads the flag at the top of each tick, so a change takes effect within one sampling
   interval. A span shorter than the interval can see zero samples, whether the engine is paused or not.
-- The flag resets to `startPaused` on every `start`. Prefer `startPaused` to `start(); pause()`: with the
-  latter the worker can take its first sample before the pause lands, and a `pause()` from another thread
-  that races `start` can be overwritten by `start`'s own initialization of the flag.
+- The flag resets to `start`'s `paused` argument on every `start`. Prefer `start(paused: true)` to
+  `start(); pause()`: with the latter the worker can take its first sample before the pause lands, and a
+  `pause()` from another thread that races `start` can be overwritten by `start`'s own initialization of
+  the flag. The `paused` argument is also compared with a running session's, like the configuration.
 - `isPaused` reports `false` unless the engine is `STARTING` or `RUNNING`, so a stale flag is never visible.
 - Pausing does not discard anything. Samples already captured stay readable; there is simply a time gap.
 - The worker keeps its cadence while paused, and a toggle is not a wake-up, so however fast you toggle,
@@ -315,31 +314,28 @@ them back however the process dies; there is no I/O on the sampling path.
 ### 7.1 Starting
 
 ```swift
-let id = UUID()
-let sessionId = withUnsafeBytes(of: id.uuid) { Array($0) }   // [UInt8], 16 bytes
+let sessionId = ProfilingSessionID(sessionUUID)              // or ProfilingSessionID.random(); keep it
 
 DispatchQueue.global(qos: .utility).async {                  // never on the main thread
     let result = ProfilingEngine.shared.start(
-        configuration: ProfilingConfiguration(startPaused: true),
-        directory: profilingDirectory,                       // a URL you own
-        sessionId: sessionId)
+        storage: .file(directory: profilingDirectory,        // a URL you own
+                       sessionId: sessionId),
+        paused: true)
     // handle `result` as in section 4
 }
 ```
 
 - **`directory`** is created, with intermediate directories, if it does not exist. The module applies no
-  path policy of its own. The session file is `<sessionId as 32 lowercase hex digits>.embprof`, created
-  with mode `0600` and, on data-protection platforms, protection class B
+  path policy of its own. The session file is `<sessionId.hexString>.embprof` (32 lowercase hex digits),
+  created with mode `0600` and, on data-protection platforms, protection class B
   (`NSFileProtectionCompleteUnlessOpen`) so an open file keeps accepting writes while the device is locked.
   Its size is the page-aligned capacity plus two pages.
-- **`sessionId`** must be exactly 16 bytes or `start` returns `.storageSetupFailed`. It is opaque to the
-  module. It must be **unique per session**: the file is created with `O_TRUNC`, so reusing an id destroys
-  the earlier file's contents. If you pass `nil` a random id is used, which you are never told, so always
-  pass one. It is ignored in in-memory mode.
+- **`sessionId`** is a `ProfilingSessionID`, a wrapper around a `UUID`, so the id the host already keeps
+  for its session (an `EmbraceIdentifier` is built from one) maps to it directly. It must be **unique per
+  session**: the file is created with `O_TRUNC`, so reusing an id destroys the earlier file's contents.
 - **`start` does blocking filesystem work on the calling thread** (`createDirectory`, `open`, `ftruncate`,
   `mmap`, `mprotect`) and never hops to another queue. Call it off the main thread.
-- A `start` on a running engine returns `.alreadyActive` (or `.configMismatch`) and ignores `directory` and
-  `sessionId`. On an engine that is still stopping it returns `.samplerBusy` and creates no file; start
+- A `start` on a running engine returns `.alreadyActive` (or `.configMismatch`) and ignores `storage`. On an engine that is still stopping it returns `.samplerBusy` and creates no file; start
   again once `isActive` is `false`.
 - A file-backed `start` that fails after creating its session file (for example `.samplerStartFailed`)
   removes that file, so it is not listed as recoverable next launch. It never removes an earlier
@@ -408,13 +404,14 @@ Run the whole job on a background queue.
 **`recoverableSessions(in:)`** reads file metadata and the 16-byte identity of each `*.embprof` file; it does
 not load samples. It returns handles sorted oldest first by `lastModified`, and returns `[]` if the
 directory does not exist. It skips the active session's file. It also **silently skips** files that are not
-`.embprof`, files that are not ours, and files it could not read this launch (for example still locked by
+`.embprof`, files whose name stem is not a session id's 32 hex digits, files that are not ours, and files
+it could not read this launch (for example still locked by
 data protection early after boot). Those stay on disk and are looked at again next launch; there is no API
 that lists or deletes them. If the gate cannot be acquired it returns `[]`, which looks the same as "nothing
 there": call it again later in that case.
 
-A `RecoverableSession` carries `sessionId` (the file name stem, lowercase hex), `lastModified`, `byteSize`
-and `status`. Its file URL is internal, so you act on it only through `recover(_:)` and `delete(_:)`.
+A `RecoverableSession` carries `sessionId` (the `ProfilingSessionID` the session was started with, parsed
+from the file name), `lastModified`, `byteSize` and `status`. Its file URL is internal, so you act on it only through `recover(_:)` and `delete(_:)`.
 
 | `status` | Meaning |
 |---|---|
@@ -568,8 +565,8 @@ tracked in [DECISIONS.md section 8](DECISIONS.md#8-open-issues-and-follow-ups).
    silent no-op while the worker is alive, after a fault, or when the gate is contended. Finalize before
    starting the next file-backed session, or the old file is listed as recoverable; forgetting it only
    costs a duplicate to `delete` (sections 7.3 and 9).
-4. **Pass a fresh `sessionId` every time and keep it.** Reusing one truncates the earlier file; `nil` gives
-   an id you are never told (section 7.1).
+4. **Pass a fresh `sessionId` every time and keep it.** Reusing one truncates the earlier file
+   (section 7.1).
 5. **Keep disk work off the main thread:** a file-backed `start`, `recoverableSessions`, `recover` and
    `delete` (sections 7.1 and 7.4).
 6. **`ArraySlice` indexing.** `frames(for:)[0]` is only valid for the first sample (section 6).

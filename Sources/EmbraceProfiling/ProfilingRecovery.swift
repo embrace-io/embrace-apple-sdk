@@ -22,8 +22,8 @@ public struct RecoverableSession: Sendable, Equatable {
         case finalized
     }
 
-    /// Hex session id (the file-name stem).
-    public let sessionId: String
+    /// The id the session was started with (its file name's stem).
+    public let sessionId: ProfilingSessionID
     /// When the file was last written (its most recent sample or the finalize tombstone).
     public let lastModified: Date
     /// On-disk size in bytes.
@@ -116,8 +116,9 @@ public enum SessionRecoveryResult: Sendable {
 extension ProfilingEngine {
     /// List previous sessions persisted in `directory` (the same directory passed to a file-backed
     /// `start`). **Cheap and read-only** — reads only file metadata + a 16-byte identity peek per file,
-    /// never loading samples — so it's safe to call at launch. Skips the currently-active session's file
-    /// and anything that isn't one of ours. Returns handles sorted oldest-first by `lastModified`.
+    /// never loading samples — so it's safe to call at launch. Skips the currently-active session's file,
+    /// files whose name stem is not a ``ProfilingSessionID`` hex string, and anything that isn't one of
+    /// ours. Returns handles sorted oldest-first by `lastModified`.
     ///
     /// Recover each with ``recover(_:)`` and remove it with ``delete(_:)`` (Embrace owns retention).
     public func recoverableSessions(in directory: URL) -> [RecoverableSession] {
@@ -147,6 +148,10 @@ extension ProfilingEngine {
             var sessions: [RecoverableSession] = []
             for url in entries
                 where url.pathExtension == Self.sessionFileExtension && url.lastPathComponent != activeName {
+                // Not a name the engine writes, so not a session file it can hand back.
+                guard let sessionId = ProfilingSessionID(hexString: url.deletingPathExtension().lastPathComponent) else {
+                    continue
+                }
                 let peek = url.path.withCString { emb_profile_peek($0) }
                 let status: RecoverableSession.Status
                 switch peek {
@@ -168,7 +173,7 @@ extension ProfilingEngine {
                 // callers shouldn't have to unwrap for a case that doesn't meaningfully occur.
                 let values = try? url.resourceValues(forKeys: Set(keys))
                 sessions.append(RecoverableSession(
-                    sessionId: url.deletingPathExtension().lastPathComponent,
+                    sessionId: sessionId,
                     lastModified: values?.contentModificationDate ?? .distantPast,
                     byteSize: values?.fileSize ?? 0,
                     status: status,

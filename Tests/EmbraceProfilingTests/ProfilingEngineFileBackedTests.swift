@@ -32,6 +32,16 @@
         /// The session id every store built directly here records (required: 16 bytes, never NULL).
         private let storeSessionId = [UInt8](repeating: 0, count: 16)
 
+        /// A session id whose 16 bytes are all `byte`, so its file name is that byte's two hex digits 16 times.
+        private func sessionID(_ byte: UInt8) -> ProfilingSessionID {
+            ProfilingSessionID(hexString: String(repeating: String(format: "%02x", byte), count: 16))!
+        }
+
+        /// The session file a file-backed start with `id` creates in `dir`.
+        private func path(of id: ProfilingSessionID) -> String {
+            dir.appendingPathComponent(ProfilingEngine.sessionFileName(for: id)).path
+        }
+
         /// CLOCK_MONOTONIC_RAW now. Recovery stops at a record older than the file's creation time, so a
         /// record written to a store must carry a timestamp taken after the store was created.
         private func nowNs() -> UInt64 {
@@ -41,8 +51,8 @@
         /// Build a "crashed previous session" file directly via the C store API: records written, then
         /// destroyed WITHOUT finalize, so format_version stays 1 (exactly what a crash leaves behind).
         /// `ts` is an offset from the moment the store was created.
-        private func makeCrashedSessionFile(named name: String, frames: [UInt], ts: UInt64, flags: UInt8 = 0) {
-            let path = dir.appendingPathComponent(name).path
+        private func makeCrashedSessionFile(id: ProfilingSessionID, frames: [UInt], ts: UInt64, flags: UInt8 = 0) {
+            let path = self.path(of: id)
             var err: Int32 = 0
             guard let store = emb_profile_store_create(path, 256 * 1024, storeSessionId, &err, nil) else {
                 return XCTFail("store create failed, errno=\(err)")
@@ -56,12 +66,13 @@
         }
 
         func test_recoverableSessions_listsCrashedSession_thenRecover() {
-            makeCrashedSessionFile(named: "aabb.embprof", frames: [0x11, 0x22], ts: 100)
+            let id = sessionID(0xAB)
+            makeCrashedSessionFile(id: id, frames: [0x11, 0x22], ts: 100)
 
             let sessions = ProfilingEngine.shared.recoverableSessions(in: dir)
             XCTAssertEqual(sessions.count, 1)
             let handle = try! XCTUnwrap(sessions.first)
-            XCTAssertEqual(handle.sessionId, "aabb")
+            XCTAssertEqual(handle.sessionId, id)
             XCTAssertEqual(handle.status, .recoverable)
             XCTAssertGreaterThan(handle.byteSize, 0)
 
@@ -77,8 +88,8 @@
         /// Two 1-frame records written through the C store API, then destroyed without finalize: rec0 at
         /// data byte 0 and rec1 at byte 24 (a 16-byte header plus one 8-byte frame), seq at offset 0 of each.
         /// Their timestamps are `base + 100` and `base + 200`, with `base` taken after the store's creation.
-        private func makeTwoRecordCrashedSessionFile(named name: String) -> (path: String, base: UInt64) {
-            let path = dir.appendingPathComponent(name).path
+        private func makeTwoRecordCrashedSessionFile(id: ProfilingSessionID) -> (path: String, base: UInt64) {
+            let path = self.path(of: id)
             var err: Int32 = 0
             guard let store = emb_profile_store_create(path, 256 * 1024, storeSessionId, &err, nil) else {
                 XCTFail("store create failed, errno=\(err)")
@@ -96,7 +107,7 @@
         }
 
         func test_recover_cleanFile_doesNotReportStoppedEarly() {
-            _ = makeTwoRecordCrashedSessionFile(named: "c1ea.embprof")
+            _ = makeTwoRecordCrashedSessionFile(id: sessionID(0xC1))
             let handle = try! XCTUnwrap(ProfilingEngine.shared.recoverableSessions(in: dir).first)
 
             guard case let .recovered(result) = ProfilingEngine.shared.recover(handle) else {
@@ -109,7 +120,7 @@
         /// A torn final record (odd seq: the writer died mid-record) stops the walk before write_pos. The
         /// records before it come back as `.recovered`, flagged as a recovery that stopped early.
         func test_recover_tornTail_reportsStoppedEarly() throws {
-            let (path, base) = makeTwoRecordCrashedSessionFile(named: "70a1.embprof")
+            let (path, base) = makeTwoRecordCrashedSessionFile(id: sessionID(0x70))
             let fh = try XCTUnwrap(FileHandle(forUpdatingAtPath: path))
             try fh.seek(toOffset: 24)  // rec1's seq
             fh.write(withUnsafeBytes(of: UInt32(3).littleEndian) { Data($0) })
@@ -125,7 +136,7 @@
         }
 
         func test_recover_exposesRecordFlags() {
-            makeCrashedSessionFile(named: "f1a9.embprof", frames: [0x11], ts: 100,
+            makeCrashedSessionFile(id: sessionID(0xF1), frames: [0x11], ts: 100,
                                    flags: UInt8(EMB_RECORD_FLAG_TRUNCATED | EMB_RECORD_FLAG_IDLE))
             let handle = try! XCTUnwrap(ProfilingEngine.shared.recoverableSessions(in: dir).first)
 
@@ -140,7 +151,7 @@
         /// `.ioError` carrying the causing `errno`, not collapse to an opaque failure.
         func test_recover_permissionDenied_surfacesTypedIOError() throws {
             try XCTSkipIf(getuid() == 0, "root bypasses file permission checks")
-            makeCrashedSessionFile(named: "noperm.embprof", frames: [0x11], ts: 100)
+            makeCrashedSessionFile(id: sessionID(0x0E), frames: [0x11], ts: 100)
             let handle = try XCTUnwrap(ProfilingEngine.shared.recoverableSessions(in: dir).first)
 
             try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: handle.url.path)
@@ -157,7 +168,7 @@
 
         func test_recoverableSessions_skipsFinalizedForRecovery() {
             // A finalized (cleanly-stopped) file: listed with .finalized status, recover → .finalized.
-            let path = dir.appendingPathComponent("ccdd.embprof").path
+            let path = self.path(of: sessionID(0xCD))
             var err: Int32 = 0
             let store = try! XCTUnwrap(emb_profile_store_create(path, 256 * 1024, storeSessionId, &err, nil))
             [0x11 as UInt].withUnsafeBufferPointer {
@@ -182,8 +193,18 @@
             XCTAssertTrue(ProfilingEngine.shared.recoverableSessions(in: dir).isEmpty)
         }
 
+        /// The listing hands back only files the engine could have written: a stem that is not a session
+        /// id's 32 hex digits is skipped even when the file itself is a valid crashed session.
+        func test_recoverableSessions_skipsFileWhoseStemIsNotASessionID() throws {
+            makeCrashedSessionFile(id: sessionID(0x5E), frames: [0x1], ts: 1)
+            try FileManager.default.moveItem(atPath: path(of: sessionID(0x5E)),
+                                             toPath: dir.appendingPathComponent("not-an-id.embprof").path)
+
+            XCTAssertTrue(ProfilingEngine.shared.recoverableSessions(in: dir).isEmpty)
+        }
+
         func test_delete_removesSessionFile() {
-            makeCrashedSessionFile(named: "dead.embprof", frames: [0x1], ts: 1)
+            makeCrashedSessionFile(id: sessionID(0xDE), frames: [0x1], ts: 1)
             let handle = try! XCTUnwrap(ProfilingEngine.shared.recoverableSessions(in: dir).first)
 
             XCTAssertTrue(ProfilingEngine.shared.delete(handle))
@@ -193,13 +214,12 @@
 
         func test_fileBackedStart_writeRetrieve_andFinalize() {
             let engine = ProfilingEngine.shared
-            let sid = [UInt8](repeating: 0xCD, count: 16)
+            let sid = sessionID(0xCD)
 
-            let r = engine.start(configuration: ProfilingConfiguration(startPaused: true),
-                                 directory: dir, sessionId: sid)
+            let r = engine.start(storage: .file(directory: dir, sessionId: sid), paused: true)
             XCTAssertEqual(r, .started)
 
-            // startPaused → the worker isn't writing, so a direct test write is race-free.
+            // paused → the worker isn't writing, so a direct test write is race-free.
             XCTAssertTrue(engine.writeSampleForTesting(timestamp: 100, frames: [0xAA], threadState: 3 /* waiting */))
 
             guard case let .success(pr) = engine.retrieveSamples(from: 0, through: .max) else {
@@ -209,9 +229,8 @@
             XCTAssertEqual(pr.samples[0].threadState, .waiting)
             XCTAssertEqual(Array(pr.frames), [0xAA])
 
-            // The session's file exists under the injected directory.
-            let fileName = sid.map { String(format: "%02x", $0) }.joined() + ".embprof"
-            XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appendingPathComponent(fileName).path))
+            // The session's file exists under the injected directory, named after the session id.
+            XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appendingPathComponent(sid.hexString + ".embprof").path))
 
             engine.stop()
             let deadline = Date().addingTimeInterval(2)
@@ -226,10 +245,9 @@
         /// proving the call was a no-op. (Without the guard, recovery would return FINALIZED instead.)
         func test_finalizeStorage_whileActive_isNoOp_sessionStaysRecoverable() {
             let engine = ProfilingEngine.shared
-            let sid = [UInt8](repeating: 0x5A, count: 16)
+            let sid = sessionID(0x5A)
 
-            XCTAssertEqual(engine.start(configuration: ProfilingConfiguration(startPaused: true),
-                                        directory: dir, sessionId: sid), .started)
+            XCTAssertEqual(engine.start(storage: .file(directory: dir, sessionId: sid), paused: true), .started)
             XCTAssertTrue(engine.writeSampleForTesting(timestamp: nowNs(), frames: [0xAA], threadState: 1))
             XCTAssertTrue(engine.isActive)
 
@@ -259,10 +277,9 @@
         /// test's state machine; what finalizeStorage() sees (FAULTED, no worker, store mapped) is the same.
         func test_finalizeStorage_afterFault_isNoOp_sessionStaysRecoverable() {
             let engine = ProfilingEngine.shared
-            let sid = [UInt8](repeating: 0xFA, count: 16)
+            let sid = sessionID(0xFA)
 
-            XCTAssertEqual(engine.start(configuration: ProfilingConfiguration(startPaused: true),
-                                        directory: dir, sessionId: sid), .started)
+            XCTAssertEqual(engine.start(storage: .file(directory: dir, sessionId: sid), paused: true), .started)
             XCTAssertTrue(engine.writeSampleForTesting(timestamp: nowNs(), frames: [0xAA], threadState: 1))
 
             engine.stop()
@@ -300,22 +317,19 @@
         /// the worker exits mid-call: start then stops the fresh session it got on the kept backing.
         func test_start_whileStopping_returnsSamplerBusy_thenRetryUsesCallersSession() throws {
             let engine = ProfilingEngine.shared
-            let config = ProfilingConfiguration(samplingIntervalMs: 1_000, minSamplingIntervalMs: 10, startPaused: true)
-            let first = [UInt8](repeating: 0xB0, count: 16)
-            func path(of sid: [UInt8]) -> String {
-                dir.appendingPathComponent(sid.map { String(format: "%02x", $0) }.joined() + ".embprof").path
-            }
+            let config = ProfilingConfiguration(samplingIntervalMs: 1_000, minSamplingIntervalMs: 10)
+            let first = sessionID(0xB0)
 
-            var busySessionId: [UInt8]?
+            var busySessionId: ProfilingSessionID?
             for attempt in 0..<5 where busySessionId == nil {
-                let second = [UInt8](repeating: 0xC0 | UInt8(attempt), count: 16)
-                XCTAssertEqual(engine.start(configuration: config, directory: dir, sessionId: first), .started)
+                let second = sessionID(0xC0 | UInt8(attempt))
+                XCTAssertEqual(engine.start(configuration: config, storage: .file(directory: dir, sessionId: first), paused: true), .started)
                 var deadline = Date().addingTimeInterval(2)
                 // timed-wait: polls the sampler's worker thread, which has no queue to drain; bounded by the deadline.
                 while emb_sampler_get_state() != EMB_SAMPLER_RUNNING && Date() < deadline { usleep(1000) }
 
                 engine.stop()
-                let result = engine.start(configuration: config, directory: dir, sessionId: second)
+                let result = engine.start(configuration: config, storage: .file(directory: dir, sessionId: second), paused: true)
                 switch result {
                 case .samplerBusy:
                     busySessionId = second
@@ -334,14 +348,14 @@
             }
             let second = try XCTUnwrap(busySessionId, "start never caught the sampler stopping")
 
-            XCTAssertEqual(engine.start(configuration: config, directory: dir, sessionId: second), .started)
+            XCTAssertEqual(engine.start(configuration: config, storage: .file(directory: dir, sessionId: second), paused: true), .started)
             XCTAssertTrue(FileManager.default.fileExists(atPath: path(of: second)))
         }
 
         /// Forces `emb_sampler_start` to fail after the engine has created the session file: with the
         /// cached main-thread port cleared, a start from a background thread cannot resolve the main
         /// thread, so the C layer reverts to STOPPED and returns NO_MAIN_THREAD (`.samplerStartFailed`).
-        private func startFileBackedWithoutMainThread(sessionId: [UInt8]) -> ProfilingEngine.StartResult? {
+        private func startFileBackedWithoutMainThread(sessionId: ProfilingSessionID) -> ProfilingEngine.StartResult? {
             emb_sampler_set_main_thread_for_testing(0, nil)
             defer {
                 // Restore the cached main thread so later tests can start from any thread.
@@ -355,7 +369,7 @@
             let done = expectation(description: "file-backed start from a background thread")
             var result: ProfilingEngine.StartResult?
             DispatchQueue.global().async {
-                result = ProfilingEngine.shared.start(directory: directory, sessionId: sessionId)
+                result = ProfilingEngine.shared.start(storage: .file(directory: directory, sessionId: sessionId))
                 done.fulfill()
             }
             wait(for: [done], timeout: 2.0)
@@ -371,7 +385,7 @@
         /// A file-backed start whose sampler then fails to start must not leave its (empty) session file
         /// behind, or the next launch would list it as recoverable.
         func test_fileBackedStart_samplerStartFails_leavesNoSessionFile() throws {
-            let sid = [UInt8](repeating: 0xE1, count: 16)
+            let sid = sessionID(0xE1)
 
             XCTAssertEqual(startFileBackedWithoutMainThread(sessionId: sid), .samplerStartFailed)
 
@@ -383,12 +397,11 @@
         /// start tore down before creating its own, stays on disk and recoverable.
         func test_fileBackedStart_samplerStartFails_keepsEarlierSessionFile() throws {
             let engine = ProfilingEngine.shared
-            let earlier = [UInt8](repeating: 0xE2, count: 16)
-            let failing = [UInt8](repeating: 0xE3, count: 16)
-            let earlierName = earlier.map { String(format: "%02x", $0) }.joined() + ".embprof"
+            let earlier = sessionID(0xE2)
+            let failing = sessionID(0xE3)
+            let earlierName = earlier.hexString + ".embprof"
 
-            XCTAssertEqual(engine.start(configuration: ProfilingConfiguration(startPaused: true),
-                                        directory: dir, sessionId: earlier), .started)
+            XCTAssertEqual(engine.start(storage: .file(directory: dir, sessionId: earlier), paused: true), .started)
             XCTAssertTrue(engine.writeSampleForTesting(timestamp: nowNs(), frames: [0xAA], threadState: 1))
             engine.stop()
             let deadline = Date().addingTimeInterval(2)

@@ -36,13 +36,13 @@ public final class ProfilingEngine: @unchecked Sendable {
     /// File extension (without the leading dot) for a persisted profiling session file.
     internal static let sessionFileExtension = "embprof"
 
-    /// Result of calling ``start(configuration:directory:sessionId:)``.
+    /// Result of calling ``start(configuration:storage:paused:)``.
     public enum StartResult: Equatable, Sendable {
         /// This call started a fresh session.
         case started
         /// The sampler is already running with the same sampler configuration, or a previous start's
         /// session is still coming up (its configuration is not compared then). Nothing was changed:
-        /// `directory`, `sessionId` and `bufferCapacityBytes` were ignored. Never returned for a session
+        /// `storage` and `bufferCapacityBytes` were ignored. Never returned for a session
         /// this call started, nor while a previous session is stopping (that is ``samplerBusy``).
         case alreadyActive
         /// Another caller is currently starting.
@@ -62,7 +62,7 @@ public final class ProfilingEngine: @unchecked Sendable {
         /// The sampler has entered an unrecoverable faulted state (bug or broken runtime).
         /// The associated string describes the fault reason.
         case faulted(reason: String)
-        /// File-backed storage setup failed (open/ftruncate/mmap/mprotect). The associated
+        /// File-backed storage setup failed (mkdir/open/ftruncate/mmap). The associated
         /// string describes the cause (e.g. an errno). Only returned for file-backed starts.
         case storageSetupFailed(reason: String)
         /// Profiling is not supported on this platform (e.g. watchOS).
@@ -200,23 +200,23 @@ public final class ProfilingEngine: @unchecked Sendable {
     /// - Parameters:
     ///   - configuration: profiling parameters. Defaults are suitable for most use cases
     ///     (10 Hz, 1 MB buffer).
-    ///   - directory: when non-nil, samples are persisted to a file-backed buffer in this directory
-    ///     (created if needed) so they survive a crash/Jetsam; recover them next launch via
-    ///     `recoverableSessions(in:)` + `recover(_:)`. When nil, the buffer is in-memory (the default).
-    ///   - sessionId: opaque 16-byte id for the file-backed session (becomes the filename). Must be
-    ///     unique per launch. Ignored for in-memory mode; a random id is used if nil.
+    ///   - storage: ``ProfilingStorage/inMemory`` (the default), or ``ProfilingStorage/file(directory:sessionId:)``
+    ///     to persist the samples so they survive a crash or Jetsam kill; recover them at the next launch
+    ///     with `recoverableSessions(in:)` and `recover(_:)`.
+    ///   - paused: when `true`, the worker comes up alive but takes no sample until ``resume()``. Part of
+    ///     what a running session is compared against, like `configuration`.
     /// - Returns: A ``StartResult`` indicating the outcome.
     ///
-    /// - Important: A file-backed start (`directory != nil`) performs synchronous filesystem work on the
-    ///   calling thread (`createDirectory`, `ftruncate`, `mmap`) and never dispatches internally — call
-    ///   it off the main thread. In-memory mode (the default) does no filesystem I/O.
+    /// - Important: A file-backed start performs synchronous filesystem work on the calling thread
+    ///   (`createDirectory`, `ftruncate`, `mmap`) and never dispatches internally — call it off the main
+    ///   thread. In-memory mode does no filesystem I/O.
     /// - Note: For a file-backed session, on a *clean* stop call ``finalizeStorage()`` after the worker
     ///   has exited (poll ``isActive`` until `false`). Otherwise that session looks crash-like and is
     ///   listed by ``recoverableSessions(in:)`` on the next launch.
     @discardableResult
     public func start(configuration: ProfilingConfiguration = ProfilingConfiguration(),
-                      directory: URL? = nil,
-                      sessionId: [UInt8]? = nil) -> StartResult {
+                      storage: ProfilingStorage = .inMemory,
+                      paused: Bool = false) -> StartResult {
         #if os(watchOS)
             return .notSupported
         #else
@@ -261,7 +261,7 @@ public final class ProfilingEngine: @unchecked Sendable {
             var createdSessionFile: URL?
             if backingInUse {
                 createdNewBacking = false
-            } else if let directory {
+            } else if case let .file(directory, sessionId) = storage {
                 // FILE-BACKED: a new session is a new file — always fresh, no reuse. Drop any prior
                 // backing (in-memory buffer or a previous store) first.
                 tearDownBacking()
@@ -304,7 +304,7 @@ public final class ProfilingEngine: @unchecked Sendable {
                 // C hook is kept for wiring a KSCrash unwinder later. Until then
                 // minFramesPerSample has no effect.
                 fallback_walker: nil,
-                start_paused: configuration.startPaused
+                start_paused: paused
             )
 
             let startResult = emb_sampler_start(ringBuffer, config, nil)
@@ -324,8 +324,8 @@ public final class ProfilingEngine: @unchecked Sendable {
                     return .started
                 }
                 // The worker we saw as active exited after the snapshot, so the fresh session is running
-                // on the kept backing: the previous session's buffer or file, not the directory and
-                // sessionId the caller asked for. Stop it rather than report it as theirs. A worker still
+                // on the kept backing: the previous session's buffer or file, not the storage the caller
+                // asked for. Stop it rather than report it as theirs. A worker still
                 // in STARTING sees STOPPING and exits without sampling; one that already reached RUNNING
                 // can write about one sample into the kept backing before it sees the stop. The backing
                 // stays as it is (its new worker is alive), and activeConfiguration still describes it.
@@ -398,22 +398,19 @@ public final class ProfilingEngine: @unchecked Sendable {
     /// `StartResult` on error (the engine is left with no backing).
     private func setUpFileBackedBuffer(configuration: ProfilingConfiguration,
                                        directory: URL,
-                                       sessionId: [UInt8]?) -> StartResult? {
+                                       sessionId: ProfilingSessionID) -> StartResult? {
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         } catch {
             return .storageSetupFailed(reason: "mkdir failed: \(error.localizedDescription)")
         }
 
-        let sid = sessionId ?? (0..<16).map { _ in UInt8.random(in: 0...255) }
-        guard sid.count == 16 else {
-            return .storageSetupFailed(reason: "sessionId must be 16 bytes")
-        }
-        let fileName = sid.map { String(format: "%02x", $0) }.joined() + "." + Self.sessionFileExtension
+        let fileName = Self.sessionFileName(for: sessionId)
         let path = directory.appendingPathComponent(fileName).path
 
         var err: Int32 = 0
-        // sid is exactly 16 bytes (checked above); the C parameter requires that many, never NULL.
+        // A session id is always 16 bytes; the C parameter requires that many, never NULL.
+        let sid = sessionId.bytes
         let storePtr: OpaquePointer? = path.withCString { cpath in
             emb_profile_store_create(cpath, Int(configuration.bufferCapacityBytes), sid, &err, nil)
         }
@@ -439,6 +436,11 @@ public final class ProfilingEngine: @unchecked Sendable {
         readBufferSize = capacity
         activeSessionFileName = fileName
         return nil
+    }
+
+    /// The file name of a file-backed session: its id's hex string plus ``sessionFileExtension``.
+    static func sessionFileName(for sessionId: ProfilingSessionID) -> String {
+        sessionId.hexString + "." + sessionFileExtension
     }
 
     /// Remove a session file that a failed file-backed start created, after its store was destroyed.
@@ -535,7 +537,7 @@ public final class ProfilingEngine: @unchecked Sendable {
     /// suspension frequency.
     ///
     /// Idempotent: pausing an already-paused engine returns `true`. Safe to
-    /// call synchronously after ``start(configuration:directory:sessionId:)`` (the underlying C
+    /// call synchronously after ``start(configuration:storage:paused:)`` (the underlying C
     /// API accepts both `STARTING` and `RUNNING`).
     ///
     /// Nesting/refcounting (e.g. for overlapping spans) is the caller's
@@ -560,8 +562,8 @@ public final class ProfilingEngine: @unchecked Sendable {
     /// taken at the worker's next configured wake-up.
     ///
     /// Idempotent: resuming an already-running engine returns `true`. Safe
-    /// to call synchronously after `start(configuration:directory:sessionId:)` with
-    /// `startPaused: true`.
+    /// to call synchronously after `start(configuration:storage:paused:)` with
+    /// `paused: true`.
     ///
     /// - Returns: `true` if the pause flag was cleared (engine is in
     ///   `STARTING` or `RUNNING`). `false` if the engine is not in a state
@@ -597,7 +599,7 @@ public final class ProfilingEngine: @unchecked Sendable {
     ///
     /// Samples are returned in chronological order. The engine does not need to be running.
     /// Samples persist after ``stop()`` is called, until the next
-    /// ``start(configuration:directory:sessionId:)`` that finds the sampler inactive: an in-memory
+    /// ``start(configuration:storage:paused:)`` that finds the sampler inactive: an in-memory
     /// restart with the same capacity resets the existing buffer, any other start replaces it, and a
     /// file-backed start always creates a new session file. This happens even if that start then
     /// fails. A start that finds the sampler still active (it returns `.alreadyActive`, `.configMismatch`
