@@ -5,7 +5,7 @@
 /// Lock-free ring buffer for holding stack trace samples.
 ///
 /// Single-writer, multiple-reader. All functions are async-safe except for
-/// create and destroy.
+/// create, destroy and the module-internal attach (emb_profiling_internal.h).
 ///
 /// In order to keep memory churn to a minimum, a caller must pass in a buffer
 /// to receive the data when reading. The caller (in our case, ProfilingEngine)
@@ -105,8 +105,8 @@ enum {
 /// type `uintptr_t` (the captured frame addresses). Use `emb_ring_record_size`
 /// to compute the total byte size of a record.
 ///
-/// The `seq` field is an internal seqlock value used for torn-read detection,
-/// and callers should ignore it.
+/// The `seq` field is an internal, advisory seqlock value (odd while the record is being
+/// written), and callers should ignore it.
 typedef struct {
     uint32_t seq;           // Internal seqlock value (ignore).
     uint16_t frame_count;   // Number of frames following this header. The ring accepts 0..UINT16_MAX;
@@ -199,7 +199,6 @@ size_t emb_ring_buffer_capacity(const emb_ring_buffer_t *buf);
 ///
 /// Invariants:
 /// - Only one concurrent writer
-/// - Minimum 1ms between writes
 ///
 /// @param buf The ring buffer.
 /// @param timestamp_ns Monotonic timestamp (nanoseconds).

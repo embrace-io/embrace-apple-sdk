@@ -219,7 +219,7 @@ static void *sampler_thread_func(void *arg) {
     // (~microseconds), so it must complete promptly to minimize stall.
     // USER_INITIATED prevents priority inversion from utility/background
     // work without competing with the main thread itself. The QoS is
-    // irrelevant during the 100ms sleep between samples.
+    // irrelevant while the worker sleeps between samples.
     (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
 
     const emb_fallback_stack_walker_fn fallback_walker = g_config.fallback_walker;
@@ -302,6 +302,8 @@ static void *sampler_thread_func(void *arg) {
                                              g_stack_frames,
                                              (int)g_config.max_frames,
                                              &fb_truncated);
+                // A result <= 0 drops the sample: it replaces the primary walk's frames, even a few it
+                // had captured, with none, and a zero-frame sample is not written.
                 if (result < 0) {
                     frame_count = 0;
                 } else {
@@ -595,7 +597,7 @@ bool emb_sampler_pause(void) {
 
 bool emb_sampler_resume(void) {
     // Symmetric with pause: accept STARTING so a caller can resume
-    // immediately after start(startPaused: true) without waiting for the
+    // immediately after a start with start_paused set without waiting for the
     // worker to reach RUNNING.
     emb_sampler_state_t state = sampler_get_state();
     if (state != EMB_SAMPLER_RUNNING && state != EMB_SAMPLER_STARTING) {

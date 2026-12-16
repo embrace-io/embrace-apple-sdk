@@ -49,8 +49,9 @@ static void store_set_version(emb_profile_store_t *store, uint64_t version)
     // Toggle the write-once metadata page to RW just for this write. mprotect on our own mapped page is
     // not expected to fail in practice — this is purely defensive. If the unprotect does fail the page
     // is still read-only — writing would SIGBUS and crash the host app — so bail and leave the current
-    // version intact. Worst case the file keeps version 1 and is re-reported as a crash next launch (a
-    // harmless false positive: recovery finds a valid file with no torn tail), never a fault.
+    // version intact. Worst case the file keeps version 1 and is re-reported as recoverable next launch
+    // (a harmless false positive: recovery finds a valid file whose records were already retrieved),
+    // never a fault.
     if (mprotect(store->meta_page, store->page, PROT_READ | PROT_WRITE) != 0) { return; }
     store->ident->format_version = version;
     (void)mprotect(store->meta_page, store->page, PROT_READ);  // best-effort re-protect
@@ -90,7 +91,9 @@ emb_profile_store_t *emb_profile_store_create(const char *path,
 
     // --- open + size the file ---
     // O_NOFOLLOW: the directory is caller-provided, so refuse to follow a symlink at the final
-    // path component and truncate an unexpected file (matches the symlink hardening in recovery).
+    // path component (matches the symlink hardening in recovery). O_TRUNC: a file already at `path`,
+    // for example an earlier session that used the same id, is truncated and its samples are lost
+    // (and a later failure here unlinks it).
     int fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
     if (fd < 0) {
         *errno_out = errno;
@@ -98,7 +101,7 @@ emb_profile_store_t *emb_profile_store_create(const char *path,
         return NULL;
     }
 
-    // Every failure after a successful open removes the file it created: it holds no samples, and a
+    // Every failure after a successful open removes the file at `path`: it holds no samples, and a
     // partly built one would be left behind invisible to the recovery API (peek reports NOT_OURS) or,
     // on a late failure, listed as recoverable. The unlink and close results are ignored: the create
     // has already failed, and the caller is told why by errno_out and stage_out.
@@ -286,7 +289,7 @@ void emb_profile_store_flush(emb_profile_store_t *store)
     // "data durable before footer durable" regardless of which we issue first. Correctness doesn't need
     // it to: recovery tolerates a footer that's ahead of its data. If the footer commits a record whose
     // data page never reached disk, then before the ring first wraps that page is still ftruncate
-    // zero-fill, so the record walk sees frame_count == 0 and stops cleanly at the torn tail. After a
+    // zero-fill, so the record walk sees frame_count == 0 and stops there (stopped_early). After a
     // wrap the page holds the previous lap's bytes instead; the walk stops there when a timestamp runs
     // backwards (see emb_profile_recover).
     msync(store->base, store->data_capacity, MS_ASYNC);
@@ -409,7 +412,7 @@ emb_profile_recover_status_t emb_profile_recover(const char *path,
         *errno_out = errno; status = EMB_PROFILE_RECOVER_IO_ERROR; goto done;
     }
 
-    // --- control block (trusted but validated; option B): write_pos@0, oldest_pos@8 ---
+    // --- control block (read from the file, validated below): write_pos@0, oldest_pos@8 ---
     uint64_t write_pos = 0, oldest_pos = 0;
     if (!pread_exact(fd, &write_pos, sizeof(write_pos), (off_t)data_capacity) ||
         !pread_exact(fd, &oldest_pos, sizeof(oldest_pos), (off_t)data_capacity + (off_t)sizeof(uint64_t))) {
@@ -432,7 +435,7 @@ emb_profile_recover_status_t emb_profile_recover(const char *path,
         status = EMB_PROFILE_RECOVER_IO_ERROR; goto done;
     }
 
-    // --- walk records oldest_pos → write_pos, torn-tail tolerant ---
+    // --- walk records oldest_pos → write_pos, stopping at the first record it cannot trust ---
     // write_pos/oldest_pos are absolute monotonic byte counters (indexed via % data_capacity), so over
     // a long session write_pos grows large — we must NOT cap it. Loop invariant: oldest_pos <= pos <=
     // write_pos and (write_pos - oldest_pos) <= data_capacity. We therefore compare on the remaining
@@ -445,8 +448,11 @@ emb_profile_recover_status_t emb_profile_recover(const char *path,
     // is the record's own frame_count/seq, which is exactly what we'd need to compute rsize and find
     // where the next record begins. With no trustworthy stride there is no safe way to skip forward —
     // guessing one would emit misaligned frame pointers to the callback, which is worse than stopping.
-    // This is torn-tail tolerance (a crash-interrupted final write), not mid-stream resync: corruption
-    // before the true tail drops everything after it. Records emitted before the break are valid, so
+    // This is not mid-stream resync: damage inside the committed span (an unflushed page, a record
+    // that fails validation) drops everything after it. An ordinary crash does not cause a stop: the
+    // writer seals a record (even seq) before it advances write_pos, so oldest_pos..write_pos holds
+    // only sealed records, and the record being written when the process died lies beyond write_pos.
+    // Records emitted before the break are valid, so
     // reaching the bottom with EMB_PROFILE_RECOVER_OK is the intended partial-recovery contract (the
     // empty write_pos == oldest_pos case above returns OK with zero records for the same reason);
     // *stopped_early_out tells the caller whether any records were dropped.
@@ -463,8 +469,8 @@ emb_profile_recover_status_t emb_profile_recover(const char *path,
     while (write_pos - pos >= hdr_size) {
         const emb_ring_record_header_t *h =
             (const emb_ring_record_header_t *)(b + (pos % data_capacity));
-        if (h->seq & 1u) { break; }                            // odd seq = writer died mid-record (torn)
-        if (h->frame_count == 0) { break; }                    // zeroed/unflushed page — not a real record (B1)
+        if (h->seq & 1u) { break; }                            // odd seq: unsealed, which a committed record never is (damage)
+        if (h->frame_count == 0) { break; }                    // zeroed page (never flushed, before the first wrap) — not a real record
         if (h->frame_count > EMB_MAX_STACK_FRAMES) { break; }  // garbage
         const size_t rsize = hdr_size + (size_t)h->frame_count * sizeof(uintptr_t);
         if (rsize > write_pos - pos) { break; }                // record overruns committed data

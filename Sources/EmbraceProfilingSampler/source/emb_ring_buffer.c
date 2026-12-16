@@ -140,7 +140,7 @@ emb_ring_buffer_t *emb_ring_buffer_create(size_t capacity_bytes, kern_return_t *
     }
 
     // In-memory buffers own a heap-allocated control block. (File-backed buffers
-    // attach a mapped footer control block instead — emb_profile_store, Step 3.)
+    // attach a mapped footer control block instead — see emb_profile_store_create.)
     emb_ring_control_t *control = calloc(1, sizeof(*control));
     if (control == NULL) {
         free(buf);
@@ -451,7 +451,7 @@ emb_ring_read_result_t emb_ring_buffer_read_range(emb_ring_buffer_t *buf,
     // ========================================================================
     // Phase 1: Scan live buffer headers to find the byte range to copy.
     //
-    // THREE-LAYER CORRECTNESS MODEL:
+    // THREE CHECKS (not the engine's four concurrency layers; this is all inside the ring protocol):
     //
     // 1. PRIMARY (write_pos): scan_pos never advances past write_pos. This
     //    prevents reading uncommitted records. The record_size > (write_pos -

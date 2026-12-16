@@ -28,8 +28,9 @@
 ///
 /// Captured samples (timestamp + frame addresses) are appended to a
 /// caller-owned ring buffer (emb_ring_buffer). The ring buffer is
-/// single-writer / multiple-reader and uses a seqlock for torn-read
-/// detection, so the writer (this sampler) never blocks. Readers on other
+/// single-writer / multiple-reader. Readers validate what they copy against
+/// the writer's eviction position (oldest_pos; an advisory seqlock adds a
+/// second check), so the writer (this sampler) never blocks. Readers on other
 /// threads can query by time range without interfering with sampling.
 ///
 /// Lifecycle is governed by an atomic state machine (see emb_sampler_state_t
@@ -116,6 +117,7 @@ typedef enum {
 /// @param max_frames    Capacity of frames_out.
 /// @param is_truncated  Set to true if the stack exceeded max_frames.
 /// @return Number of frames captured (>0 on success); <=0 indicates failure or no frames found.
+///         A result <= 0 drops the sample, even if the primary walker had captured some frames.
 typedef int (*emb_fallback_stack_walker_fn)(thread_t thread,
                                             uintptr_t *frames_out,
                                             int max_frames,
@@ -263,8 +265,9 @@ void emb_sampler_stop(void);
 /// Observation latency: up to one sampling interval. The worker observes the
 /// pause flag at the top of each loop iteration, so a pause request mid-sleep
 /// will not take effect until the current `mach_wait_until` deadline fires.
-/// This bounds main-thread suspension frequency to the configured rate even
-/// under rapid pause/resume cycles.
+/// The wake cadence does not depend on the flag, so pause/resume cycles cannot
+/// raise the sampling rate: the worker suspends the main thread at most once per
+/// wake-up, and wake-ups are at least min_sampling_interval_ms apart.
 ///
 /// Returns true if the request was applied (sampler was in STARTING or RUNNING
 /// state, so a synchronous start-then-pause works). Returns false otherwise (no-op).
@@ -289,18 +292,21 @@ bool emb_sampler_is_paused(void);
 /// While active, the resources being used by the sampler MUST NOT be freed!
 ///
 /// Returns false if the sampler was never started, has finished stopping,
-/// is in a faulted state, or was never able to start.
+/// is in a faulted state, was never able to start, or is in ZOMBIE or REAPING.
 ///
-/// If the worker has exited (ZOMBIE state), this function joins the thread
-/// and cleans up resources before returning false, so polling until false
-/// guarantees a fully clean state.
+/// If the worker has exited (ZOMBIE state), this function reaps it on the calling
+/// thread: it joins the worker and frees the frame buffer before returning false,
+/// so polling until false guarantees a fully clean state. A thread that finds
+/// REAPING (another thread is mid-reap) returns false without waiting for that
+/// reap to finish.
 bool emb_sampler_is_active(void);
 
 /// Get the current state of the sampler.
 ///
 /// Note: EMB_SAMPLER_RUNNING means the worker is actively capturing stack
 /// traces. This is distinct from emb_sampler_is_active() which returns true
-/// for any non-idle state (STARTING, RUNNING, STOPPING).
+/// only for STARTING, RUNNING and STOPPING (false in ZOMBIE, REAPING, STOPPED and
+/// FAULTED). Unlike emb_sampler_is_active(), this does not reap a ZOMBIE worker.
 emb_sampler_state_t emb_sampler_get_state(void);
 
 /// Get the fault reason string, or NULL if the sampler is not faulted.

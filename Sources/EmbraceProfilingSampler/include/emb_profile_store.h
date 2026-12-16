@@ -61,9 +61,10 @@ typedef enum {
 } emb_profile_store_stage_t;
 
 /// Create a fresh file-backed store at `path` (the caller-injected directory must already
-/// exist; the file is created/truncated). On success, returns a store whose ring buffer
+/// exist; the file is created, or truncated if one is already there, so reusing a session id
+/// loses the earlier file's samples). On success, returns a store whose ring buffer
 /// (`emb_profile_store_buffer`) is ready for the sampler. Every failure after the open removes
-/// the file it created.
+/// the file at `path`.
 ///
 /// @param path          Filesystem path for this session's file.
 /// @param capacity_bytes Minimum data-region capacity; rounded up to a page boundary.
@@ -132,17 +133,19 @@ typedef void (*emb_profile_record_cb)(void *ctx,
 /// deletes the file (Embrace owns deletion). Reads the frozen identity (version gate: 0 →
 /// FINALIZED, unknown → NOT_OURS/UNSUPPORTED), validates the v1 trailer (another page size or
 /// pointer size → UNSUPPORTED; an inconsistency → CORRUPT) and the control block, then
-/// double-maps the data region and walks records from oldest_pos to write_pos — stopping on a torn tail (odd seq), a zeroed/unflushed page
-/// (frame_count == 0), garbage (frame_count > MAX), a record overrunning committed data, or a
-/// timestamp older than the record before it or than the descriptor's created_uptime_ns (an
-/// unflushed page after the ring wrapped holds the previous lap's bytes).
+/// double-maps the data region and walks records from oldest_pos to write_pos. The writer seals each
+/// record before it advances write_pos, so an ordinary crash leaves only sealed records in that span;
+/// the walk stops early only on damage inside it: an unsealed record (odd seq), a zeroed page that never
+/// reached disk (frame_count == 0, before the ring first wrapped), garbage (frame_count > MAX), a record
+/// overrunning committed data, or a timestamp older than the record before it or than the descriptor's
+/// created_uptime_ns (an unflushed page after the ring wrapped holds the previous lap's bytes).
 /// Each valid record is delivered via `emit`. A walk that stops early still returns
 /// `EMB_PROFILE_RECOVER_OK` (the records before the stop are valid); `stopped_early_out` says so.
 ///
 /// @param errno_out On an `EMB_PROFILE_RECOVER_IO_ERROR` result, receives the `errno` that caused it,
 ///                   or 0 if the failure set none. 0 for every other result. May be NULL.
 /// @param stopped_early_out On an `EMB_PROFILE_RECOVER_OK` result, receives true if the walk stopped at
-///                   an untrustworthy record (torn, zeroed, garbage, overrunning, or out of time
+///                   an untrustworthy record (unsealed, zeroed, garbage, overrunning, or out of time
 ///                   order) before reaching write_pos, so the records from there to write_pos were
 ///                   dropped; false if it reached write_pos (including an empty file). false for every
 ///                   other result. May be NULL.
