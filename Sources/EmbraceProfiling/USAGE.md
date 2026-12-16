@@ -184,9 +184,10 @@ Samples stay readable after `stop()`. The next `start` that finds the sampler in
 sets up its backing: a same-capacity in-memory restart resets the existing buffer, a different capacity
 allocates a new one, and a file-backed start always creates a new file. That happens before the sampler is
 started, so a `start` that then fails (`.resourceAllocationFailed`, `.storageSetupFailed`,
-`.samplerStartFailed`) has already discarded the earlier in-memory samples. A `start` that returns `.busy`,
-`.alreadyActive`, `.configMismatch`, `.previousSessionStopping` or `.faulted` touches nothing. Retrieve what
-you need before you start again.
+`.samplerStartFailed`) has already discarded the earlier in-memory samples. So has a `start` that returns
+`.faulted` because its new worker could not be resumed; a `.faulted` from a sampler that had already faulted
+touches nothing. A `start` that returns `.busy`, `.alreadyActive`, `.configMismatch` or
+`.previousSessionStopping` touches nothing. Retrieve what you need before you start again.
 
 ## 5. Pause and resume (event-driven capture)
 
@@ -432,6 +433,7 @@ func stopCleanly(from start: UInt64, through end: UInt64) -> ProfilingResult? {
 | `.stillActive` | The worker is alive; the session stays recoverable. |
 | `.faulted` | The sampler faulted; the session stays recoverable. |
 | `.busy` | The gate was contended; the session stays recoverable. Retry. |
+| `.writeFailed` | The metadata page could not be made writable, so no tombstone was written. The session stays recoverable and is listed again next launch; delete it then. |
 
 ### 7.4 Recovering at the next launch
 
@@ -469,7 +471,7 @@ holds. Its file URL is internal, so you act on it only through `recover(_:)` and
 | `status` | Meaning |
 |---|---|
 | `.recoverable` | Format version is not 0: has, or may have, samples. It can still fail to parse. |
-| `.finalized` | Version 0: `finalizeStorage()` ran. Nothing to recover; safe to delete. (The format also uses version 0 for a file mid-mutation, but the engine never mutates a file in place; an interrupted create is skipped, not listed.) |
+| `.finalized` | Version 0: `finalizeStorage()` ran. Nothing to recover; safe to delete. (The format also uses version 0 for a file mid-mutation, but the engine never mutates a file in place. A create interrupted before its header is written is skipped, not listed; one interrupted between the magic and the version store lists here, with no samples.) |
 
 **`recover(_:)`** is read-only: it never writes, tombstones or deletes. It is synchronous and maps the
 file, so call it off the main thread.

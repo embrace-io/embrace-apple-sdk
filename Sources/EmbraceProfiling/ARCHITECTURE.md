@@ -386,7 +386,8 @@ with the live writer by design: a page flushed mid-write is flushed again later,
 partial record. `finalizeStorage()` writes the version-0 tombstone into the identity, which marks the
 whole file "disregard", and refuses while `emb_sampler_is_active()` is true (`.stillActive`) or the
 sampler is `FAULTED` (`.faulted`: `retrieveSamples` cannot read a faulted session, so its file is left
-for recovery). It returns `.finalized` only when it wrote the tombstone. When to call them,
+for recovery). It returns `.finalized` only when it wrote the tombstone, and `.writeFailed` when
+`mprotect` would not make the metadata page writable, leaving the file recoverable. When to call them,
 and the ordering that makes them safe (wait for `!isActive`, retrieve first), is in
 [USAGE.md sections 7.2 and 7.3](USAGE.md#72-flushing). Why `flush` is only a best-effort narrowing of the
 power-loss window is in PROFILING-DISK-FORMAT.md section 1 and DECISIONS PS-8.

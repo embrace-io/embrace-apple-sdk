@@ -755,8 +755,9 @@ Source: commit "Report every start, read and recovery outcome as a typed result"
 ### EN-12. The calls that used to do nothing silently say what happened
 
 **Decision.** `flush()` returns `FlushResult` (`flushed`, `notFileBacked`, `busy`), `finalizeStorage()`
-`FinalizeResult` (`finalized`, `notFileBacked`, `stillActive`, `faulted`, `busy`), `delete(_:)`
-`DeleteResult` (`deleted`, `alreadyGone`, `isActiveSession`, `busy`, `failed(errno:)`) and
+`FinalizeResult` (`finalized`, `notFileBacked`, `stillActive`, `faulted`, `busy`, `writeFailed`), `delete(_:)`
+`DeleteResult` (`deleted`, `alreadyGone`, `isActiveSession`, `busy`, `failed(errno:)`; `delete` holds the
+gate through the `unlink`, so a `start` reusing the id cannot create the file in between) and
 `recoverableSessions(in:)` throws `RecoveryListError` (`busy`, `ioError(errno:)`); a directory that does not
 exist lists as empty. All are `@discardableResult` where they return. `recoverableSessions` and `delete`
 wait up to 250 ms for the gate, since they run off main at launch.
@@ -1323,3 +1324,9 @@ Where the code now differs from what a thread or doc says:
 - **Undersized buffers.** `emb_sampler_start` does not check `max_frames` against the buffer
   capacity, so a C caller with an undersized buffer faults on the first write. Unreachable through
   Swift, whose minimum buffer is far larger than a max-size record, and the fault path is untested.
+- **A full disk under a file-backed session.** `ftruncate` sizes the file, but APFS allocates blocks
+  lazily, so it is expected to succeed on a full disk and leave the failure for later, when the
+  kernel writes back the worker's dirty `MAP_SHARED` pages or, possibly, as a `SIGBUS` when the worker
+  first touches an unbacked page. Neither has been tested on a device. If either happens,
+  `fcntl(F_PREALLOCATE)` before mapping would move the failure into `start`, as
+  `.storageSetupFailed(.ftruncate)`. Raised in the December 2026 review of #718.
