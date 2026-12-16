@@ -18,6 +18,10 @@ extension EmbraceUpload {
 
         public let urlSessionConfiguration: URLSessionConfiguration
 
+        /// Transport used to send the uploads. When `nil`, a `URLSession` created with `urlSessionConfiguration` is used;
+        /// when set, `urlSessionConfiguration` is ignored.
+        package let transport: EmbraceUploadTransport?
+
         public init(
             endpoints: EndpointOptions,
             cache: CacheOptions,
@@ -30,6 +34,22 @@ extension EmbraceUpload {
             self.metadata = metadata
             self.redundancy = redundancy
             self.urlSessionConfiguration = urlSessionConfiguration ?? Options.defaultUrlSessionConfiguration()
+            self.transport = nil
+        }
+
+        package init(
+            endpoints: EndpointOptions,
+            cache: CacheOptions,
+            metadata: MetadataOptions,
+            redundancy: RedundancyOptions = RedundancyOptions(),
+            transport: EmbraceUploadTransport
+        ) {
+            self.endpoints = endpoints
+            self.cache = cache
+            self.metadata = metadata
+            self.redundancy = redundancy
+            self.urlSessionConfiguration = Options.defaultUrlSessionConfiguration()
+            self.transport = transport
         }
 
         private class func defaultUrlSessionConfiguration() -> URLSessionConfiguration {

@@ -2,11 +2,8 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-#endif
 
 /// Special `CrashReporter` implementation that captures crash data from Crashlytics reports.
 package final class CrashlyticsReporter: CrashReporter {

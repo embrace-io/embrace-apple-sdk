@@ -2,14 +2,11 @@
 //  Copyright © 2026 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceSemantics
 import Foundation
 import OpenTelemetryApi
 import OpenTelemetrySdk
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceSemantics
-    import EmbraceCommonInternal
-#endif
 
 /// Read-only adapter that wraps an OTel `ReadableSpan` and exposes it as an `EmbraceSpan`.
 /// Used by `EmbraceSpanProcessor` to forward external OTel spans into `EmbraceCore`.

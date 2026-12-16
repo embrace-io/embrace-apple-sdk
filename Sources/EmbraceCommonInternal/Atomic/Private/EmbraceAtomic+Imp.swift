@@ -28,9 +28,7 @@
 //  • All operations accept a `MemoryOrder` which is converted to the C enum.
 //  • `Bool` intentionally does not conform to `EmbraceAtomicArithmetic`.
 //
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceAtomicsShim
-#endif
+import EmbraceAtomicsShim
 
 // MARK: - Memory Order Mapping
 

@@ -2,11 +2,8 @@
 //  Copyright © 2025 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceSemantics
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceSemantics
-#endif
 
 /// Protocol used to provide Embrace specific information to 3rd party OTel implementations
 package protocol EmbraceMetadataProvider: AnyObject {
