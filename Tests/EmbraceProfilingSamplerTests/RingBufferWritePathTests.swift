@@ -281,8 +281,28 @@
                 EMB_RING_WRITE_RECORD_TOO_LARGE)
         }
 
-        #if arch(arm64) || arch(x86_64)
-        func test_write_frameCountExceedsUInt32Max_returnsBadArgs() {
+        /// frame_count is a 16-bit field, so 65535 frames is the largest record the ring accepts.
+        func test_write_frameCountAtUInt16Max_succeeds() {
+            // A 65535-frame record is 16 + 65535 * 8 = 524,296 bytes, so the buffer must hold that much.
+            let buf = emb_ring_buffer_create(1024 * 1024, nil)
+            guard let buf = buf else {
+                XCTFail("emb_ring_buffer_create should succeed")
+                return
+            }
+            defer { emb_ring_buffer_destroy(buf) }
+
+            let frameCount = Int(UInt16.max)
+            let frames = (0..<frameCount).map { UInt($0) + 1 }
+            XCTAssertEqual(ringWrite(buf, 1, frames, frameCount), EMB_RING_WRITE_OK)
+
+            let records = testReadRange(buf, 0, UINT64_MAX)
+            XCTAssertEqual(records.count, 1)
+            XCTAssertEqual(records.first?.frame_count, frameCount)
+            XCTAssertEqual(records.first?.frames.last, UInt(frameCount))
+        }
+
+        /// A frame count that does not fit frame_count's 16 bits is rejected before the buffer is touched.
+        func test_write_frameCountAboveUInt16Max_returnsBadArgs() {
             let buf = emb_ring_buffer_create(1024 * 1024, nil)
             guard let buf = buf else {
                 XCTFail("emb_ring_buffer_create should succeed")
@@ -294,10 +314,15 @@
             // The guard fires before any buffer access, so the frames array
             // size doesn't need to match the claimed count.
             XCTAssertEqual(
-                ringWrite(buf, 1, frames, Int(UInt32.max) + 1),
+                ringWrite(buf, 1, frames, Int(UInt16.max) + 1),
                 EMB_RING_WRITE_BAD_ARGS)
+            #if arch(arm64) || arch(x86_64)
+                XCTAssertEqual(
+                    ringWrite(buf, 1, frames, Int(UInt32.max) + 1),
+                    EMB_RING_WRITE_BAD_ARGS)
+            #endif
+            XCTAssertEqual(testReadRange(buf, 0, UINT64_MAX).count, 0)
         }
-        #endif
 
         func test_readRange_withNilBuffer_returnsEmpty() {
             var output = [UInt8](repeating: 0, count: 16)

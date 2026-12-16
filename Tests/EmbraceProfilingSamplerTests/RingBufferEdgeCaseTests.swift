@@ -921,14 +921,17 @@
             let result = emb_ring_buffer_read_range(
                 buf, 0, UINT64_MAX, output, smallSize)
 
-            XCTAssertLessThanOrEqual(result.total_bytes, smallSize)
-            XCTAssertGreaterThan(result.record_count, 0,
-                "Should return at least one record in the truncated buffer")
+            XCTAssertEqual(result.status, EMB_RING_READ_TRUNCATED,
+                "an output buffer smaller than the range reports TRUNCATED")
+            XCTAssertFalse(result.stopped_early, "a small output buffer is TRUNCATED, not stopped_early")
+            XCTAssertEqual(result.total_bytes, smallSize)
+            XCTAssertEqual(result.record_count, 2, "exactly the two whole records that fit")
 
             // Parse and verify the records that fit are correct.
             let records = parseRecords(output, result)
             XCTAssertEqual(records.count, result.record_count)
 
+            XCTAssertEqual(records.map { $0.timestamp_ns }, [1_000, 2_000], "the oldest records come first")
             for record in records {
                 // Timestamps should be from our original writes (multiples of 1000).
                 XCTAssertEqual(record.timestamp_ns % 1_000, 0,
@@ -994,6 +997,42 @@
         }
 
         // MARK: - Reset with concurrent readers
+
+        /// A reset that finds a reader inside the buffer refuses and leaves the records alone; once the
+        /// reader leaves, the reset clears them.
+        func test_reset_whileReaderHeld_returnsFalseAndKeepsRecords() {
+            let buf = emb_ring_buffer_create(1024 * 1024, nil)!
+            defer { emb_ring_buffer_destroy(buf) }
+            ringWrite(buf, 1_000, [0xAA], 1)
+
+            XCTAssertTrue(emb_ring_buffer_hold_reader_for_testing(buf))
+            XCTAssertFalse(emb_ring_buffer_reset(buf), "a reset must not clear the buffer under a reader")
+            XCTAssertTrue(emb_ring_buffer_release_reader_for_testing(buf))
+
+            XCTAssertEqual(testReadRange(buf, 0, UINT64_MAX).count, 1, "the refused reset left the record")
+            XCTAssertTrue(emb_ring_buffer_reset(buf), "with no reader inside, the reset goes ahead")
+            XCTAssertEqual(testReadRange(buf, 0, UINT64_MAX).count, 0)
+        }
+
+        /// A read that starts while a reset is clearing the buffer backs out with RESETTING and returns
+        /// nothing, rather than read half-cleared data.
+        func test_readRange_whileResetting_returnsResetting() {
+            let buf = emb_ring_buffer_create(1024 * 1024, nil)!
+            defer { emb_ring_buffer_destroy(buf) }
+            ringWrite(buf, 1_000, [0xAA], 1)
+
+            let capacity = emb_ring_buffer_capacity(buf)
+            let output = UnsafeMutablePointer<UInt8>.allocate(capacity: capacity)
+            defer { output.deallocate() }
+
+            XCTAssertTrue(emb_ring_buffer_set_resetting_for_testing(buf, true))
+            let result = emb_ring_buffer_read_range(buf, 0, UINT64_MAX, output, capacity)
+            XCTAssertTrue(emb_ring_buffer_set_resetting_for_testing(buf, false))
+
+            XCTAssertEqual(result.status, EMB_RING_READ_RESETTING)
+            XCTAssertEqual(result.record_count, 0)
+            XCTAssertEqual(testReadRange(buf, 0, UINT64_MAX).count, 1, "reads succeed once the flag clears")
+        }
 
         func test_reset_whileReadersActive_returnsFalse() {
             let buf = emb_ring_buffer_create(1024 * 1024, nil)!

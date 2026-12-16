@@ -42,6 +42,25 @@ uint64_t emb_ring_buffer_next_seq_for_testing(const struct emb_ring_buffer *buf)
 /// No-op if buf is NULL.
 void emb_ring_buffer_set_write_pos_for_testing(struct emb_ring_buffer *buf, uint64_t write_pos);
 
+// ---------------------------------------------------------------------------
+// TEST-ONLY state helpers, defined in this test-support target (emb_ring_buffer_test_state.c), not in
+// EmbraceProfilingSampler. They reach the ring buffer's reader count and resetting flag through a
+// mirror of its private layout, checked on every call against the data pointer and capacity the
+// sampler exports; each returns false, changing nothing, if that check fails or buf is NULL.
+// ---------------------------------------------------------------------------
+
+/// TEST-ONLY: Count one more reader inside the buffer, as `emb_ring_buffer_read_range` does while it
+/// runs, so a test can hold a reader in place deterministically. Pair with
+/// `emb_ring_buffer_release_reader_for_testing`.
+bool emb_ring_buffer_hold_reader_for_testing(struct emb_ring_buffer *buf);
+
+/// TEST-ONLY: Undo one `emb_ring_buffer_hold_reader_for_testing`.
+bool emb_ring_buffer_release_reader_for_testing(struct emb_ring_buffer *buf);
+
+/// TEST-ONLY: Set or clear the flag `emb_ring_buffer_reset` holds while it clears the buffer, so a test
+/// can read as if a reset were in progress. Clear it again before the test ends.
+bool emb_ring_buffer_set_resetting_for_testing(struct emb_ring_buffer *buf, bool resetting);
+
 /// TEST-ONLY: Clear the store's buffer for reuse within the same process, reusing the same file.
 /// Transactional: format_version → 0, memset the data region + reset positions, format_version → 1.
 /// A crash mid-reset leaves version 0 so recovery disregards the half-cleared file. Returns false if a
