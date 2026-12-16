@@ -68,6 +68,7 @@ bool emb_stack_walk(thread_t thread,
     // within the stack; a bare `fp < stack_top` check would let record[1] read up to one word
     // past stack_top.
     const size_t record_bytes = sizeof(void *) * 2;
+    const uintptr_t swift_async_frame_tag = (uintptr_t)1 << 60;  // same bit on arm64 and x86_64
     const uintptr_t fp_align_mask = record_bytes - 1;
     while (fp >= stack_bottom
            && (uintptr_t)fp <= (uintptr_t)stack_top - record_bytes
@@ -83,7 +84,13 @@ bool emb_stack_walk(thread_t thread,
             break;
         }
 
-        void *next_fp = record[0];
+        // A Swift async function saves its caller's frame pointer with bit 60 set (an "extended
+        // frame"; its async context sits in the slot just below the record). The caller's frame
+        // pointer is the value with the tag cleared, which is how libunwind and lldb read it.
+        // Without this the bounds check below would end the walk at the first async frame. The walk
+        // continues through the machine stack (executor, run loop, main); the logical chain of
+        // awaiting callers lives in heap-allocated async contexts and is not followed.
+        void *next_fp = (void *)((uintptr_t)record[0] & ~swift_async_frame_tag);
         if (ret_addr == NULL) {
             break;
         }

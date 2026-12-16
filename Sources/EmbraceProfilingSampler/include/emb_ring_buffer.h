@@ -95,6 +95,9 @@ enum {
     EMB_RECORD_FLAG_IDLE      = 1u << 0,  // thread is an idle thread   (from TH_FLAGS_IDLE)
     EMB_RECORD_FLAG_SWAPPED   = 1u << 1,  // thread is swapped out       (from TH_FLAGS_SWAPPED)
     EMB_RECORD_FLAG_TRUNCATED = 1u << 2,  // stack exceeded max_frames
+    EMB_RECORD_FLAG_EXTERNALLY_SUSPENDED = 1u << 3,  // thread was already suspended by someone else
+                                                     // (suspend_count > 0) just before the sampler
+                                                     // suspended it: a GC, another profiler, a debugger
 };
 
 /// Public facing view of the record header stored in the ring buffer.

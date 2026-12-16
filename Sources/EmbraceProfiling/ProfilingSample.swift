@@ -68,7 +68,7 @@ public struct ProfilingSample: Hashable, Sendable {
     ///
     /// Raw values mirror the C `EMB_RECORD_FLAG_*` bits (see `PROFILING-THREAD-STATE.md`). This is
     /// the SDK's own packed layout, not Mach's `thread_basic_info.flags`. Bits this build does not
-    /// name (3-7 are reserved) are kept in ``rawValue``.
+    /// name (4-7 are reserved) are kept in ``rawValue``.
     public struct Flags: OptionSet, Hashable, Sendable {
         public let rawValue: UInt8
 
@@ -82,6 +82,10 @@ public struct ProfilingSample: Hashable, Sendable {
         public static let swapped = Flags(rawValue: 1 << 1)
         /// The stack was deeper than `maxFramesPerSample`, so its outermost frames were dropped.
         public static let truncated = Flags(rawValue: 1 << 2)
+        /// Something else already had the thread suspended when this sample was taken: a garbage
+        /// collector stopping the world, another sampling profiler, a hang detector or a debugger. The
+        /// stack shows where the thread was frozen, which is not time the thread spent running that code.
+        public static let externallySuspended = Flags(rawValue: 1 << 3)
     }
 
     /// `CLOCK_MONOTONIC_RAW` timestamp in nanoseconds when this sample was captured.
@@ -93,7 +97,8 @@ public struct ProfilingSample: Hashable, Sendable {
     /// Run state of the sampled thread when this sample was captured.
     public let threadState: ThreadState
 
-    /// Flags captured with this sample: idle, swapped, and whether the stack was truncated.
+    /// Flags captured with this sample: idle, swapped, externally suspended, and whether the stack was
+    /// truncated.
     public let flags: Flags
 
     /// This sample's range in its result's shared ``ProfilingResult/frames`` array.

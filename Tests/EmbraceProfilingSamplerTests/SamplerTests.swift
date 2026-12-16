@@ -626,6 +626,51 @@
             for record in records {
                 XCTAssertGreaterThanOrEqual(record.frame_count, 15,
                     "Samples redirected to the 20-deep test thread should have ≥15 frames")
+                XCTAssertEqual(record.flags & UInt8(EMB_RECORD_FLAG_EXTERNALLY_SUSPENDED), 0,
+                    "nothing else suspends the test thread here")
+            }
+        }
+
+        /// A thread something else already holds suspended (a GC, another profiler) is still sampled,
+        /// and every such sample carries the externally-suspended flag. Mach suspend counts nest, so the
+        /// sampler's own suspend and resume leave the outside suspension in place.
+        func test_externallySuspendedThread_isSampledAndFlagged() throws {
+            let buf = makeBuffer()
+            defer { emb_ring_buffer_destroy(buf) }
+            let testThread = try XCTUnwrap(emb_test_thread_create(20))
+            defer { emb_test_thread_destroy(testThread) }
+
+            let port = emb_test_thread_get_port(testThread)
+            let pth = try XCTUnwrap(pthread_from_mach_thread_np(port))
+            emb_sampler_set_main_thread_for_testing(port, pth)
+            defer { emb_sampler_set_main_thread_for_testing(0, nil) }
+
+            XCTAssertEqual(thread_suspend(port), KERN_SUCCESS)
+            let config = emb_sampler_config_t(
+                sampling_interval_ms: 20, min_sampling_interval_ms: 10,
+                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false)
+            XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
+            let gotRecords = waitForRecords(buf, atLeast: 3)
+            emb_sampler_stop()
+            XCTAssertTrue(waitForSamplerToStop())
+
+            var info = thread_basic_info_data_t()
+            var count = mach_msg_type_number_t(MemoryLayout<thread_basic_info_data_t>.size / MemoryLayout<integer_t>.size)
+            let infoResult = withUnsafeMutablePointer(to: &info) {
+                $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                    thread_info(port, thread_flavor_t(THREAD_BASIC_INFO), $0, &count)
+                }
+            }
+            XCTAssertEqual(thread_resume(port), KERN_SUCCESS)  // before any assertion can return early
+            XCTAssertEqual(infoResult, KERN_SUCCESS)
+            XCTAssertEqual(info.suspend_count, 1, "the sampler's suspends and resumes must balance")
+
+            XCTAssertTrue(gotRecords)
+            let records = testReadRange(buf, 0, UInt64.max)
+            XCTAssertGreaterThanOrEqual(records.count, 3)
+            for record in records {
+                XCTAssertNotEqual(record.flags & UInt8(EMB_RECORD_FLAG_EXTERNALLY_SUSPENDED), 0)
+                XCTAssertGreaterThanOrEqual(record.frame_count, 15, "a suspended thread's stack is still walked")
             }
         }
 

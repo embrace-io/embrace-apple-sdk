@@ -129,6 +129,26 @@ by the Swift API) until the December 2026 review fixes exposed the `flags` byte.
 **Status.** In effect. Source:
 [#538 r2964617123](https://github.com/embrace-io/embrace-apple-sdk/pull/538#discussion_r2964617123).
 
+### SW-7. Swift async frames are walked through, not stopped at
+
+**Decision.** The walker clears bit 60 of each saved frame pointer before the bounds check, so a Swift
+async function's frame no longer ends the walk. It does not follow the async context chain.
+
+**Why.** Swift async functions store their caller's frame pointer with bit 60 set to mark an extended
+frame (LLVM sets it in the prologue, `ORR x29, #1<<60` on arm64 and `BTS rbp, 60` on x86_64). Read as
+an address it lies far above the stack, so the walk stopped there and lost everything below the first
+async frame: the executor, the run loop and `main`. libunwind and lldb clear the bit the same way.
+
+**Alternatives.** Following the logical chain of awaiting callers means reading heap-allocated async
+contexts (parent pointer and resume function, a stable part of the Swift ABI on Apple platforms) inside
+the suspended window. Heap pointers can't be bounds-checked like stack addresses, so each read would need
+a fault-safe system call costing microseconds, against the goal of keeping that window short. Deferred
+until the product wants async call attribution and the stress tests (A2) show how much main-thread time
+real apps spend in async code.
+
+**Status.** In effect. Source: commit "Walk through Swift async frames and flag externally suspended
+samples".
+
 ## 2. Ring buffer
 
 ### RB-1. Lock-free, VM double-mapped, single writer and many readers
@@ -553,6 +573,22 @@ the sampler suspends the main thread less often, never more.
 
 **Status.** In effect. Source: commits "Record the Mach error behind a suspend or resume fault" and
 "Guard the sampler against a zero mach timebase".
+
+### SA-15. A sample flags a thread someone else already held suspended
+
+**Decision.** The pre-suspend `thread_info` read also checks `suspend_count`; above zero sets
+`EMB_RECORD_FLAG_EXTERNALLY_SUSPENDED` (bit 3), exposed as `ProfilingSample.Flags.externallySuspended`.
+
+**Why.** Stop-the-world garbage collectors (Unity's Boehm GC), other sampling profilers (Sentry's),
+hang detectors (Embrace's own) and debuggers suspend the main thread too. Mach suspend counts nest, so
+sampling still works, but such a sample shows where the thread was frozen, not where it spent time, and
+reads as a hot spot in app code. The flag lets consumers label those samples and lets the SDK notice
+another profiler running in the same app. The value comes from a read the worker already makes, so it
+costs nothing.
+
+**Status.** In effect. Approximate: read before the sampler's own suspend, so a suspension that starts
+in between is missed. Source: commit "Walk through Swift async frames and flag externally suspended
+samples".
 
 ## 4. Swift engine
 
@@ -1279,8 +1315,9 @@ Agreed but not done:
 
 - **Unwind-method telemetry.** kstenerud agreed to return which method (frame pointer or KSCrash
   fallback) produced each stack, since trace quality differs. `StackCapture.swift` and its
-  `StackUnwindMethod` enum were deleted in #579 and nothing replaced them; header `flags` bits 3-7 are
-  reserved, so a method bit would fit there and reach callers through `ProfilingSample.Flags`.
+  `StackUnwindMethod` enum were deleted in #579 and nothing replaced them; header `flags` bits 4-7 are
+  reserved (bit 3 is now externally suspended, SA-15), so a method bit would fit there and reach callers
+  through `ProfilingSample.Flags`.
   [#538 r2946100039](https://github.com/embrace-io/embrace-apple-sdk/pull/538#discussion_r2946100039),
   [#538 r2964627033](https://github.com/embrace-io/embrace-apple-sdk/pull/538#discussion_r2964627033),
   [#538 r3046190564](https://github.com/embrace-io/embrace-apple-sdk/pull/538#discussion_r3046190564)

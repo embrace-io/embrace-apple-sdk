@@ -34,6 +34,7 @@
             XCTAssertEqual(ProfilingSample.Flags.idle.rawValue, UInt8(EMB_RECORD_FLAG_IDLE))
             XCTAssertEqual(ProfilingSample.Flags.swapped.rawValue, UInt8(EMB_RECORD_FLAG_SWAPPED))
             XCTAssertEqual(ProfilingSample.Flags.truncated.rawValue, UInt8(EMB_RECORD_FLAG_TRUNCATED))
+            XCTAssertEqual(ProfilingSample.Flags.externallySuspended.rawValue, UInt8(EMB_RECORD_FLAG_EXTERNALLY_SUSPENDED))
         }
     }
 

@@ -270,6 +270,11 @@ static void *sampler_thread_func(void *arg) {
                     // Remap Mach flags into our own packed layout (NOT a raw copy of info.flags).
                     if (info.flags & TH_FLAGS_IDLE)    { record_flags |= EMB_RECORD_FLAG_IDLE; }
                     if (info.flags & TH_FLAGS_SWAPPED) { record_flags |= EMB_RECORD_FLAG_SWAPPED; }
+                    // Someone else already holds the thread suspended: a stop-the-world GC, another
+                    // sampling profiler, a hang detector or a debugger. The sample then shows where the
+                    // thread was frozen, not where it was spending time, and a consumer can say so.
+                    // Read before our own suspend, so it can miss a suspension that starts in between.
+                    if (info.suspend_count > 0) { record_flags |= EMB_RECORD_FLAG_EXTERNALLY_SUSPENDED; }
                 }
             }
 

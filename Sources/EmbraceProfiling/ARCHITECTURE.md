@@ -207,6 +207,10 @@ why `isActive` is the signal to poll after `stop()`.
   frame.
 - Walks `[saved_FP, return_address]` records, stripping ARM64 pointer authentication from return
   addresses with `ptrauth_strip`. arm64 and x86_64.
+- Clears bit 60 of each saved FP before using it. A Swift async function stores its caller's FP with
+  that bit set (an extended frame), and without clearing it the walk would end at the first async
+  frame. The walk continues down the machine stack (executor, run loop, `main`); the logical chain of
+  awaiting callers is in heap-allocated async contexts and is not followed.
 - Stops when the buffer is full, the record would fall outside the caller-supplied stack bounds, FP
   is not 16-byte aligned, the return address is NULL, or the next FP is NULL or not strictly higher
   than the current one (cycle guard).
@@ -293,7 +297,7 @@ truncates.
 - `ProfilingConfiguration`: an immutable, validated value. Its defaults, valid ranges and the validation
   rules are in [USAGE.md section 3](USAGE.md#3-configuration).
 - `ProfilingSample`: `timestamp`, `frames` (a `StackFrames`), `threadState`, and `flags`
-  (`ProfilingSample.Flags`, an `OptionSet` of `.idle`, `.swapped` and `.truncated`). Equality compares
+  (`ProfilingSample.Flags`, an `OptionSet` of `.idle`, `.swapped`, `.truncated` and `.externallySuspended`). Equality compares
   the addresses, not where they sit in a result's array.
 - `StackFrames`: a zero-based `RandomAccessCollection` of `UInt` over the result's shared frame array,
   so `frames[0]` is that sample's first frame and building one copies nothing.

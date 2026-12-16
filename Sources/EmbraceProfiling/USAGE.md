@@ -279,7 +279,7 @@ public struct ProfilingSample: Hashable, Sendable {
     public let timestamp: UInt64
     public let frames: StackFrames // RandomAccessCollection of UInt, zero-based
     public let threadState: ThreadState   // nested enum ProfilingSample.ThreadState
-    public let flags: Flags        // nested OptionSet: .idle, .swapped, .truncated
+    public let flags: Flags        // nested OptionSet: .idle, .swapped, .truncated, .externallySuspended
 }
 ```
 
@@ -298,6 +298,10 @@ equal when their samples are.
   `.unknown` when `thread_info` failed or the raw value is one this build does not recognize). See [PROFILING-THREAD-STATE.md](../EmbraceProfilingSampler/PROFILING-THREAD-STATE.md).
 - `flags` holds `.truncated` when the stack was deeper than `maxFramesPerSample` (the outermost frames are
   missing), and `.idle` or `.swapped` when `thread_info` reported the main thread idle or swapped out.
+  `.externallySuspended` means something else already had the main thread suspended (a garbage
+  collector stopping the world, another sampling profiler, a hang detector or a debugger): the stack
+  shows where the thread was frozen, not code it was running, so label or discount those samples rather
+  than count them as time in that code.
 
 ### Timestamps and other clocks
 

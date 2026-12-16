@@ -86,8 +86,13 @@ the bit positions are reassigned and one non-Mach flag (`truncated`) is added:
 | 0 | idle | `TH_FLAGS_IDLE` |
 | 1 | swapped | `TH_FLAGS_SWAPPED` |
 | 2 | truncated | stack exceeded `max_frames` during the walk |
-| 3–7 | reserved (0) | — |
+| 3 | externally suspended | `suspend_count > 0` in the same pre-suspend `thread_info`: a GC, another profiler, a hang detector or a debugger already held the thread suspended |
+| 4–7 | reserved (0) | — |
+
+Externally suspended is approximate: it is read before the sampler's own `thread_suspend`, so a
+suspension that starts in between is missed. A sample with it set shows where the thread was frozen,
+not where it spent time running.
 
 The Swift API exposes them as `ProfilingSample.flags`, an `OptionSet` (`ProfilingSample.Flags`) whose
-`.idle`, `.swapped` and `.truncated` use these bit positions, on both `retrieveSamples` and recovery.
+`.idle`, `.swapped`, `.truncated` and `.externallySuspended` use these bit positions, on both `retrieveSamples` and recovery.
 Reserved bits are kept in its `rawValue`.

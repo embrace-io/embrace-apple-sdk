@@ -463,6 +463,32 @@
                 XCTAssertEqual(crossing.frames, [], "a record whose return address is past stack_top is not read")
             }
 
+            /// A Swift async function saves its caller's frame pointer with bit 60 set. The walker clears
+            /// that tag and keeps walking instead of stopping at the first async frame; any other high
+            /// bit still puts the pointer out of bounds and ends the walk.
+            func test_stackWalk_swiftAsyncTaggedFramePointer_isFollowed() throws {
+                let thread = try XCTUnwrap(emb_test_thread_create(5))
+                var restored = true
+                defer { if restored { emb_test_thread_destroy(thread) } }
+                let base = craftedStack([
+                    (at: 0, next: 32, ret: 0xA0), (at: 32, next: 64, ret: 0xB0), (at: 64, next: nil, ret: 0xC0)
+                ])
+                defer { base.deallocate() }
+                let port = emb_test_thread_get_port(thread)
+                let next = UInt(bitPattern: base + 32)
+
+                base.storeBytes(of: next | (UInt(1) << 60), toByteOffset: 0, as: UInt.self)
+                let tagged = try walkCrafted(port, base: base, fpOffset: 0, topOffset: 256, maxFrames: 16)
+                restored = tagged.restored
+                guard restored else { return }
+                XCTAssertEqual(tagged.frames, [0xA0, 0xB0, 0xC0], "the async tag is cleared and the walk goes on")
+
+                base.storeBytes(of: next | (UInt(1) << 59), toByteOffset: 0, as: UInt.self)
+                let other = try walkCrafted(port, base: base, fpOffset: 0, topOffset: 256, maxFrames: 16)
+                restored = other.restored
+                XCTAssertEqual(other.frames, [0xA0], "only bit 60 is a tag; another high bit is out of bounds")
+            }
+
             /// is_truncated says the buffer filled while the chain still had a frame; a chain that ends
             /// exactly as the buffer fills is not truncated.
             func test_stackWalk_isTruncated_onlyWhenChainOutlastsBuffer() throws {
