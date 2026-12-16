@@ -21,35 +21,14 @@
 
             guard !emb_sampler_is_active() else { return false }
 
-            // Tear down any existing buffer if capacity changed.
-            if let existing = ringBuffer {
-                if configuration.bufferCapacityBytes == activeSession?.configuration.bufferCapacityBytes {
-                    if !emb_ring_buffer_reset(existing) {
-                        return false
-                    }
-                } else {
-                    emb_ring_buffer_destroy(existing)
-                    if let ptr = readBuffer { free(ptr) }
-                    ringBuffer = nil
-                    readBuffer = nil
-                    readBufferSize = 0
-                }
-            }
-
-            if ringBuffer == nil {
-                guard let buffer = emb_ring_buffer_create(Int(configuration.bufferCapacityBytes), nil) else {
-                    return false
-                }
-                ringBuffer = buffer
-
-                let capacity = emb_ring_buffer_capacity(buffer)
-                guard let newReadBuffer = malloc(capacity) else {
-                    emb_ring_buffer_destroy(buffer)
-                    ringBuffer = nil
-                    return false
-                }
-                readBuffer = UnsafeMutableRawPointer(newReadBuffer)
-                readBufferSize = capacity
+            // Reuse an in-memory ring of the same capacity; otherwise replace whatever backing exists.
+            if let existing = ringBuffer, let session = activeSession, session.storage == .inMemory,
+                session.configuration.bufferCapacityBytes == configuration.bufferCapacityBytes
+            {
+                guard emb_ring_buffer_reset(existing) else { return false }
+            } else {
+                tearDownBacking()
+                guard setUpInMemoryBuffer(configuration: configuration) == nil else { return false }
             }
 
             activeSession = ActiveSession(configuration: configuration, storage: .inMemory, paused: false)
@@ -79,8 +58,8 @@
         }
 
         /// TEST-ONLY: Reset the engine to a clean initial state.
-        /// Stops sampler if active (with polling wait), destroys ring buffer,
-        /// deallocates read buffer, resets C sampler state.
+        /// Stops sampler if active (with polling wait), tears down the backing (ring buffer or
+        /// store, and the read buffer), resets C sampler state.
         /// Acquires the backing gate.
         func resetForTesting() {
             emb_sampler_stop()
@@ -99,21 +78,7 @@
             // since we've already stopped the sampler.
             let gateAcquired = acquireBackingGate()
 
-            if let s = store {
-                emb_profile_store_destroy(s)  // frees the attached ring-buffer wrapper + unmaps
-                store = nil
-                ringBuffer = nil
-            } else if let rb = ringBuffer {
-                emb_ring_buffer_destroy(rb)
-                ringBuffer = nil
-            }
-            if let rb = readBuffer {
-                free(rb)
-                readBuffer = nil
-            }
-            readBufferSize = 0
-            activeSession = nil
-            activeSessionFileName = nil
+            tearDownBacking()
 
             emb_sampler_reset_for_testing()
 

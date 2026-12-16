@@ -198,17 +198,19 @@ public final class ProfilingEngine: @unchecked Sendable {
     }
 
     /// The running session's configuration, storage and `paused` argument; nil when the engine has no backing.
+    /// Settable only for the test target's `allocateBufferForTesting`; the engine sets it with the backing.
     internal var activeSession: ActiveSession?
 
     #if !os(watchOS)
-        internal var ringBuffer: OpaquePointer?
-        internal var readBuffer: UnsafeMutableRawPointer?
-        internal var readBufferSize: Int = 0
+        /// The ring buffer the sampler writes to. Read by the test target's synthetic-write helpers.
+        internal private(set) var ringBuffer: OpaquePointer?
+        private var readBuffer: UnsafeMutableRawPointer?
+        private var readBufferSize: Int = 0
         /// File-backed store (persistent mode). nil for in-memory mode. When set, `ringBuffer`
         /// points into the store's mapping and is owned by the store, not the engine.
-        internal var store: OpaquePointer?
+        private var store: OpaquePointer?
         /// Filename of the active file-backed session (so `recoverableSessions(in:)` skips it). nil if in-memory.
-        internal var activeSessionFileName: String?
+        internal private(set) var activeSessionFileName: String?
         /// Atomic gate. CAS-based, no kernel ownership tracking.
         private let gateIsAcquired: UnsafeMutablePointer<emb_atomic_bool_t>
     #endif
@@ -550,7 +552,7 @@ public final class ProfilingEngine: @unchecked Sendable {
     /// Tear down whatever backing exists (in-memory ring buffer or file-backed store) + the read buffer.
     /// For a store, this frees the attached ring-buffer wrapper and unmaps the file; it does NOT delete
     /// the file or write a tombstone (use `finalizeStorage()` for a clean stop).
-    private func tearDownBacking() {
+    internal func tearDownBacking() {
         if let s = store {
             emb_profile_store_destroy(s)  // frees the attached ring-buffer wrapper + unmaps
             store = nil
@@ -568,7 +570,7 @@ public final class ProfilingEngine: @unchecked Sendable {
 
     /// Create a fresh in-memory ring buffer + read buffer. Returns nil on success, or what could not be
     /// allocated (the engine is left with no new backing).
-    private func setUpInMemoryBuffer(configuration: ProfilingConfiguration) -> ResourceAllocationFailure? {
+    internal func setUpInMemoryBuffer(configuration: ProfilingConfiguration) -> ResourceAllocationFailure? {
         var kr: kern_return_t = KERN_SUCCESS
         guard let buffer = emb_ring_buffer_create(Int(configuration.bufferCapacityBytes), &kr) else {
             return .ringBuffer(kernReturn: kr)

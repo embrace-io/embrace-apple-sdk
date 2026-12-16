@@ -2,20 +2,6 @@
 //  Copyright © 2026 Embrace Mobile, Inc. All rights reserved.
 //
 
-/// Run state of the sampled (main) thread at the moment a sample was captured.
-///
-/// Raw values mirror the Mach `TH_STATE_*` constants (and the C
-/// `emb_thread_run_state_t`). `.unknown` (255) means the state could not be
-/// captured (e.g. `thread_info` failed).
-public enum ThreadState: UInt8, Sendable {
-    case running = 1
-    case stopped = 2
-    case waiting = 3
-    case uninterruptible = 4
-    case halted = 5
-    case unknown = 255
-}
-
 /// One sample's return addresses, top of the stack first. Frame 0 is the program counter at the moment
 /// the thread was suspended.
 ///
@@ -65,6 +51,19 @@ public struct StackFrames: RandomAccessCollection, Hashable, Sendable {
 /// Two samples are equal when their timestamp, frames, thread state and flags are, whichever results
 /// they came from.
 public struct ProfilingSample: Hashable, Sendable {
+    /// Run state of the sampled (main) thread at the moment a sample was captured.
+    ///
+    /// Raw values mirror the Mach `TH_STATE_*` constants (and the C `emb_thread_run_state_t`).
+    public enum ThreadState: UInt8, Hashable, Sendable {
+        case running = 1
+        case stopped = 2
+        case waiting = 3
+        case uninterruptible = 4
+        case halted = 5
+        /// Not captured (`thread_info` failed), or a raw value this build does not recognize.
+        case unknown = 255
+    }
+
     /// Per-sample flags stored in the record header's `flags` byte.
     ///
     /// Raw values mirror the C `EMB_RECORD_FLAG_*` bits (see `PROFILING-THREAD-STATE.md`). This is
@@ -163,7 +162,7 @@ struct ProfilingResultBuilder {
             ProfilingSample(
                 timestamp: record.timestamp,
                 frames: StackFrames(storage: shared, range: record.range),
-                threadState: ThreadState(rawValue: record.threadState) ?? .unknown,
+                threadState: ProfilingSample.ThreadState(rawValue: record.threadState) ?? .unknown,
                 flags: ProfilingSample.Flags(rawValue: record.flags)
             )
         }

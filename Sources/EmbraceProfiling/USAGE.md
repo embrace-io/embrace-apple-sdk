@@ -268,8 +268,8 @@ public struct ProfilingResult: Equatable, Sendable {
 public struct ProfilingSample: Hashable, Sendable {
     public let timestamp: UInt64
     public let frames: StackFrames // RandomAccessCollection of UInt, zero-based
-    public let threadState: ThreadState
-    public let flags: Flags        // OptionSet: .idle, .swapped, .truncated
+    public let threadState: ThreadState   // nested enum ProfilingSample.ThreadState
+    public let flags: Flags        // nested OptionSet: .idle, .swapped, .truncated
 }
 ```
 
@@ -285,7 +285,7 @@ equal when their samples are.
   address as `address - 1` (the call site) and frame 0 as is.
 - A tick whose walk produces no frames writes no sample, so a sample always has at least one frame.
 - `threadState` is the main thread's run state read just before the suspend (`.running`, `.waiting`, …,
-  `.unknown` when `thread_info` failed). See [PROFILING-THREAD-STATE.md](../EmbraceProfilingSampler/PROFILING-THREAD-STATE.md).
+  `.unknown` when `thread_info` failed or the raw value is one this build does not recognize). See [PROFILING-THREAD-STATE.md](../EmbraceProfilingSampler/PROFILING-THREAD-STATE.md).
 - `flags` holds `.truncated` when the stack was deeper than `maxFramesPerSample` (the outermost frames are
   missing), and `.idle` or `.swapped` when `thread_info` reported the main thread idle or swapped out.
 

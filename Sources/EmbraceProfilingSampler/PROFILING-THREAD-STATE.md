@@ -64,8 +64,10 @@ forward-compatible), and the Swift side maps any unrecognized value to `.unknown
 On the Swift side this surfaces as `ProfilingSample.threadState`:
 
 ```swift
-public enum ThreadState: UInt8, Sendable {
-    case running = 1, stopped = 2, waiting = 3, uninterruptible = 4, halted = 5, unknown = 255
+extension ProfilingSample {
+    public enum ThreadState: UInt8, Hashable, Sendable {
+        case running = 1, stopped = 2, waiting = 3, uninterruptible = 4, halted = 5, unknown = 255
+    }
 }
 ```
 
