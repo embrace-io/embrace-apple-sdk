@@ -656,7 +656,9 @@ duplicate of samples already ingested), never a fault; if create's re-protect fa
 works.
 
 **Alternatives.** Other protection classes (A, C, D) exist and are unused because only B fits this
-file's lifetime.
+file's lifetime. A file that stays in class A (for example under a `NSFileProtectionComplete`
+default) would fault the sampler's writes once the device locks, so on a device the create checks
+the class it set and fails rather than run with it.
 
 **Status.** In effect. Source: [#652 body](https://github.com/embrace-io/embrace-apple-sdk/pull/652),
 [#652 r3593923414](https://github.com/embrace-io/embrace-apple-sdk/pull/652#discussion_r3593923414),

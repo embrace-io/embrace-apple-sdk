@@ -234,7 +234,10 @@ itself is a crash the next launch recovers from.
 - **iOS data protection:** on data-protection platforms the file is created with protection class B
   (`NSFileProtectionCompleteUnlessOpen`), so an open file keeps accepting writes while the device is
   locked (the SDK holds it open for the whole session). Without this, late samples would be lost when
-  the screen locks. This is not applied on macOS.
+  the screen locks. This is not applied on macOS. On a device the create fails, and removes the
+  file, if the class cannot be set (other than on a volume without data protection) or the file
+  reads back as class A (`NSFileProtectionComplete`), since a write into a class A mapping faults
+  once the device locks. On the simulator, setting the class stays best-effort.
 
 ## 9. Versioning & forward-compatibility
 

@@ -19,8 +19,11 @@
 // Data-protection Class B == NSFileProtectionCompleteUnlessOpen. It is the only class we use: it keeps
 // an already-open file writable while the device is locked, which is exactly this file's lifetime (we
 // hold it open for the whole session). The protection-class enum constants (PROTECTION_CLASS_*) are NOT
-// exported by the public SDK headers — only F_SETPROTECTIONCLASS is — so we use the documented integer
-// value directly. No other class is defined here because none is needed.
+// exported by the public SDK headers — only the F_SETPROTECTIONCLASS / F_GETPROTECTIONCLASS commands
+// are — so we use the documented integer values directly. Class A (NSFileProtectionComplete) is
+// defined only to detect a file that ended up in it: its keys are evicted while the device is locked,
+// so a store into the mapping would fault.
+#define EMB_PROTECTION_CLASS_A 1
 #define EMB_PROTECTION_CLASS_B 2
 
 struct emb_profile_store {
@@ -84,17 +87,38 @@ emb_profile_store_t *emb_profile_store_create(const char *path,
     int fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
     if (fd < 0) { *errno_out = errno; return NULL; }
 
-#if !TARGET_OS_OSX
-    // Class B = NSFileProtectionCompleteUnlessOpen: an open file keeps accepting writes while the
-    // device is locked (we hold it open for the whole session). Best-effort, non-fatal. Applied on
-    // every data-protection platform (iOS/iPadOS/tvOS/visionOS); excluded only on macOS, where
-    // F_SETPROTECTIONCLASS is meaningless and the host C-layer tests run.
-    (void)fcntl(fd, F_SETPROTECTIONCLASS, EMB_PROTECTION_CLASS_B);
-#endif
-
     // Every failure after a successful open removes the file it created: it holds no samples, and a
     // partly built one would be left behind invisible to the recovery API (peek reports NOT_OURS) or,
     // on a late failure, listed as recoverable.
+
+#if !TARGET_OS_OSX
+    // Class B = NSFileProtectionCompleteUnlessOpen: an open file keeps accepting writes while the
+    // device is locked (we hold it open for the whole session). Applied on every data-protection
+    // platform (iOS/iPadOS/tvOS/visionOS); excluded on macOS, where F_SETPROTECTIONCLASS is
+    // meaningless and the host C-layer tests run.
+    //
+    // A file left in class A (a directory or an app entitlement defaulting to
+    // NSFileProtectionComplete) would fault the sampler's next store into the mapping once the device
+    // locks, so on a device the class is checked: ENOTSUP / EINVAL mean the volume has no data
+    // protection (nothing can lock, so nothing to set); any other failure, or a read-back of class A,
+    // fails the create. The read-back is trusted only when it answers: a successful set already put
+    // the file in class B. The simulator runs on the host's filesystem and never locks, so there the
+    // set stays best-effort.
+    if (fcntl(fd, F_SETPROTECTIONCLASS, EMB_PROTECTION_CLASS_B) != 0) {
+#if !TARGET_OS_SIMULATOR
+        if (errno != ENOTSUP && errno != EINVAL) { *errno_out = errno; close(fd); unlink(path); return NULL; }
+#endif
+    } else {
+#if !TARGET_OS_SIMULATOR
+        if (fcntl(fd, F_GETPROTECTIONCLASS) == EMB_PROTECTION_CLASS_A) {
+            *errno_out = 0;  // not an errno failure
+            close(fd);
+            unlink(path);
+            return NULL;
+        }
+#endif
+    }
+#endif
     if (ftruncate(fd, file_size) != 0) { *errno_out = errno; close(fd); unlink(path); return NULL; }
 
     // --- reserve address space, then place the double-mapped data + guard + footer ---
