@@ -548,8 +548,10 @@ is itself async-safe).
 **ARM64 ordering.** In `emb_ring_buffer_write`, a `seq_cst` fence sits between the `oldest_pos`
 release-store (eviction) and the data copy. Without it, ARM64's weak ordering could make the new data
 visible before the advanced `oldest_pos`, and a reader checking `oldest_pos` could see a stale
-position over overwritten data. The seqlock (`seq` odd means "being written") is advisory
-defense-in-depth; primary read correctness comes from the `oldest_pos` protocol and the fence.
+position over overwritten data. On the read side, an acquire fence precedes each re-check of
+`oldest_pos`, so the plain header reads and the copy before it cannot be performed after the
+re-check. The seqlock (`seq` odd means "being written") is advisory defense-in-depth; primary read
+correctness comes from the `oldest_pos` protocol and the fences.
 
 ---
 

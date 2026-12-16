@@ -346,9 +346,12 @@ emb_ring_write_status_t emb_ring_buffer_write(emb_ring_buffer_t *buf,
     size_t offset = write_pos % buf->capacity;
     emb_ring_write_header_t *header = (emb_ring_write_header_t *)(buf->data + offset);
 
-    // Set seq to odd (writing). Release ordering ensures this store is visible
-    // to readers before any subsequent data writes, which is necessary for
-    // correct seqlock protocol on weakly-ordered architectures (ARM64).
+    // Set seq to odd (writing). A release store orders the writer's EARLIER
+    // stores before it; it does NOT stop the frame and header writes that follow
+    // from becoming visible first, so a reader can see new data under an even
+    // seq. That is why the seqlock is advisory only: read correctness rests on
+    // oldest_pos (the eviction above, published before the data by the seq_cst
+    // fence) and on the reader re-checking oldest_pos after an acquire fence.
     atomic_store_explicit(&header->seq, (uint32_t)(buf->control->next_seq | 1), memory_order_release);
 
     // Copy frame data into the buffer.
@@ -458,6 +461,9 @@ emb_ring_read_result_t emb_ring_buffer_read_range(emb_ring_buffer_t *buf,
     //    our scan_pos. The seq_cst fence in the write path guarantees that
     //    if we observe oldest_pos unchanged, the data at our position has
     //    not been overwritten. If oldest_pos has advanced, we skip forward.
+    //    Each re-check is preceded by an acquire fence, which keeps the plain
+    //    reads before it (headers, the phase-2 copy) from being performed
+    //    after the re-check load.
     //
     // 3. ADVISORY (seqlock seq field): The odd-seq check (hdr.seq & 1)
     //    provides defense-in-depth torn-read detection, but the read path
@@ -496,7 +502,11 @@ emb_ring_read_result_t emb_ring_buffer_read_range(emb_ring_buffer_t *buf,
 
         // Re-check oldest_pos after reading. The seq_cst fence in the writer
         // guarantees that if oldest_pos hasn't advanced past us, the data at
-        // our position has not been overwritten.
+        // our position has not been overwritten. The acquire fence keeps the
+        // plain header reads above from being satisfied after this load (an
+        // acquire load orders only what follows it; ARM64 could otherwise read
+        // the header late, after a wrapping write, and still pass the check).
+        atomic_thread_fence(memory_order_acquire);
         current_oldest = atomic_load_explicit(&buf->control->oldest_pos, memory_order_acquire);
         if (current_oldest > scan_pos) {
             scan_pos = current_oldest;
@@ -542,6 +552,8 @@ emb_ring_read_result_t emb_ring_buffer_read_range(emb_ring_buffer_t *buf,
 
         emb_ring_record_header_t hdr = read_live_header(buf, scan_pos);
 
+        // Same seqlock-reader ordering as above: header reads before the re-check.
+        atomic_thread_fence(memory_order_acquire);
         current_oldest = atomic_load_explicit(&buf->control->oldest_pos, memory_order_acquire);
         if (current_oldest > scan_pos) {
             // Record evicted. Restart from new oldest position.
@@ -600,6 +612,10 @@ emb_ring_read_result_t emb_ring_buffer_read_range(emb_ring_buffer_t *buf,
     // checks.
     // ========================================================================
 
+    // The acquire fence orders the memcpy's reads before this load, so a copy
+    // that raced a wrapping write cannot pass the check below (seqlock-reader
+    // pattern: data reads, acquire fence, then the sequence re-check).
+    atomic_thread_fence(memory_order_acquire);
     uint64_t post_oldest = atomic_load_explicit(&buf->control->oldest_pos, memory_order_acquire);
 
     // Fast path: no eviction reached our copy range, so all records intact.
