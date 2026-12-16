@@ -14,17 +14,13 @@
 /// concurrency guarantees.
 ///
 /// CAPACITY GUIDANCE:
-/// The buffer is designed for records much smaller than the total capacity.
-/// Individual records (header + frames) should be less than 25% of the
-/// buffer size to guarantee safe reads with a write interval down to 1ms.
-/// Concurrent reads may see torn data if a record size approaches the
-/// buffer capacity and/or frequency is too high, because the writer could
-/// overwrite the record mid-read.
+/// The buffer is designed for records much smaller than the total capacity, so
+/// that one eviction does not wipe out most of the history. Read safety does not
+/// depend on record size or write cadence: read_range's three-phase read (scan,
+/// copy, re-check oldest_pos) drops any prefix the writer evicted mid-copy.
 ///
 /// DESIGN ASSUMPTIONS:
 /// - There will only ever be one writer, and multiple concurrent readers.
-/// - The writer will not write often enough to cause more than one torn read for any given reader.
-///   Officially, the minimum is 1ms between writes, even though it could likely handle tighter cadence.
 
 #ifndef emb_ring_buffer_h
 #define emb_ring_buffer_h
@@ -87,8 +83,10 @@ typedef struct {
 } emb_ring_buffer_t;
 
 /// Hard upper limit on stack frames per sample. Defined here (not in emb_sampler.h)
-/// because the ring write path validates `frame_count` against it; emb_sampler.h
-/// includes this header and consumes the value from here.
+/// because the ring and the recovery walk share it: the sampler clamps max_frames
+/// to it, and recovery rejects records above it. The ring write itself only
+/// rejects counts above UINT16_MAX. emb_sampler.h includes this header and
+/// consumes the value from here.
 #define EMB_MAX_STACK_FRAMES 1024
 
 /// Main-thread run state captured per sample (see PROFILING-THREAD-STATE.md). Values mirror
@@ -130,7 +128,9 @@ enum {
 /// and callers should ignore it.
 typedef struct {
     uint32_t seq;           // Internal seqlock value (ignore).
-    uint16_t frame_count;   // Number of frames following this header (1..EMB_MAX_STACK_FRAMES).
+    uint16_t frame_count;   // Number of frames following this header. The ring accepts 0..UINT16_MAX;
+                            // the sampler writes 1..EMB_MAX_STACK_FRAMES, which recovery requires
+                            // (it treats 0 as an unwritten slot).
     uint8_t  thread_state;  // emb_thread_run_state_t at capture time.
     uint8_t  flags;         // EMB_RECORD_FLAG_* bits (our packed layout).
     uint64_t timestamp_ns;  // Monotonic timestamp (nanoseconds).
@@ -164,6 +164,9 @@ typedef struct {
 ///
 /// This function is NOT async-safe.
 ///
+/// The capacity is not capped here; sanity-checking it is the caller's job
+/// (ProfilingConfiguration.isValid does this for the Swift layer).
+///
 /// @param capacity_bytes Minimum usable capacity; rounded up to a page boundary.
 /// @param kr_out  On failure, receives the kern_return_t that caused the error. May be NULL.
 /// @return A newly allocated buffer, or NULL on failure.
@@ -191,6 +194,10 @@ emb_ring_buffer_t *emb_ring_buffer_attach(uint8_t *data, size_t capacity, emb_ri
 /// Destroy a ring buffer and release all VM and heap resources.
 ///
 /// This function is NOT async-safe.
+///
+/// The caller must guarantee that no writer or reader is using the buffer:
+/// destroy does not synchronize with them. ProfilingEngine destroys a buffer
+/// only under its gate, after checking that the sampler is inactive.
 ///
 /// Safe to call with NULL.
 void emb_ring_buffer_destroy(emb_ring_buffer_t *buf);

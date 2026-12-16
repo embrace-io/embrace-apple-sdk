@@ -11,9 +11,8 @@
 /// dirty `MAP_SHARED` pages to the file, so samples survive abrupt process death and
 /// can be recovered on the next launch.
 ///
-/// See `PROFILING-DISK-FORMAT.md` for the on-disk format. Recovery (reading a
-/// previous session's file) lives in this unit too (added in a later step); creation
-/// and the live write path are here.
+/// See `PROFILING-DISK-FORMAT.md` for the on-disk format. This unit holds creation,
+/// the live write path, and recovery (reading a previous session's file).
 ///
 /// NONE of this is async-safe — create/destroy/recovery all run off the hot path.
 

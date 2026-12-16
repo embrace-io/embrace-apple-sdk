@@ -140,6 +140,7 @@ typedef struct {
                                                   // Must be > 0 and <= sampling_interval_ms.
     uint32_t max_frames;                          // Maximum frames per sample. Must be > 0.
     uint32_t min_frames;                          // Minimum frames before fallback to alternate stack walk (0 = no fallback).
+                                                  // 3 is the useful floor: fewer is at most the PC plus one bad frame.
     emb_fallback_stack_walker_fn fallback_walker; // Fallback stack walker (NULL = no fallback).
     bool start_paused;                            // If true, sampler comes up in RUNNING state but skips
                                                   // samples until emb_sampler_resume() is called. The worker
@@ -210,14 +211,14 @@ void emb_sampler_stop(void);
 /// This bounds main-thread suspension frequency to the configured rate even
 /// under rapid pause/resume cycles.
 ///
-/// Returns true if the request was applied (sampler was in RUNNING state).
-/// Returns false otherwise (no-op).
+/// Returns true if the request was applied (sampler was in STARTING or RUNNING
+/// state, so a synchronous start-then-pause works). Returns false otherwise (no-op).
 bool emb_sampler_pause(void);
 
 /// Resume sampling after a pause.
 ///
-/// Returns true if the request was applied (sampler was in RUNNING state).
-/// Returns false otherwise (no-op).
+/// Returns true if the request was applied (sampler was in STARTING or RUNNING
+/// state). Returns false otherwise (no-op).
 bool emb_sampler_resume(void);
 
 /// Returns true if the sampler is currently paused.

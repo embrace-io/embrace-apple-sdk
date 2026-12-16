@@ -2,11 +2,6 @@
 //  Copyright © 2026 Embrace Mobile, Inc. All rights reserved.
 //
 
-/// A single profiling sample containing a stack trace captured at a point in time.
-///
-/// Frame addresses are stored in a flat array shared across all samples in a
-/// ``ProfilingResult``. Use ``frameRange`` to index into that array, or use
-/// ``ProfilingResult/frames(for:)`` for convenient per-sample access.
 /// Run state of the sampled (main) thread at the moment a sample was captured.
 ///
 /// Raw values mirror the Mach `TH_STATE_*` constants (and the C
@@ -21,6 +16,11 @@ public enum ThreadState: UInt8, Sendable {
     case unknown = 255
 }
 
+/// A single profiling sample containing a stack trace captured at a point in time.
+///
+/// Frame addresses are stored in a flat array shared across all samples in a
+/// ``ProfilingResult``. Use ``frameRange`` to index into that array, or use
+/// ``ProfilingResult/frames(for:)`` for convenient per-sample access.
 public struct ProfilingSample: Equatable, Hashable, Sendable {
     /// `CLOCK_MONOTONIC_RAW` timestamp in nanoseconds when this sample was captured.
     public let timestamp: UInt64

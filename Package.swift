@@ -343,7 +343,8 @@ let package = Package(
             dependencies: [
                 "EmbraceProfilingSampler",
                 "EmbraceAtomicsShim"
-            ]
+            ],
+            exclude: ["ARCHITECTURE.md", "DECISIONS.md", "USAGE.md"]
         ),
         .testTarget(
             name: "EmbraceProfilingTests",

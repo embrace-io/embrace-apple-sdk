@@ -1,0 +1,574 @@
+# EmbraceProfiling — usage
+
+`EmbraceProfiling` is a sampling profiler for the **main thread**. A worker thread wakes on a fixed
+cadence, suspends the main thread for a few microseconds, walks its frame-pointer chain, resumes it, and
+appends the raw return addresses (plus the thread's run state) to a ring buffer. You start it, optionally
+pause it around the work you care about, and read the samples back by time range. In file-backed mode the
+ring buffer lives in a memory-mapped file, so the samples of a session that dies abruptly can be recovered
+on the next launch.
+
+This document is for an engineer calling the module's API. For how the pieces work and why they are built
+that way, see [ARCHITECTURE.md](ARCHITECTURE.md) and [DECISIONS.md](DECISIONS.md). The file format and the
+thread-state byte are specified in
+[PROFILING-DISK-FORMAT.md](../EmbraceProfilingSampler/PROFILING-DISK-FORMAT.md) and
+[PROFILING-THREAD-STATE.md](../EmbraceProfilingSampler/PROFILING-THREAD-STATE.md).
+
+The API is one singleton, `ProfilingEngine.shared`, plus value types for configuration and results. The
+engine produces **raw addresses only**: it does no symbolication and records no image list.
+
+## 1. Adding the dependency
+
+The module is two SPM targets in this package: `EmbraceProfiling` (Swift, the public API) and
+`EmbraceProfilingSampler` (C, the sampler, ring buffer and file store). `EmbraceProfiling` depends on the
+sampler and on `EmbraceAtomicsShim`; you only name `EmbraceProfiling`.
+
+```swift
+// Package.swift: a target inside this package
+.target(
+    name: "EmbraceCore",
+    dependencies: [
+        // …existing dependencies…
+        "EmbraceProfiling"
+    ]
+)
+```
+
+```swift
+import EmbraceProfiling
+```
+
+- Packaging (not a package product yet, so only targets in this package can depend on it; SPM-only;
+  nothing in `EmbraceCore` imports it yet): [ARCHITECTURE.md section 10](ARCHITECTURE.md#10-packaging).
+- On watchOS the module compiles and every call is a no-op (see [section 10](#10-watchos)). Samples are
+  64-bit only.
+
+## 2. Quick start (in-memory)
+
+```swift
+import EmbraceProfiling
+import Foundation
+
+func profileOnce() {
+    let engine = ProfilingEngine.shared
+
+    switch engine.start() {                      // default ProfilingConfiguration, in-memory buffer
+    case .started, .alreadyActive:
+        break
+    case let other:
+        print("profiling not started: \(other)")
+        return
+    }
+
+    // … the work you want to profile …
+
+    let end = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
+    engine.stop()                                // non-blocking
+    // Poll `engine.isActive` until it is false before restarting (section 4).
+
+    if case let .success(result) = engine.retrieveSamples(from: 0, through: end) {
+        for sample in result.samples {
+            let addresses = result.frames(for: sample)   // top of stack first
+            print(sample.timestamp, sample.threadState, addresses.count)
+        }
+    }
+}
+```
+
+## 3. Configuration
+
+`ProfilingConfiguration` is an immutable value (`Equatable`, `Hashable`, `Sendable`). Every parameter has
+a default, so `ProfilingConfiguration()` is valid.
+
+| Property | Default | Valid range | Notes |
+|---|---|---|---|
+| `samplingIntervalMs` | 100 | `>= 10` | Target gap between samples. |
+| `minSamplingIntervalMs` | 10 | `> 0` and `< samplingIntervalMs / 2` (integer division) | Floor for the sleep when the worker is catching up after a slow tick. At a 10 ms interval the only valid values are 1 to 4. |
+| `maxFramesPerSample` | 500 | `1 ... 1024` | A deeper stack is cut at this depth and the record is flagged truncated (the flag is not exposed in Swift). |
+| `minFramesPerSample` | 3 | `<= maxFramesPerSample` | **Has no effect today.** It is the threshold for a fallback stack walker, and `ProfilingEngine` does not configure one. |
+| `bufferCapacityBytes` | 1 MiB | `> 131_072` and `<= 10_485_760` | Rounded up to a page. `131_072` itself is rejected. Also the size of the session file in file-backed mode. |
+| `startPaused` | `false` | | The worker comes up alive but does not sample until `resume()`. |
+
+An invalid configuration makes `start` return `.invalidConfiguration` before anything else happens. It is
+never retried into success.
+
+**Sizing the buffer.** Each record is a 16-byte header plus 8 bytes per frame, and the ring overwrites its
+oldest records when full. At the default 100 ms cadence and 1 MiB, a typical 40-frame stack (336 bytes)
+holds about 3,100 samples, around five minutes. A worst-case 500-frame stack (4,016 bytes) holds about 260
+samples, around 26 seconds. The engine also keeps a read buffer the same size as the ring, in both modes. Only
+`retrieveSamples` writes to it, so resident memory is about `bufferCapacityBytes` until the first retrieve
+and up to twice that afterwards.
+
+**Cost.** Each tick suspends the main thread for the duration of one stack walk (microseconds). A smaller
+interval raises that cost and the sample rate proportionally; 10 ms is the floor. While paused the worker
+still wakes on the same cadence, it just skips the suspend, walk and write.
+
+## 4. In-memory lifecycle
+
+```swift
+@discardableResult
+func start(configuration: ProfilingConfiguration = ProfilingConfiguration(),
+           directory: URL? = nil,
+           sessionId: [UInt8]? = nil) -> ProfilingEngine.StartResult
+
+func stop()                    // non-blocking, idempotent
+var isActive: Bool             // STARTING, RUNNING or STOPPING
+var isCapturing: Bool          // RUNNING and not paused
+var isPaused: Bool
+var isFaulted: Bool
+var faultReason: String?
+```
+
+`start` checks the configuration, then the fault state, then takes an internal gate (a CAS flag it spins
+on for at most 10 ms). With `directory == nil` it does no filesystem I/O.
+
+### `StartResult`
+
+| Result | Meaning | What to do |
+|---|---|---|
+| `.started` | A fresh session began. The worker reaches `RUNNING` asynchronously, so `isCapturing` can be `false` for a moment; `pause()` and `resume()` already work. | Nothing. |
+| `.alreadyActive` | The sampler is active with the same configuration and buffer. `directory` and `sessionId` were **ignored**. Also returned if you call `start` while a previous session is still `STOPPING`. | Treat as success if you did not stop first. If you did, poll `isActive` until `false` and call `start` again. |
+| `.operationInProgress` | Another thread holds the internal gate (a concurrent `start`, `retrieveSamples`, `flush`, `finalizeStorage` or `recoverableSessions`/`delete`) for more than 10 ms. | Retry shortly. |
+| `.bufferCreationFailed` | In-memory only: the ring buffer or the read buffer could not be allocated. | Treat as memory pressure; try a smaller `bufferCapacityBytes` later, not in a loop. |
+| `.invalidConfiguration` | Fails the rules in section 3. | Fix the configuration. |
+| `.samplerStartFailed` | The C sampler refused: thread creation failed, or the main thread's Mach port is not known (section 8). | Log it. Do not loop. |
+| `.samplerBusy` | The previous session is still being stopped and reaped, or an in-memory restart could not reset the buffer because a reader was inside it. | Poll `isActive` until `false`, then retry once. |
+| `.configMismatch` | The sampler is running with a different configuration. | `stop()`, wait until `!isActive`, start again. |
+| `.faulted(reason:)` | The sampler is permanently faulted (section 9). | Stop trying for this process. |
+| `.storageSetupFailed(reason:)` | File-backed only: mkdir failed, `sessionId` was not 16 bytes, the store could not be created (the reason carries `errno`), or the read buffer could not be allocated. The engine is left with **no backing**. | Fix the cause (disk full, bad path) before retrying. Do not loop. |
+| `.notSupported` | watchOS. | Nothing to do. |
+
+### Stopping and restarting
+
+`stop()` only asks the worker to exit. The worker exits within one sampling interval, and the sampler is
+reaped when something polls `isActive` (or calls `start`). `isCapturing` goes `false` as soon as stopping
+begins, which is **not** the same as the worker being gone: it may still write to the buffer until
+`isActive` returns `false`.
+
+```swift
+func waitUntilInactive(timeout: TimeInterval = 2) -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while ProfilingEngine.shared.isActive {
+        if Date() >= deadline { return false }
+        Thread.sleep(forTimeInterval: 0.001)        // call off the main thread
+    }
+    return true
+}
+```
+
+Samples stay readable after `stop()`. They are discarded by the **next successful `start`**: a same-capacity
+in-memory restart resets the existing buffer, a different capacity allocates a new one, and a file-backed
+start always creates a new file. A `start` that fails after tearing the old backing down (for example a
+file-backed `.storageSetupFailed`) has already discarded the earlier in-memory samples. Retrieve what you
+need before you start again.
+
+## 5. Pause and resume (event-driven capture)
+
+```swift
+@discardableResult func pause() -> Bool
+@discardableResult func resume() -> Bool
+var isPaused: Bool
+```
+
+Use these when sampling is driven by events, such as the lifetime of a span, instead of running for the
+whole session. Start the engine once with `startPaused: true`, then bracket the work:
+
+```swift
+let config = ProfilingConfiguration(startPaused: true)
+ProfilingEngine.shared.start(configuration: config)
+
+ProfilingEngine.shared.resume()    // work begins
+// …
+ProfilingEngine.shared.pause()     // work ends
+```
+
+- `pause()` and `resume()` are a single relaxed atomic store each. They take no gate, so they are safe on
+  any thread, including main, at high frequency.
+- They return `true` if the engine is `STARTING` or `RUNNING` (the flag was set, and setting it again is
+  idempotent) and `false` otherwise (never started, stopping, faulted). A `false` means the call did
+  nothing.
+- The worker reads the flag at the top of each tick, so a change takes effect within one sampling
+  interval. A span shorter than the interval can see zero samples, whether the engine is paused or not.
+- The flag resets to `startPaused` on every `start`. Prefer `startPaused` to `start(); pause()`: with the
+  latter the worker can take its first sample before the pause lands, and a `pause()` from another thread
+  that races `start` can be overwritten by `start`'s own initialization of the flag.
+- `isPaused` reports `false` unless the engine is `STARTING` or `RUNNING`, so a stale flag is never visible.
+- Pausing does not discard anything. Samples already captured stay readable; there is simply a time gap.
+- The worker keeps its cadence while paused, and a toggle is not a wake-up, so however fast you toggle,
+  the interval stays a cap on how often the main thread is suspended. Why it is a flag and not a state:
+  [ARCHITECTURE.md section 7.2](ARCHITECTURE.md#72-pause-and-resume).
+
+**Pause and resume are a toggle, not a counter.** Two overlapping spans will pause the engine when the
+first one ends. Counting is the caller's job, and the count must live independently of the engine because
+`pause()`/`resume()` do nothing while the engine is not running:
+
+```swift
+final class ProfilingDemand {
+    private let lock = NSLock()
+    private var depth = 0
+
+    func begin() { lock.lock(); depth += 1; apply(); lock.unlock() }
+    func end()   { lock.lock(); depth = max(0, depth - 1); apply(); lock.unlock() }
+
+    /// Call again right after a successful `start`, so work already in flight is sampled.
+    func apply() {
+        if depth > 0 { ProfilingEngine.shared.resume() } else { ProfilingEngine.shared.pause() }
+    }
+}
+```
+
+(`begin`/`end` hold the lock while calling `apply()`; the engine calls take no locks of yours.)
+
+## 6. Reading samples
+
+```swift
+func retrieveSamples(from startTime: UInt64, through endTime: UInt64) -> ProfilingEngine.RetrieveResult
+```
+
+| Result | Meaning | What to do |
+|---|---|---|
+| `.success(ProfilingResult)` | The samples whose timestamp is in `[startTime, endTime]` (**both ends inclusive**), oldest first. Empty if none match, or if `startTime > endTime`. | Use it. |
+| `.notStarted` | The engine has no buffer: never started, or its backing was torn down. | Nothing to read. |
+| `.busy` | The internal gate was held for more than 10 ms. | Retry shortly. |
+| `.faulted(reason:)` | The sampler faulted. **Returned even for samples captured before the fault.** | See section 9. |
+| `.notSupported` | watchOS. | |
+
+Retrieval is a **non-destructive copy**. You can call it repeatedly, while running, paused or stopped, and
+the same samples come back until the ring overwrites them. It is not per-session filtering: it returns
+whatever is in the buffer for the range you ask. Do not call it from a hot path; it takes the gate and
+allocates in proportion to the result.
+
+### `ProfilingResult`
+
+```swift
+public struct ProfilingResult {
+    public let samples: [ProfilingSample]
+    public let frames: [UInt]
+    public func frames(for sample: ProfilingSample) -> ArraySlice<UInt>
+}
+public struct ProfilingSample {
+    public let timestamp: UInt64
+    public let frameRange: Range<Int>
+    public let threadState: ThreadState
+}
+```
+
+`frames` is one flat array shared by every sample. `frames(for:)` slices it with the sample's
+`frameRange`.
+
+- **The slice keeps the parent array's indices.** `result.frames(for: sample)[0]` is wrong for every
+  sample except the first. Iterate it, use `.first`, or copy it with `Array(...)`.
+- `frameRange` values are meaningful only against the same `ProfilingResult`'s `frames`.
+- Frame 0 is the program counter of the main thread at the instant it was suspended; the rest are return
+  addresses from the top of the stack down. Return-address pointer authentication bits are stripped.
+- Addresses are **raw, runtime (ASLR-slid) addresses**. The result has no image list and no symbols. To
+  symbolicate, capture the process's loaded images (UUID, load address) yourself and look up each return
+  address as `address - 1` (the call site) and frame 0 as is.
+- A tick whose walk produces no frames writes no sample, so a sample always has at least one frame.
+- `threadState` is the main thread's run state read just before the suspend (`.running`, `.waiting`, …,
+  `.unknown` when `thread_info` failed). See [PROFILING-THREAD-STATE.md](../EmbraceProfilingSampler/PROFILING-THREAD-STATE.md).
+  The idle, swapped and truncated flags are stored but not exposed.
+
+### Timestamps and other clocks
+
+`ProfilingSample.timestamp` is `clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)` in nanoseconds, read while the
+main thread is suspended, so it is accurate to the walk. `retrieveSamples` takes the same clock. The SDK's
+other main-thread sampling already uses it: `EmbraceBacktrace.timestamp` and the hang service's
+`StallTriggeredSampler` both read `CLOCK_MONOTONIC_RAW`, so their timestamps compare directly with a
+profiling sample's.
+
+Do **not** compare it with `Date`, `CACurrentMediaTime()`, `ProcessInfo.systemUptime`,
+`DispatchTime.now()` or `mach_absolute_time()` (`CLOCK_UPTIME_RAW`): they are different clocks with
+different origins, some of which do not advance while the device sleeps.
+
+To turn a `Date` (a span's start or end, a session's start) into a range, pair a `Date` with a monotonic
+reading once, close to when you use it:
+
+```swift
+struct ClockAnchor {
+    let wall = Date()
+    let mono = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
+
+    func monotonic(for date: Date) -> UInt64 {
+        let delta = Int64((date.timeIntervalSince(wall) * 1_000_000_000).rounded())
+        return delta >= 0 ? mono &+ UInt64(delta) : mono &- min(mono, UInt64(-delta))
+    }
+}
+
+let anchor = ClockAnchor()
+let range = anchor.monotonic(for: spanStart)...anchor.monotonic(for: spanEnd)
+_ = ProfilingEngine.shared.retrieveSamples(from: range.lowerBound, through: range.upperBound)
+```
+
+The error is however much the wall clock moved relative to the monotonic clock since the anchor (NTP, a
+user setting the time, sleep). Where you can, record `clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)` at the
+moment of the event itself instead of converting from a `Date`.
+
+## 7. File-backed mode and recovery
+
+File-backed mode persists the ring buffer so that a crash, `SIGKILL`, watchdog termination or Jetsam kill
+does not lose the session's samples. The kernel owns the dirty pages of the `MAP_SHARED` mapping and writes
+them back however the process dies; there is no I/O on the sampling path.
+
+### 7.1 Starting
+
+```swift
+let id = UUID()
+let sessionId = withUnsafeBytes(of: id.uuid) { Array($0) }   // [UInt8], 16 bytes
+
+DispatchQueue.global(qos: .utility).async {                  // never on the main thread
+    let result = ProfilingEngine.shared.start(
+        configuration: ProfilingConfiguration(startPaused: true),
+        directory: profilingDirectory,                       // a URL you own
+        sessionId: sessionId)
+    // handle `result` as in section 4
+}
+```
+
+- **`directory`** is created, with intermediate directories, if it does not exist. The module applies no
+  path policy of its own. The session file is `<sessionId as 32 lowercase hex digits>.embprof`, created
+  with mode `0600` and, on data-protection platforms, protection class B
+  (`NSFileProtectionCompleteUnlessOpen`) so an open file keeps accepting writes while the device is locked.
+  Its size is the page-aligned capacity plus two pages.
+- **`sessionId`** must be exactly 16 bytes or `start` returns `.storageSetupFailed`. It is opaque to the
+  module. It must be **unique per session**: the file is created with `O_TRUNC`, so reusing an id destroys
+  the earlier file's contents. If you pass `nil` a random id is used, which you are never told, so always
+  pass one. It is ignored in in-memory mode.
+- **`start` does blocking filesystem work on the calling thread** (`createDirectory`, `open`, `ftruncate`,
+  `mmap`, `mprotect`) and never hops to another queue. Call it off the main thread.
+- A `start` on an already-active engine returns `.alreadyActive` and ignores `directory` and `sessionId`.
+- The active session's file is never listed by `recoverableSessions(in:)` and never deleted by `delete(_:)`.
+
+### 7.2 Flushing
+
+```swift
+func flush()
+```
+
+Call it on `willResignActive` / `didEnterBackground` and `willTerminate`. It issues `msync(MS_ASYNC)`
+over the data and footer: it is cheap, does not block, and is a no-op in in-memory mode.
+
+It is **not** needed to survive process death; the kernel already owns the pages. What it narrows is the
+window for the cases the kernel cannot cover, such as device power loss or a kernel panic while the app is
+suspended. `MS_ASYNC` only schedules write-back, so it is a best-effort reduction of that window, not a
+durability guarantee. It returns nothing and
+skips silently if the gate is contended.
+
+### 7.3 Clean stop and `finalizeStorage()`
+
+`finalizeStorage()` writes the "finalized" tombstone (format version 0) into the session file, which makes
+recovery report nothing for it. It **discards the on-disk samples**: the whole file is marked "disregard".
+So it is the last step, and it has two preconditions, both yours to satisfy:
+
+```swift
+func stopCleanly(from start: UInt64, through end: UInt64) -> ProfilingResult? {
+    let engine = ProfilingEngine.shared
+    engine.stop()
+    guard waitUntilInactive() else { return nil }            // 1. worker exited; no more writes
+    guard !engine.isFaulted else { return nil }              //    never finalize a faulted session (section 9)
+    guard case let .success(result) = engine.retrieveSamples(from: start, through: end)
+    else { return nil }                                      // 2. take the live copy first
+    // persist or forward `result` here, then:
+    engine.finalizeStorage()                                 // 3. tombstone
+    return result
+}
+```
+
+- **Retrieve first.** Finalizing deletes the only on-disk copy, and recovery will not return it. (After
+  `finalizeStorage()` the in-memory mapping is still readable until the next `start`, but do not rely on it.)
+- **Wait until `!isActive` first.** While the worker is alive `finalizeStorage()` is a silent **no-op**, by
+  design, so a premature call leaves the session recoverable instead of losing samples that were never
+  reported. It returns nothing, so you cannot tell that it did nothing; check `isActive` yourself.
+- It also returns without doing anything if the gate is contended.
+- If you never finalize, that session is listed as `.recoverable` at the next launch and `recover(_:)`
+  returns the samples you already took live. That is a harmless duplicate, and you can `delete(_:)` it.
+- **Finalize before starting the next file-backed session.** `start` tears the previous store down
+  without a tombstone, so the old file would otherwise be reported as recoverable next launch, duplicates
+  and all.
+- It is a no-op in in-memory mode.
+
+### 7.4 Recovering at the next launch
+
+```swift
+func recoverableSessions(in directory: URL) -> [RecoverableSession]
+func recover(_ session: RecoverableSession) -> SessionRecoveryResult
+@discardableResult func delete(_ session: RecoverableSession) -> Bool
+```
+
+Run the whole job on a background queue.
+
+**`recoverableSessions(in:)`** reads file metadata and the 16-byte identity of each `*.embprof` file; it does
+not load samples. It returns handles sorted oldest first by `lastModified`, and returns `[]` if the
+directory does not exist. It skips the active session's file. It also **silently skips** files that are not
+`.embprof`, files that are not ours, and files it could not read this launch (for example still locked by
+data protection early after boot). Those stay on disk and are looked at again next launch; there is no API
+that lists or deletes them. If the gate cannot be acquired it returns `[]`, which looks the same as "nothing
+there": call it again later in that case.
+
+A `RecoverableSession` carries `sessionId` (the file name stem, lowercase hex), `lastModified`, `byteSize`
+and `status`. Its file URL is internal, so you act on it only through `recover(_:)` and `delete(_:)`.
+
+| `status` | Meaning |
+|---|---|
+| `.recoverable` | Format version is not 0: has, or may have, samples. It can still fail to parse. |
+| `.finalized` | Version 0: `finalizeStorage()` ran. Nothing to recover; safe to delete. (The format also uses version 0 for a file mid-mutation, but the engine never mutates a file in place; an interrupted create is skipped, not listed.) |
+
+**`recover(_:)`** is read-only: it never writes, tombstones or deletes. It is synchronous and maps the
+file, so call it off the main thread.
+
+| `SessionRecoveryResult` | Meaning | Action |
+|---|---|---|
+| `.recovered(ProfilingResult)` | Samples parsed, oldest first. May be empty. | Hand them off, then `delete`. |
+| `.finalized` | Cleanly finalized. | `delete`. |
+| `.unreadable(.notOurs)` | Magic mismatch. | `delete`. |
+| `.unreadable(.corrupt)` | Ours, failed validation. | `delete`. |
+| `.unreadable(.unsupportedVersion)` | Written by a newer build. | Keep it for a build that can read it, subject to your retention. |
+| `.unreadable(.ioError(errno:))` | A syscall failed; often transient. | Leave it and retry next launch. |
+| `.notSupported` | watchOS. | |
+
+A torn or zeroed tail stops the walk at that record. Everything before it is returned as `.recovered`, and
+**nothing tells you the tail was dropped**. A session that crashed mid-write looks like a complete one.
+
+```swift
+func recoverPreviousSessions(in directory: URL) {
+    let engine = ProfilingEngine.shared
+    for handle in engine.recoverableSessions(in: directory) {   // oldest first
+        switch engine.recover(handle) {                         // one handle at a time
+        case .recovered(let result):
+            if persist(result, forSession: handle.sessionId) {  // your code
+                engine.delete(handle)
+            }
+        case .finalized:
+            engine.delete(handle)
+        case .unreadable(let failure):
+            switch failure {
+            case .notOurs, .corrupt:            engine.delete(handle)
+            case .unsupportedVersion, .ioError: break           // keep, and let retention decide
+            }
+        case .notSupported:
+            break
+        }
+    }
+}
+```
+
+**Process one handle at a time.** A `.recovered` result holds the whole session in memory (on the order
+of the file size: up to about 10 MB of frames plus the sample array). Recover, hand off, release, and
+only then take the next.
+
+**Retention is the host's job.** The module never deletes anything. At minimum you need:
+
+- delete a handle once its samples are safely handed off, or it is `.finalized`, `.notOurs` or `.corrupt`;
+- an age or count limit for what you keep on purpose (`.unsupportedVersion`, repeated `.ioError`);
+- a sweep of the directory by file age for what the API hides (unknown and unreadable files), taking care
+  not to remove the active session's file.
+
+**Recovered data is raw and relative to a dead process.**
+
+- Timestamps are the previous process's `CLOCK_MONOTONIC_RAW`. The Swift API exposes no wall-clock anchor
+  for them: `lastModified` is the file's modification time, which is only approximately the time of the last
+  sample. The file's descriptor does record `created_wall_ns` and `created_uptime_ns`, but they are not
+  surfaced. If you need to place recovered samples on a wall clock, record your own anchor for each session
+  when you start it.
+- Addresses carry the previous process's ASLR slide. The v1 file stores no image table, so symbolicating
+  recovered samples needs the previous process's image list, which you must have saved yourself.
+
+## 8. Threading
+
+`ProfilingEngine` is a final class marked `@unchecked Sendable`. Every method may be called from any
+thread.
+
+| Call | Blocking | Notes |
+|---|---|---|
+| `start` | Spins up to 10 ms on the gate. File-backed: blocking filesystem I/O. | Off the main thread when file-backed. |
+| `stop`, `pause`, `resume` | None. A relaxed or CAS atomic. | Any thread, any rate. |
+| `isActive`, `isCapturing`, `isPaused`, `isFaulted`, `faultReason` | None. | `isActive` also joins and cleans up the worker thread once it has exited. |
+| `retrieveSamples` | Spins up to 10 ms; allocates in proportion to the result. | Not for hot paths. |
+| `flush`, `finalizeStorage` | Spins up to 10 ms; skip silently on contention. | |
+| `recoverableSessions`, `recover`, `delete` | Filesystem I/O (`recover` maps the file). | Off the main thread. `recoverableSessions` and `delete` take the gate and give up rather than guess. |
+
+The internal gate is a plain atomic flag, never a kernel-owned lock, so a contended call sleeps and times
+out instead of blocking behind a suspended main thread; that is why contended calls return
+`.operationInProgress` / `.busy` or do nothing. The reasoning is in
+[ARCHITECTURE.md section 8](ARCHITECTURE.md#8-concurrency-model).
+
+**The sampler only ever samples the main thread.** If the module was loaded from a background thread
+(such as `dlopen`), the first `start` must come from the main thread, or it returns `.samplerStartFailed`;
+that first call would then also do file I/O on the main thread if it is file-backed. An app that links the
+package normally loads it on the main thread and does not hit this
+([ARCHITECTURE.md section 4.3](ARCHITECTURE.md#43-emb_sampler--orchestration)).
+
+Do not call the engine from a signal handler or crash handler: none of it is async-signal-safe.
+
+## 9. FAULTED
+
+If the sampler hits a condition it cannot recover from, it enters a terminal `FAULTED` state for the rest
+of the process. What causes it, and why the worker is leaked on purpose, is in
+[ARCHITECTURE.md section 7](ARCHITECTURE.md#7-lifecycle-and-state-machine).
+
+What you see:
+
+| API | After a fault |
+|---|---|
+| `isFaulted` / `faultReason` | `true` / the reason string (static storage, valid for the process) |
+| `start` | `.faulted(reason:)` |
+| `retrieveSamples` | `.faulted(reason:)` for **every** range, including samples captured before the fault |
+| `isActive`, `isCapturing`, `isPaused` | `false` |
+| `stop`, `pause`, `resume` | no-ops; `pause`/`resume` return `false` |
+| `finalizeStorage` | **Writes the tombstone**, because `isActive` is `false` |
+
+What to do:
+
+1. Log `faultReason` once and stop calling the engine; do not retry `start`. The process cannot recover it.
+2. **Do not call `finalizeStorage()` on a faulted file-backed session.** `retrieveSamples` refuses to
+   read it, so finalizing would discard samples nobody has seen. Leave the file: recovery next launch
+   returns what the worker wrote before the fault.
+3. Keep the host SDK running; a profiler fault is not a reason to stop anything else.
+
+## 10. watchOS
+
+The module compiles on watchOS and the C sampler is excluded (`TARGET_OS_WATCH`), because the Mach thread
+APIs it relies on are unavailable. Every call is a harmless no-op:
+
+| API | watchOS |
+|---|---|
+| `start` / `retrieveSamples` / `recover` | `.notSupported` |
+| `recoverableSessions(in:)` | `[]` |
+| `delete(_:)` | `false` |
+| `pause()` / `resume()` | `false` |
+| `isActive`, `isCapturing`, `isPaused`, `isFaulted` | `false` |
+| `faultReason` | `nil` |
+| `stop`, `flush`, `finalizeStorage` | nothing |
+
+You do not need `#if os(watchOS)` around calls, but there is nothing to profile there.
+
+## 11. Pitfalls
+
+What to do, in one line each, with the section that explains it. The known issues behind the last few are
+tracked in [DECISIONS.md section 8](DECISIONS.md#8-open-issues-and-follow-ups).
+
+1. **`stop()` is not "stopped".** Wait for `isActive == false` before restarting, finalizing or assuming the
+   buffer is quiet; `isCapturing == false` is not enough, and `start` right after `stop` can return
+   `.alreadyActive`, `.samplerBusy` or `.started` depending on timing (section 4).
+2. **Retrieve before any successful `start`.** A restart discards the previous samples, and a failed
+   file-backed `start` has already torn down the old backing (section 4).
+3. **Finalize last, and only after retrieving.** `finalizeStorage()` discards the on-disk samples, is a
+   silent no-op while the worker is alive or the gate is contended, and must never be called on a faulted
+   engine. Finalize before starting the next file-backed session, or the old file is listed as recoverable;
+   forgetting it only costs a duplicate to `delete` (sections 7.3 and 9).
+4. **Pass a fresh `sessionId` every time and keep it.** Reusing one truncates the earlier file; `nil` gives
+   an id you are never told (section 7.1).
+5. **Keep disk work off the main thread:** a file-backed `start`, `recoverableSessions`, `recover` and
+   `delete` (sections 7.1 and 7.4).
+6. **`ArraySlice` indexing.** `frames(for:)[0]` is only valid for the first sample (section 6).
+7. **Use one clock.** Only `CLOCK_MONOTONIC_RAW` matches sample timestamps; converting from `Date` is
+   approximate (section 6).
+8. **Count pause/resume yourself,** apart from the engine's state, and treat a `false` return as "nothing
+   happened" (section 5).
+9. **Do not tune `minFramesPerSample`.** It has no effect until a fallback walker is wired in (section 3).
+10. **Treat recovery as lossy.** Timestamps and ASLR slides belong to a dead process; a partial recovery looks
+    complete; some files are hidden from the API, so keep your own directory sweep; `[]` from
+    `recoverableSessions` can mean a contended gate, so retry before concluding there is nothing. Process one
+    session at a time and release it (section 7.4).
+11. **Other main-thread suspenders.** The sampler suspends the main thread on every tick. Another sampler
+    doing the same (for example a hang sampler) doubles the suspensions; Mach suspend counts nest, so it is
+    safe, but not free.

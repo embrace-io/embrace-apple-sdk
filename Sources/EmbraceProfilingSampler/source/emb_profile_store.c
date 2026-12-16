@@ -204,7 +204,9 @@ void emb_profile_store_finalize(emb_profile_store_t *store)
 void emb_profile_store_flush(emb_profile_store_t *store)
 {
     if (store == NULL) { return; }
-    // Async flush of dirty pages to the file ahead of a possible background Jetsam kill. The lower data
+    // Async flush of dirty pages to the file. Process death (including Jetsam) does not need this, since
+    // the kernel writes MAP_SHARED pages back regardless; it narrows the power-loss / kernel-panic
+    // window while the app is suspended. The lower data
     // half covers the file data region (the upper half aliases the same file pages); the footer holds the
     // control block + metadata. MS_ASYNC: schedule writeback, don't block.
     //

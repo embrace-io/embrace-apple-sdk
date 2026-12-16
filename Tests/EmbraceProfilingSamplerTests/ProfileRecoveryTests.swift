@@ -170,9 +170,10 @@
         /// munmap) — exactly the state a SIGKILL leaves behind. Proven in-process: write into the
         /// MAP_SHARED mapping, then recover from a FRESH fd + mapping of the same file WITHOUT
         /// destroying the store first. MAP_SHARED pages are coherent through the unified buffer cache,
-        /// so the fresh mapping observes the un-flushed writes. (`killtest.c` separately proves the
-        /// kernel flushes these same pages to the vnode on a real cross-process SIGKILL; `fork()` is
-        /// unavailable in Swift, so that half lives in the C harness.)
+        /// so the fresh mapping observes the un-flushed writes. The other half, that the kernel
+        /// flushes these same pages to the file on a real cross-process SIGKILL, needs `fork()`,
+        /// which Swift does not offer. PR #652 reports host and on-device kill tests for it; there
+        /// is no automated test for it in this repository.
         func test_recover_readsUnflushedSharedWrites() {
             let path = tempPath()
             defer { try? FileManager.default.removeItem(atPath: path) }

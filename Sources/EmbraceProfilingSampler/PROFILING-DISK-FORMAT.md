@@ -20,7 +20,9 @@ When the process dies, the kernel still flushes those dirty pages to the file �
 recent samples **with no explicit I/O on the sampling hot path**.
 
 The one case this does *not* cover is hard device power loss or a kernel panic (dirty pages not yet
-written to flash are lost). That is out of scope for app-crash recovery.
+written to flash are lost). That is out of scope for app-crash recovery. `ProfilingEngine.flush()`
+(`msync(MS_ASYNC)`), which the host should call when the app resigns active or enters the background,
+narrows that window on a best-effort basis but does not close it.
 
 ## 2. File layout
 
@@ -101,8 +103,8 @@ typedef struct {
     uint64_t created_uptime_ns;    // CLOCK_MONOTONIC_RAW at creation
     uint64_t created_wall_ns;      // wall clock at creation (session correlation)
     uint8_t  session_id[16];       // opaque 128-bit id supplied by the caller
-    uint64_t image_table_offset;   // reserved; always 0 in v1 (§6)
-    uint64_t image_table_bytes;    // reserved; always 0 in v1 (§6)
+    uint64_t image_table_offset;   // reserved; always 0 in v1 (Appendix)
+    uint64_t image_table_bytes;    // reserved; always 0 in v1 (Appendix)
 } emb_profile_descriptor_t;
 
 // Live control block — the first footer page (read/write for the whole session).
@@ -150,7 +152,9 @@ marker. **`0` (`EMB_PROFILE_FORMAT_INVALID`) is reserved forever to mean "disreg
 is written in two situations:
 
 - **Transiently, while the file is mid-mutation** (during create, before the real version is
-  committed; and briefly during an in-place reset). The real version is committed *last*, so a crash
+  committed; and briefly during an in-place reset via `emb_profile_store_reset`, which the C API offers
+  but `ProfilingEngine` never calls: its file-backed start always creates a new file). The real version
+  is committed *last*, so a crash
   mid-mutation leaves `0` and the file is safely ignored rather than half-read.
 - **As the clean-shutdown tombstone.** When a session is stopped cleanly and its samples have already
   been drained live, `finalizeStorage()` writes `0`. Recovery then reports the file as *finalized*
@@ -197,7 +201,8 @@ remaining span (`write_pos − pos`, a subtraction that cannot underflow) rather
 avoids an integer-overflow edge case on a crafted file and keeps every read inside the double mapping.
 
 A cheap **peek** path (`emb_profile_peek`) reads only the 16-byte identity to classify a file as
-recoverable / finalized / not-ours without walking any records — this is what
+recoverable / finalized / not-ours, or indeterminate when it cannot be opened or read (for
+example while locked under data protection), without walking any records — this is what
 `ProfilingEngine.recoverableSessions(in:)` uses to enumerate a directory at launch.
 
 ## 7. Runtime hardening (not on disk, but part of the integrity story)

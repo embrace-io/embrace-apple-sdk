@@ -5,7 +5,7 @@
 /// Configuration for the profiling engine.
 ///
 /// All properties have sensible defaults. Pass a custom configuration to
-/// ``ProfilingEngine/start(configuration:)`` to override.
+/// ``ProfilingEngine/start(configuration:directory:sessionId:)`` to override.
 public struct ProfilingConfiguration: Equatable, Hashable, Sendable {
     /// Sampling interval in milliseconds.
     /// Recommend: 100ms
@@ -28,7 +28,12 @@ public struct ProfilingConfiguration: Equatable, Hashable, Sendable {
     /// walker is called while the thread is still suspended.
     /// Set to 0 to disable the fallback walker entirely.
     /// Must be ≤ maxFramesPerSample.
-    /// Recommend: 3
+    /// Recommend: 3. A walk of fewer than 3 frames is at most the PC plus one unreliable frame,
+    /// so it is never a useful stack.
+    ///
+    /// - Note: ``ProfilingEngine`` does not configure a fallback walker yet (it passes `nil` to the
+    ///   C sampler), so this value currently has no effect. The C hook exists for wiring a KSCrash
+    ///   unwinder later; see `DECISIONS.md`.
     public let minFramesPerSample: UInt32
 
     /// Ring buffer capacity in bytes (rounded up to a page boundary).

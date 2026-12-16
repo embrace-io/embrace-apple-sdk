@@ -257,6 +257,11 @@ static void *sampler_thread_func(void *arg) {
 
             size_t frame_count = 0;
             bool stack_truncated = false;
+            // The return value is ignored on purpose. It is false only for bad arguments or a
+            // thread_get_state failure, which happens on process teardown or a broken runtime.
+            // Neither is worth faulting the sampler over, and nothing can be logged inside this
+            // section. frame_count reflects whatever was captured (0 on failure, and a
+            // zero-frame sample is not written); the fallback below gets a chance at it.
             emb_stack_walk(g_main_thread,
                            stack_bottom,
                            stack_top,
@@ -296,9 +301,11 @@ static void *sampler_thread_func(void *arg) {
             // ====================================================================
 
             // Write the captured stack trace to the ring buffer.
-            // In normal operation this always succeeds because emb_sampler_start
-            // validates that max_frames fits within the buffer capacity. A failure
-            // here indicates a logic error (e.g. buffer was destroyed externally).
+            // In normal operation this succeeds: the Swift layer's minimum buffer size
+            // (ProfilingConfiguration.isValid) is far larger than a max-size record.
+            // emb_sampler_start does not itself check max_frames against the buffer
+            // capacity, so a C caller with an undersized buffer, or a buffer destroyed
+            // externally, fails here and the sampler faults.
             if (frame_count > 0) {
                 uint8_t flags = record_flags;
                 if (stack_truncated) { flags |= EMB_RECORD_FLAG_TRUNCATED; }

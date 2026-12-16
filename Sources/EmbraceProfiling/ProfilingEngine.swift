@@ -18,7 +18,8 @@ import Foundation  // URL / FileManager / String(format:) — used in the public
 ///
 /// - Note: On watchOS this is a no-op; Mach thread APIs are unavailable.
 /// Concurrency contract: all mutable state (`ringBuffer`, `readBuffer`,
-/// `readBufferSize`) is protected by `gate` (atomic CAS flag). The C sampler
+/// `readBufferSize`, `activeConfiguration`, `store`, `activeSessionFileName`) is
+/// protected by `gate` (atomic CAS flag). The C sampler
 /// manages its own thread safety via atomic state machine transitions.
 ///
 /// **IMPORTANT:** Do NOT replace the gate with `os_unfair_lock` or any lock
@@ -35,7 +36,7 @@ public final class ProfilingEngine: @unchecked Sendable {
     /// File extension (without the leading dot) for a persisted profiling session file.
     internal static let sessionFileExtension = "embprof"
 
-    /// Result of calling ``start(configuration:)``.
+    /// Result of calling ``start(configuration:directory:sessionId:)``.
     public enum StartResult: Equatable, Sendable {
         /// Successfully started the sampler.
         case started
@@ -184,28 +185,22 @@ public final class ProfilingEngine: @unchecked Sendable {
     }
     #endif
 
-    /// Start the profiling engine.
-    ///
-    /// Uses atomic CAS for fail-fast semantics: if another caller is
-    /// mid-start, returns `.operationInProgress` immediately instead of
-    /// blocking.
-    ///
-    /// - Note: This method acquires an internal gate using a sleep-based
-    ///   spin loop (up to 10ms under contention). It is not suitable for
-    ///   hot-path usage. Typical uncontested acquisition is sub-microsecond.
-    ///
-    /// - Parameter configuration: Profiling parameters. Defaults are suitable
-    ///   for most use cases (10 Hz, 1MB buffer).
-    /// - Returns: A ``StartResult`` indicating the outcome.
     /// Start sampling.
     ///
+    /// If another caller holds the engine's gate (a concurrent `start`, `stop`, `retrieveSamples`
+    /// and so on), this waits up to about 10 ms and then returns `.operationInProgress` rather
+    /// than blocking further. Not suitable for hot-path use; uncontested acquisition is
+    /// sub-microsecond.
+    ///
     /// - Parameters:
-    ///   - configuration: profiling parameters.
+    ///   - configuration: profiling parameters. Defaults are suitable for most use cases
+    ///     (10 Hz, 1 MB buffer).
     ///   - directory: when non-nil, samples are persisted to a file-backed buffer in this directory
     ///     (created if needed) so they survive a crash/Jetsam; recover them next launch via
     ///     `recoverableSessions(in:)` + `recover(_:)`. When nil, the buffer is in-memory (the default).
     ///   - sessionId: opaque 16-byte id for the file-backed session (becomes the filename). Must be
     ///     unique per launch. Ignored for in-memory mode; a random id is used if nil.
+    /// - Returns: A ``StartResult`` indicating the outcome.
     ///
     /// - Important: A file-backed start (`directory != nil`) performs synchronous filesystem work on the
     ///   calling thread (`createDirectory`, `ftruncate`, `mmap`) and never dispatches internally — call
@@ -286,6 +281,9 @@ public final class ProfilingEngine: @unchecked Sendable {
                 min_sampling_interval_ms: configuration.minSamplingIntervalMs,
                 max_frames: configuration.maxFramesPerSample,
                 min_frames: configuration.minFramesPerSample,
+                // No fallback walker yet: the frame-pointer walk covers nearly all stacks, and the
+                // C hook is kept for wiring a KSCrash unwinder later. Until then
+                // minFramesPerSample has no effect.
                 fallback_walker: nil,
                 start_paused: configuration.startPaused
             )
@@ -398,13 +396,17 @@ public final class ProfilingEngine: @unchecked Sendable {
     }
     #endif  // !os(watchOS)
 
-    /// Flush persisted samples to disk (`msync(MS_ASYNC)`). No-op in in-memory mode. The CaptureService
-    /// wrapper calls this on `willResignActive` / `didEnterBackground` (and `willTerminate`) so samples
-    /// are durable before a possible background Jetsam kill. Cheap, non-blocking, off the hot path.
+    /// Flush persisted samples to disk (`msync(MS_ASYNC)`). No-op in in-memory mode. The host should
+    /// call this on `willResignActive` / `didEnterBackground` (and `willTerminate`). Cheap,
+    /// non-blocking, off the hot path.
+    ///
+    /// Process death (crash, `SIGKILL`, Jetsam) does not need it: the kernel owns the dirty
+    /// `MAP_SHARED` pages and writes them back however the process dies. What `flush` adds is a
+    /// narrower window for the cases the kernel cannot cover, device power loss or a kernel panic
+    /// while the app is suspended, by starting write-back before the app goes idle.
     ///
     /// - Note: Best-effort — it skips silently if the engine's gate is briefly contended (e.g. a
-    ///   concurrent `start`/`retrieveSamples`). `MAP_SHARED` pages are still flushed by the kernel on
-    ///   normal termination; this only matters for an abrupt Jetsam within that small window.
+    ///   concurrent `start`/`retrieveSamples`).
     /// - Note: `msync` runs concurrently with the live sampler writing the same mapping — this is by
     ///   design. A page captured mid-write is just re-flushed later, and recovery's seqlock/torn-tail
     ///   handling discards any partial record, so a torn flush is never observable as corruption.
@@ -420,7 +422,7 @@ public final class ProfilingEngine: @unchecked Sendable {
 
     /// Mark the file-backed session cleanly finalized (writes the version-0 tombstone), so recovery
     /// reports nothing for it. No-op in in-memory mode. Call on a clean stop, after the worker has
-    /// exited (poll `isActive` until false) — the wrapper sequences this.
+    /// exited (poll `isActive` until false). The host sequences this; the engine does not.
     ///
     /// - Important: This DISCARDS the session's on-disk samples — the tombstone marks the *entire* file
     ///   "disregard". Only call it once you have retrieved everything you need (e.g. via
@@ -473,7 +475,7 @@ public final class ProfilingEngine: @unchecked Sendable {
     /// suspension frequency.
     ///
     /// Idempotent: pausing an already-paused engine returns `true`. Safe to
-    /// call synchronously after ``start(configuration:)`` (the underlying C
+    /// call synchronously after ``start(configuration:directory:sessionId:)`` (the underlying C
     /// API accepts both `STARTING` and `RUNNING`).
     ///
     /// Nesting/refcounting (e.g. for overlapping spans) is the caller's
@@ -498,7 +500,7 @@ public final class ProfilingEngine: @unchecked Sendable {
     /// taken at the worker's next configured wake-up.
     ///
     /// Idempotent: resuming an already-running engine returns `true`. Safe
-    /// to call synchronously after `start(configuration:)` with
+    /// to call synchronously after `start(configuration:directory:sessionId:)` with
     /// `startPaused: true`.
     ///
     /// - Returns: `true` if the pause flag was cleared (engine is in
@@ -531,12 +533,15 @@ public final class ProfilingEngine: @unchecked Sendable {
 
     /// Retrieve profiling samples within the given time range.
     ///
-    /// Time values are in `CLOCK_MONOTONIC_RAW` nanoseconds, matching timekeeping used in EmbraceClock.swift.
+    /// Time values are in `CLOCK_MONOTONIC_RAW` nanoseconds, matching `EmbraceBacktrace` in EmbraceCore.
     ///
     /// Samples are returned in chronological order. The engine does not need to be running.
-    /// Samples persist after ``stop()`` is called, and persist across calls to
-    /// ``start(configuration:)`` that reuse the same buffer. Samples are cleared
-    /// when ``start(configuration:)`` allocates a new buffer (different capacity or first start).
+    /// Samples persist after ``stop()`` is called, until the next
+    /// ``start(configuration:directory:sessionId:)`` that finds the sampler inactive: an in-memory
+    /// restart with the same capacity resets the existing buffer, any other start replaces it, and a
+    /// file-backed start always creates a new session file. This happens even if that start then
+    /// fails. A start that returns `.alreadyActive` leaves the samples alone. Retrieve what you need
+    /// before starting again.
     ///
     /// - Note: This method acquires an internal gate using a sleep-based
     ///   spin loop (up to 10ms under contention). It is not suitable for
