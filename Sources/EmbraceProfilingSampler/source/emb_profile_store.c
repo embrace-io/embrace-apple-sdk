@@ -44,17 +44,18 @@ struct emb_profile_store {
 /// Write `version` into the frozen identity, briefly toggling the write-once metadata
 /// page to RW. The version field is the file's transactional validity/tombstone marker
 /// (PROFILING-DISK-FORMAT.md §5): 0 = "disregard"; a real version = recoverable.
-static void store_set_version(emb_profile_store_t *store, uint64_t version)
+static bool store_set_version(emb_profile_store_t *store, uint64_t version)
 {
     // Toggle the write-once metadata page to RW just for this write. mprotect on our own mapped page is
     // not expected to fail in practice — this is purely defensive. If the unprotect does fail the page
     // is still read-only — writing would SIGBUS and crash the host app — so bail and leave the current
     // version intact. Worst case the file keeps version 1 and is re-reported as recoverable next launch
     // (a harmless false positive: recovery finds a valid file whose records were already retrieved),
-    // never a fault.
-    if (mprotect(store->meta_page, store->page, PROT_READ | PROT_WRITE) != 0) { return; }
+    // never a fault. Returns whether the version was written.
+    if (mprotect(store->meta_page, store->page, PROT_READ | PROT_WRITE) != 0) { return false; }
     store->ident->format_version = version;
     (void)mprotect(store->meta_page, store->page, PROT_READ);  // best-effort re-protect
+    return true;
 }
 
 static size_t round_up_to_page(size_t n, size_t page)
@@ -266,13 +267,13 @@ bool emb_profile_store_reset(emb_profile_store_t *store)
     return ok;
 }
 
-void emb_profile_store_finalize(emb_profile_store_t *store)
+bool emb_profile_store_finalize(emb_profile_store_t *store)
 {
-    if (store == NULL) { return; }
+    if (store == NULL) { return false; }
     // Clean-stop tombstone (PROFILING-DISK-FORMAT.md §5): version → 0 marks the file "finalized" so
     // recovery reports nothing for it (its samples were already retrieved via the live
     // retrieveSamples path before the clean stop). We never delete — Embrace owns deletion.
-    store_set_version(store, EMB_PROFILE_FORMAT_INVALID);
+    return store_set_version(store, EMB_PROFILE_FORMAT_INVALID);
 }
 
 void emb_profile_store_flush(emb_profile_store_t *store)

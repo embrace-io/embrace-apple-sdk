@@ -87,7 +87,9 @@ emb_ring_buffer_t *emb_profile_store_buffer(emb_profile_store_t *store);
 /// Mark the file cleanly finalized: write the format_version → 0 tombstone, so recovery
 /// reports nothing for it (its samples were already drained live). Does not delete the
 /// file (Embrace owns deletion). Call after the writer has stopped. NOT async-safe.
-void emb_profile_store_finalize(emb_profile_store_t *store);
+/// Returns false, leaving the file recoverable, when `store` is NULL or the metadata page could not be
+/// made writable.
+bool emb_profile_store_finalize(emb_profile_store_t *store);
 
 /// `msync(MS_ASYNC)` the mapped data + footer. Not needed to survive process death (crash, Jetsam
 /// kill) — the kernel's page cache owns the dirty `MAP_SHARED` pages independent of the process and

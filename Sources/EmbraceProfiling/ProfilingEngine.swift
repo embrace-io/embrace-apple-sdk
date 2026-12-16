@@ -71,7 +71,7 @@ public final class ProfilingEngine: @unchecked Sendable {
             case open
             /// The file could not be put in data-protection class B, or reads back as class A.
             case protection
-            /// Pre-sizing the file with `ftruncate(2)` failed (for example, the disk is full).
+            /// Pre-sizing the file with `ftruncate(2)` failed (for example, a size the file system refuses).
             case ftruncate
             /// Reserving the address space failed.
             case reserve
@@ -200,6 +200,9 @@ public final class ProfilingEngine: @unchecked Sendable {
         case faulted
         /// Another call held the engine's gate past the timeout. The session stays recoverable; retry.
         case busy
+        /// The file's metadata page could not be made writable, so no tombstone was written. The session
+        /// stays recoverable, and the next launch lists it again with samples that were already retrieved.
+        case writeFailed
     }
 
     /// The running session's configuration, storage and `paused` argument; nil when the engine has no backing.
@@ -737,8 +740,7 @@ public final class ProfilingEngine: @unchecked Sendable {
             // read a faulted session, so the tombstone would discard samples nobody has seen. FAULTED is
             // terminal for the process, so this check cannot race a transition back to an active state.
             guard emb_sampler_get_state() != EMB_SAMPLER_FAULTED else { return .faulted }
-            emb_profile_store_finalize(s)
-            return .finalized
+            return emb_profile_store_finalize(s) ? .finalized : .writeFailed
         #endif
     }
 

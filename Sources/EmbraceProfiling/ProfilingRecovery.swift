@@ -257,7 +257,8 @@ extension ProfilingEngine {
 
     /// Delete a previous session's file (Embrace owns retention — call when you're done with it,
     /// whether recovered or finalized). Refuses to delete the currently-active session's file. Waits up
-    /// to 250 ms for the engine's gate, like ``recoverableSessions(in:)``.
+    /// to 250 ms for the engine's gate, like ``recoverableSessions(in:)``, and holds it through the unlink
+    /// so a `start` cannot create that session's file in between.
     ///
     /// On watchOS no handle can exist; this returns `.failed(errno: ENOTSUP)` there.
     @discardableResult
@@ -268,10 +269,11 @@ extension ProfilingEngine {
             // Gate acquisition failure means we can't confirm the file isn't the live session, so
             // treat it as a hard "don't delete" rather than falling through to a nil active name
             // (which would let us delete the currently-active file — a data-loss bug).
+            // The gate is held through the unlink: a file-backed start that reuses this session id would
+            // otherwise create and map the file between the check and the unlink, and lose its live file.
             guard acquireBackingGate(timeoutNs: Self.recoveryGateTimeoutNs) else { return .busy }
-            let activeName = activeSessionFileName
-            releaseBackingGate()
-            guard session.url.lastPathComponent != activeName else { return .isActiveSession }
+            defer { releaseBackingGate() }
+            guard session.url.lastPathComponent != activeSessionFileName else { return .isActiveSession }
             guard unlink(session.url.path) != 0 else { return .deleted }
             let unlinkErrno = errno
             return unlinkErrno == ENOENT ? .alreadyGone : .failed(errno: unlinkErrno)
