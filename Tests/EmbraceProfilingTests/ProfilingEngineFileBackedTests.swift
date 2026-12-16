@@ -317,7 +317,7 @@
         /// the worker exits mid-call: start then stops the fresh session it got on the kept backing.
         func test_start_whileStopping_returnsSamplerBusy_thenRetryUsesCallersSession() throws {
             let engine = ProfilingEngine.shared
-            let config = ProfilingConfiguration(samplingIntervalMs: 1_000, minSamplingIntervalMs: 10)
+            let config = try ProfilingConfiguration(samplingIntervalMs: 1_000, minSamplingIntervalMs: 10)
             let first = sessionID(0xB0)
 
             var busySessionId: ProfilingSessionID?

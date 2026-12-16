@@ -152,7 +152,7 @@ typedef struct {
 /// This function is NOT async-safe.
 ///
 /// The capacity is not capped here; sanity-checking it is the caller's job
-/// (ProfilingConfiguration.isValid does this for the Swift layer).
+/// (ProfilingConfiguration's initializer does this for the Swift layer).
 ///
 /// @param capacity_bytes Minimum usable capacity; rounded up to a page boundary.
 /// @param kr_out  On failure, receives the kern_return_t that caused the error. May be NULL.

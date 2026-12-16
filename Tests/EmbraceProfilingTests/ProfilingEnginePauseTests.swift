@@ -43,7 +43,7 @@
         /// Configuration used throughout: 50ms cadence with 5ms drift floor.
         /// Fast enough for tests to observe sample growth in a few hundred ms,
         /// slow enough that pause observation latency (one cycle) is measurable.
-        private static let fastConfig = ProfilingConfiguration(
+        private static let fastConfig = try! ProfilingConfiguration(
             samplingIntervalMs: 50, minSamplingIntervalMs: 5)
 
         private func currentSampleCount() -> Int {

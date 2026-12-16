@@ -330,7 +330,7 @@ static void *sampler_thread_func(void *arg) {
 
             // Write the captured stack trace to the ring buffer.
             // In normal operation this succeeds: the Swift layer's minimum buffer size
-            // (ProfilingConfiguration.isValid) is far larger than a max-size record.
+            // (ProfilingConfiguration's bufferCapacityBytes range) is far larger than a max-size record.
             // emb_sampler_start does not itself check max_frames against the buffer
             // capacity, so a C caller with an undersized buffer, or a buffer destroyed
             // externally, fails here and the sampler faults.

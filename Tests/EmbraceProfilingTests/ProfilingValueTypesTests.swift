@@ -54,6 +54,48 @@
             let id = try XCTUnwrap(ProfilingSessionID(hexString: "000102030405060708090a0b0c0d0e0f"))
             XCTAssertEqual(id.bytes, Array(UInt8(0)...UInt8(15)))
         }
+
+        // MARK: - ProfilingConfiguration
+
+        func test_configuration_default_isTheDefaultArguments() throws {
+            let config = ProfilingConfiguration.default
+            XCTAssertEqual(try ProfilingConfiguration(), config)
+            XCTAssertEqual(config.samplingIntervalMs, 100)
+            XCTAssertEqual(config.minSamplingIntervalMs, 10)
+            XCTAssertEqual(config.maxFramesPerSample, 500)
+            XCTAssertEqual(config.bufferCapacityBytes, 1024 * 1024)
+            XCTAssertEqual(config.minFramesPerSample, 3)
+        }
+
+        /// Leaving `minSamplingIntervalMs` out derives it from the interval, so changing only the
+        /// interval gives a valid configuration.
+        func test_configuration_derivesMinIntervalFromInterval() throws {
+            XCTAssertEqual(try ProfilingConfiguration(samplingIntervalMs: 10).minSamplingIntervalMs, 1)
+            XCTAssertEqual(try ProfilingConfiguration(samplingIntervalMs: 19).minSamplingIntervalMs, 1)
+            XCTAssertEqual(try ProfilingConfiguration(samplingIntervalMs: 250).minSamplingIntervalMs, 25)
+            XCTAssertEqual(try ProfilingConfiguration(samplingIntervalMs: 250, minSamplingIntervalMs: 7).minSamplingIntervalMs, 7)
+        }
+
+        /// The fallback-walker threshold never exceeds maxFramesPerSample, so the C sampler's
+        /// min_frames <= max_frames rule holds for every valid configuration.
+        func test_configuration_minFramesNeverExceedsMaxFrames() throws {
+            XCTAssertEqual(try ProfilingConfiguration(maxFramesPerSample: 1).minFramesPerSample, 1)
+            XCTAssertEqual(try ProfilingConfiguration(maxFramesPerSample: 2).minFramesPerSample, 2)
+            XCTAssertEqual(try ProfilingConfiguration(maxFramesPerSample: 3).minFramesPerSample, 3)
+            XCTAssertEqual(try ProfilingConfiguration(maxFramesPerSample: 1024).minFramesPerSample, 3)
+        }
+
+        /// The interval is checked first: a zero interval with a zero floor reports the interval.
+        func test_configuration_reportsTheFirstBrokenRule() {
+            XCTAssertThrowsError(try ProfilingConfiguration(samplingIntervalMs: 0, minSamplingIntervalMs: 0, maxFramesPerSample: 0)) { error in
+                XCTAssertEqual(error as? ProfilingConfiguration.ValidationError, .samplingIntervalTooShort(samplingIntervalMs: 0, minimum: 10))
+            }
+        }
+
+        func test_configuration_validationError_descriptionNamesFieldAndRange() {
+            let error = ProfilingConfiguration.ValidationError.maxFramesOutOfRange(maxFramesPerSample: 0, validRange: 1...1024)
+            XCTAssertEqual(error.description, "maxFramesPerSample 0 is outside 1...1024")
+        }
     }
 
 #endif

@@ -12,11 +12,10 @@
         /// TEST-ONLY: Allocate the ring buffer without starting the sampler.
         /// Allows writing synthetic data via ``writeSampleForTesting(timestamp:frames:)``
         /// then reading via ``retrieveSamples(from:through:)``.
-        /// Acquires the backing gate. Returns false on allocation failure, invalid config, or gate contention.
+        /// Acquires the backing gate. Returns false on allocation failure or gate contention.
         func allocateBufferForTesting(
-            configuration: ProfilingConfiguration = ProfilingConfiguration()
+            configuration: ProfilingConfiguration = .default
         ) -> Bool {
-            guard configuration.isValid else { return false }
             guard acquireBackingGate() else { return false }
             defer { releaseBackingGate() }
 

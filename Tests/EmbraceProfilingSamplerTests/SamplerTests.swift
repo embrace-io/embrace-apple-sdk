@@ -81,7 +81,7 @@
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_INVALID_ARGS)
         }
 
-        /// The shared validator enforces the same rules as ProfilingConfiguration.isValid.
+        /// The shared validator enforces the same rules as ProfilingConfiguration's initializer.
         func test_configValidate_enforcesEachRule() {
             func status(interval: UInt32 = 100, minInterval: UInt32 = 10,
                         maxFrames: UInt32 = 128, minFrames: UInt32 = 0) -> emb_sampler_config_status_t {

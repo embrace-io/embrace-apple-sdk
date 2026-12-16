@@ -59,40 +59,51 @@
             XCTAssertTrue(waitForCapturing(false))
         }
 
-        func test_start_zeroInterval_returnsInvalidConfiguration() {
-            let config = ProfilingConfiguration(samplingIntervalMs: 0)
-            XCTAssertEqual(engine.start(configuration: config), .invalidConfiguration)
+        /// Asserts that building a configuration throws exactly `expected`.
+        private func assertRejected(
+            _ make: @autoclosure () throws -> ProfilingConfiguration,
+            with expected: ProfilingConfiguration.ValidationError,
+            file: StaticString = #filePath,
+            line: UInt = #line
+        ) {
+            XCTAssertThrowsError(try make(), file: file, line: line) { error in
+                XCTAssertEqual(error as? ProfilingConfiguration.ValidationError, expected, file: file, line: line)
+            }
         }
 
-        func test_start_zeroMinInterval_returnsInvalidConfiguration() {
-            let config = ProfilingConfiguration(minSamplingIntervalMs: 0)
-            XCTAssertEqual(engine.start(configuration: config), .invalidConfiguration)
+        func test_configuration_zeroInterval_throws() {
+            assertRejected(try ProfilingConfiguration(samplingIntervalMs: 0),
+                           with: .samplingIntervalTooShort(samplingIntervalMs: 0, minimum: 10))
         }
 
-        func test_start_minExceedsInterval_returnsInvalidConfiguration() {
-            let config = ProfilingConfiguration(
-                samplingIntervalMs: 50, minSamplingIntervalMs: 100)
-            XCTAssertEqual(engine.start(configuration: config), .invalidConfiguration)
+        func test_configuration_zeroMinInterval_throws() {
+            assertRejected(try ProfilingConfiguration(minSamplingIntervalMs: 0),
+                           with: .minSamplingIntervalOutOfRange(minSamplingIntervalMs: 0, validRange: 1..<50))
         }
 
-        func test_start_zeroMaxFrames_returnsInvalidConfiguration() {
-            let config = ProfilingConfiguration(maxFramesPerSample: 0)
-            XCTAssertEqual(engine.start(configuration: config), .invalidConfiguration)
+        func test_configuration_minExceedsInterval_throws() {
+            assertRejected(try ProfilingConfiguration(samplingIntervalMs: 50, minSamplingIntervalMs: 100),
+                           with: .minSamplingIntervalOutOfRange(minSamplingIntervalMs: 100, validRange: 1..<25))
         }
 
-        func test_start_zeroBufferCapacity_returnsInvalidConfiguration() {
-            let config = ProfilingConfiguration(bufferCapacityBytes: 0)
-            XCTAssertEqual(engine.start(configuration: config), .invalidConfiguration)
+        func test_configuration_zeroMaxFrames_throws() {
+            assertRejected(try ProfilingConfiguration(maxFramesPerSample: 0),
+                           with: .maxFramesOutOfRange(maxFramesPerSample: 0, validRange: 1...1024))
         }
 
-        func test_start_maxFramesExceedsLimit_returnsInvalidConfiguration() {
-            let config = ProfilingConfiguration(maxFramesPerSample: 1025)
-            XCTAssertEqual(engine.start(configuration: config), .invalidConfiguration)
+        func test_configuration_zeroBufferCapacity_throws() {
+            assertRejected(try ProfilingConfiguration(bufferCapacityBytes: 0),
+                           with: .bufferCapacityOutOfRange(bufferCapacityBytes: 0, validRange: 131_073...10_485_760))
         }
 
-        func test_start_bufferCapacityExceedsLimit_returnsInvalidConfiguration() {
-            let config = ProfilingConfiguration(bufferCapacityBytes: 10_485_761) // 10 MB + 1
-            XCTAssertEqual(engine.start(configuration: config), .invalidConfiguration)
+        func test_configuration_maxFramesExceedsLimit_throws() {
+            assertRejected(try ProfilingConfiguration(maxFramesPerSample: 1025),
+                           with: .maxFramesOutOfRange(maxFramesPerSample: 1025, validRange: 1...1024))
+        }
+
+        func test_configuration_bufferCapacityExceedsLimit_throws() {
+            assertRejected(try ProfilingConfiguration(bufferCapacityBytes: 10_485_761),  // 10 MB + 1
+                           with: .bufferCapacityOutOfRange(bufferCapacityBytes: 10_485_761, validRange: 131_073...10_485_760))
         }
 
         // MARK: Lifecycle
@@ -181,11 +192,6 @@
 
         func test_allocateBufferForTesting_succeeds() {
             XCTAssertTrue(engine.allocateBufferForTesting())
-        }
-
-        func test_allocateBufferForTesting_invalidConfig_returnsFalse() {
-            let config = ProfilingConfiguration(samplingIntervalMs: 0)
-            XCTAssertFalse(engine.allocateBufferForTesting(configuration: config))
         }
 
         func test_writeSample_withoutBuffer_returnsFalse() {
@@ -302,9 +308,9 @@
 
         // MARK: Real Sampler Integration
 
-        func test_realSampler_capturesSamples() {
+        func test_realSampler_capturesSamples() throws {
             // Start at 20 Hz (50ms interval).
-            let config = ProfilingConfiguration(
+            let config = try ProfilingConfiguration(
                 samplingIntervalMs: 50, minSamplingIntervalMs: 10)
 
             XCTAssertEqual(engine.start(configuration: config), .started)
@@ -338,7 +344,7 @@
 
         // MARK: Buffer Reuse & Resize
 
-        func test_start_sameCapacity_clearsOldSamples() {
+        func test_start_sameCapacity_clearsOldSamples() throws {
             // Allocate buffer and write synthetic data.
             XCTAssertTrue(engine.allocateBufferForTesting())
             XCTAssertTrue(engine.writeSampleForTesting(
@@ -352,7 +358,7 @@
             }
 
             // Start with same default capacity (1MB). This resets the buffer.
-            let config = ProfilingConfiguration(
+            let config = try ProfilingConfiguration(
                 samplingIntervalMs: 50, minSamplingIntervalMs: 10)
             XCTAssertEqual(engine.start(configuration: config), .started)
             engine.stop()
@@ -366,11 +372,11 @@
             }
         }
 
-        func test_start_differentCapacity_succeeds() {
-            let config1 = ProfilingConfiguration(
+        func test_start_differentCapacity_succeeds() throws {
+            let config1 = try ProfilingConfiguration(
                 samplingIntervalMs: 50, minSamplingIntervalMs: 10,
                 bufferCapacityBytes: 1_048_576)
-            let config2 = ProfilingConfiguration(
+            let config2 = try ProfilingConfiguration(
                 samplingIntervalMs: 50, minSamplingIntervalMs: 10,
                 bufferCapacityBytes: 2_097_152)
 
@@ -388,8 +394,8 @@
             XCTAssertTrue(waitForCapturing(false))
         }
 
-        func test_start_restartSameCapacity_succeeds() {
-            let config = ProfilingConfiguration(
+        func test_start_restartSameCapacity_succeeds() throws {
+            let config = try ProfilingConfiguration(
                 samplingIntervalMs: 50, minSamplingIntervalMs: 10)
 
             // First start.
@@ -408,8 +414,8 @@
 
         // MARK: Retrieve While Running
 
-        func test_retrieveSamples_whileRunning_succeeds() {
-            let config = ProfilingConfiguration(
+        func test_retrieveSamples_whileRunning_succeeds() throws {
+            let config = try ProfilingConfiguration(
                 samplingIntervalMs: 50, minSamplingIntervalMs: 10)
             XCTAssertEqual(engine.start(configuration: config), .started)
             XCTAssertTrue(waitForCapturing(true))
@@ -442,7 +448,7 @@
 
         // MARK: Concurrent ProfilingEngine Access
 
-        func test_concurrentStart_atMostOneSucceeds() {
+        func test_concurrentStart_atMostOneSucceeds() throws {
             let group = DispatchGroup()
             let queue = DispatchQueue(
                 label: "test.engine.concurrent.start", attributes: .concurrent)
@@ -452,7 +458,7 @@
             var otherCount = 0
             let lock = NSLock()
 
-            let config = ProfilingConfiguration(
+            let config = try ProfilingConfiguration(
                 samplingIntervalMs: 100, minSamplingIntervalMs: 10)
 
             let threadCount = 10
@@ -547,9 +553,9 @@
 
         // MARK: Eviction Through ProfilingEngine
 
-        func test_eviction_oldSamplesEvictedWhenBufferFills() {
+        func test_eviction_oldSamplesEvictedWhenBufferFills() throws {
             // Use the smallest valid buffer so eviction occurs quickly.
-            let config = ProfilingConfiguration(bufferCapacityBytes: 131073)
+            let config = try ProfilingConfiguration(bufferCapacityBytes: 131073)
             XCTAssertTrue(engine.allocateBufferForTesting(configuration: config))
 
             // Each record: header (16 bytes) + 10 frames × 8 bytes = 96 bytes.
@@ -587,8 +593,8 @@
 
         // MARK: Concurrent Start + Retrieve
 
-        func test_concurrentRetrieveWhileRunning_noCorruption() {
-            let config = ProfilingConfiguration(
+        func test_concurrentRetrieveWhileRunning_noCorruption() throws {
+            let config = try ProfilingConfiguration(
                 samplingIntervalMs: 100, minSamplingIntervalMs: 5)
             XCTAssertEqual(engine.start(configuration: config), .started)
             XCTAssertTrue(waitForCapturing(true))
@@ -650,13 +656,13 @@
 
         // MARK: Start During Shutdown
 
-        func test_start_immediatelyAfterStop_handlesGracefully() {
+        func test_start_immediatelyAfterStop_handlesGracefully() throws {
             // Start, then immediately stop + start again. The second start
             // should get either .started (if shutdown completed) or
             // .samplerBusy (if still shutting down, including when the worker
             // exits mid-call). Never an error, and never .alreadyActive: the
             // previous session is stopping and nothing runs for the caller.
-            let config = ProfilingConfiguration(
+            let config = try ProfilingConfiguration(
                 samplingIntervalMs: 50, minSamplingIntervalMs: 10)
 
             for _ in 0..<20 {
@@ -685,8 +691,8 @@
 
         // MARK: Configuration Boundary Values (valid edge)
 
-        func test_start_maxFramesAtLimit_succeeds() {
-            let config = ProfilingConfiguration(
+        func test_start_maxFramesAtLimit_succeeds() throws {
+            let config = try ProfilingConfiguration(
                 samplingIntervalMs: 100, minSamplingIntervalMs: 10,
                 maxFramesPerSample: 1024)
             XCTAssertEqual(engine.start(configuration: config), .started)
@@ -694,8 +700,8 @@
             XCTAssertTrue(waitForCapturing(false))
         }
 
-        func test_start_bufferCapacityAtLimit_succeeds() {
-            let config = ProfilingConfiguration(
+        func test_start_bufferCapacityAtLimit_succeeds() throws {
+            let config = try ProfilingConfiguration(
                 samplingIntervalMs: 100, minSamplingIntervalMs: 10,
                 bufferCapacityBytes: 10_485_760)  // Exactly 10 MB
             XCTAssertEqual(engine.start(configuration: config), .started)
@@ -703,18 +709,17 @@
             XCTAssertTrue(waitForCapturing(false))
         }
 
-        func test_start_minIntervalEqualsInterval_returnsInvalidConfiguration() {
-            let config = ProfilingConfiguration(
-                samplingIntervalMs: 50, minSamplingIntervalMs: 50)
-            XCTAssertEqual(engine.start(configuration: config), .invalidConfiguration)
+        func test_configuration_minIntervalEqualsInterval_throws() {
+            assertRejected(try ProfilingConfiguration(samplingIntervalMs: 50, minSamplingIntervalMs: 50),
+                           with: .minSamplingIntervalOutOfRange(minSamplingIntervalMs: 50, validRange: 1..<25))
         }
 
         // MARK: Empty Retrieve After Start
 
-        func test_retrieveSamples_immediatelyAfterStart_returnsEmptySuccess() {
+        func test_retrieveSamples_immediatelyAfterStart_returnsEmptySuccess() throws {
             // Start the engine but retrieve before any samples can accumulate.
             // This is the "startup profiling" pattern: start early, retrieve later.
-            let config = ProfilingConfiguration(
+            let config = try ProfilingConfiguration(
                 samplingIntervalMs: 1000, minSamplingIntervalMs: 100)
             XCTAssertEqual(engine.start(configuration: config), .started)
 
@@ -756,8 +761,8 @@
 
         // MARK: Samples Persist After Stop
 
-        func test_retrieveSamples_persistAfterStop_multipleRetrievals() {
-            let config = ProfilingConfiguration(
+        func test_retrieveSamples_persistAfterStop_multipleRetrievals() throws {
+            let config = try ProfilingConfiguration(
                 samplingIntervalMs: 50, minSamplingIntervalMs: 10)
             XCTAssertEqual(engine.start(configuration: config), .started)
             XCTAssertTrue(waitForCapturing(true))
@@ -792,12 +797,12 @@
 
         // MARK: Three-Way Contention
 
-        func test_concurrentStartStopRetrieve_noCorruption() {
+        func test_concurrentStartStopRetrieve_noCorruption() throws {
             let group = DispatchGroup()
             let queue = DispatchQueue(
                 label: "test.engine.threeway", attributes: .concurrent)
 
-            let config = ProfilingConfiguration(
+            let config = try ProfilingConfiguration(
                 samplingIntervalMs: 50, minSamplingIntervalMs: 10)
             var faultSeen = false
             let lock = NSLock()
@@ -852,8 +857,8 @@
 
         // MARK: Frame Address Validation
 
-        func test_realSampler_frameAddressesArePlausible() {
-            let config = ProfilingConfiguration(
+        func test_realSampler_frameAddressesArePlausible() throws {
+            let config = try ProfilingConfiguration(
                 samplingIntervalMs: 50, minSamplingIntervalMs: 10)
             XCTAssertEqual(engine.start(configuration: config), .started)
             XCTAssertTrue(waitForCapturing(true))
@@ -969,8 +974,8 @@
 
         // MARK: High-Throughput Stress
 
-        func test_highThroughputRetrieve_duringActiveSampling() {
-            let config = ProfilingConfiguration(
+        func test_highThroughputRetrieve_duringActiveSampling() throws {
+            let config = try ProfilingConfiguration(
                 samplingIntervalMs: 100, minSamplingIntervalMs: 5)
             XCTAssertEqual(engine.start(configuration: config), .started)
             XCTAssertTrue(waitForCapturing(true))
@@ -1070,12 +1075,12 @@
 
         // MARK: Buffer Reset Retry Under Contention
 
-        func test_start_sameCapacity_whileReaderActive_handlesGracefully() {
+        func test_start_sameCapacity_whileReaderActive_handlesGracefully() throws {
             // Exercise the retry loop in start() that retries ring buffer
             // reset up to 3 times when a concurrent reader blocks the Dekker
             // protocol. The outcome should be either .started (reset succeeded)
             // or .samplerBusy (all retries failed). Never a crash or fault.
-            let config = ProfilingConfiguration(
+            let config = try ProfilingConfiguration(
                 samplingIntervalMs: 50, minSamplingIntervalMs: 10)
 
             // Allocate buffer and write data so there's something to read.
@@ -1194,10 +1199,10 @@
 
         // MARK: Minimum Valid Configuration Boundaries
 
-        func test_start_minimumInterval_succeeds() {
+        func test_start_minimumInterval_succeeds() throws {
             // samplingIntervalMs=10, minSamplingIntervalMs=4 is the most
             // aggressive valid configuration. Verify it starts and captures.
-            let config = ProfilingConfiguration(
+            let config = try ProfilingConfiguration(
                 samplingIntervalMs: 10, minSamplingIntervalMs: 4)
             XCTAssertEqual(engine.start(configuration: config), .started)
             XCTAssertTrue(waitForCapturing(true))
@@ -1217,10 +1222,10 @@
                 "Should capture samples even at minimum 1ms interval")
         }
 
-        func test_start_minimumMaxFrames_succeeds() {
-            let config = ProfilingConfiguration(
+        func test_start_minimumMaxFrames_succeeds() throws {
+            let config = try ProfilingConfiguration(
                 samplingIntervalMs: 100, minSamplingIntervalMs: 10,
-                maxFramesPerSample: 1, minFramesPerSample: 1)
+                maxFramesPerSample: 1)
             XCTAssertEqual(engine.start(configuration: config), .started)
             XCTAssertTrue(waitForCapturing(true))
 
@@ -1243,9 +1248,9 @@
             }
         }
 
-        func test_start_minimumBufferCapacity_succeeds() {
+        func test_start_minimumBufferCapacity_succeeds() throws {
             // bufferCapacityBytes just above 128 KB minimum; gets rounded up to a page boundary.
-            let config = ProfilingConfiguration(
+            let config = try ProfilingConfiguration(
                 samplingIntervalMs: 100, minSamplingIntervalMs: 10,
                 bufferCapacityBytes: 131073)
             XCTAssertEqual(engine.start(configuration: config), .started)
@@ -1269,12 +1274,12 @@
 
         // MARK: High-Pressure Concurrent Lifecycle
 
-        func test_highPressure_concurrentStartStopRetrieve() {
+        func test_highPressure_concurrentStartStopRetrieve() throws {
             let group = DispatchGroup()
             let queue = DispatchQueue(
                 label: "test.engine.highpressure", attributes: .concurrent)
 
-            let config = ProfilingConfiguration(
+            let config = try ProfilingConfiguration(
                 samplingIntervalMs: 50, minSamplingIntervalMs: 10)
             var faultSeen = false
             var corruptionSeen = false

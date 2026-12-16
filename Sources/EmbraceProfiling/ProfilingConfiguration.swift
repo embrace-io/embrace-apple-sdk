@@ -4,66 +4,129 @@
 
 /// Configuration for the profiling engine.
 ///
-/// All properties have sensible defaults. Pass a custom configuration to
-/// ``ProfilingEngine/start(configuration:storage:paused:)`` to override.
-public struct ProfilingConfiguration: Equatable, Hashable, Sendable {
-    /// Sampling interval in milliseconds.
-    /// Recommend: 100ms
-    /// Minimum: 10ms
+/// A value of this type is always valid: the initializer checks every rule the sampler enforces and
+/// throws ``ValidationError`` for the first one a value breaks. ``default`` suits most uses. Pass a
+/// custom configuration to ``ProfilingEngine/start(configuration:storage:paused:)`` to override it.
+public struct ProfilingConfiguration: Hashable, Sendable {
+    /// Why ``ProfilingConfiguration/init(samplingIntervalMs:minSamplingIntervalMs:maxFramesPerSample:bufferCapacityBytes:)``
+    /// rejected its arguments. Each case names the field, the value it was given, and the values it accepts.
+    public enum ValidationError: Error, Hashable, Sendable, CustomStringConvertible {
+        /// `samplingIntervalMs` is below `minimum` (10 ms).
+        case samplingIntervalTooShort(samplingIntervalMs: UInt32, minimum: UInt32)
+        /// `minSamplingIntervalMs` is outside `validRange`: above 0 and below half the sampling interval
+        /// (integer division).
+        case minSamplingIntervalOutOfRange(minSamplingIntervalMs: UInt32, validRange: Range<UInt32>)
+        /// `maxFramesPerSample` is outside `validRange` (1 to 1024).
+        case maxFramesOutOfRange(maxFramesPerSample: UInt32, validRange: ClosedRange<UInt32>)
+        /// `bufferCapacityBytes` is outside `validRange` (above 128 KiB, up to 10 MiB).
+        case bufferCapacityOutOfRange(bufferCapacityBytes: UInt32, validRange: ClosedRange<UInt32>)
+
+        public var description: String {
+            switch self {
+            case let .samplingIntervalTooShort(value, minimum):
+                return "samplingIntervalMs \(value) is below the minimum of \(minimum)"
+            case let .minSamplingIntervalOutOfRange(value, range):
+                return "minSamplingIntervalMs \(value) is outside \(range.lowerBound)..<\(range.upperBound)"
+            case let .maxFramesOutOfRange(value, range):
+                return "maxFramesPerSample \(value) is outside \(range.lowerBound)...\(range.upperBound)"
+            case let .bufferCapacityOutOfRange(value, range):
+                return "bufferCapacityBytes \(value) is outside \(range.lowerBound)...\(range.upperBound)"
+            }
+        }
+    }
+
+    /// Shortest sampling interval, in milliseconds (the C sampler's `EMB_SAMPLER_MIN_INTERVAL_MS`).
+    static let minimumSamplingIntervalMs: UInt32 = 10
+    /// Valid `maxFramesPerSample` values (1 to the C layer's `EMB_MAX_STACK_FRAMES`).
+    static let maxFramesRange: ClosedRange<UInt32> = 1...1024
+    /// Valid `bufferCapacityBytes` values: above 128 KiB, so the ring is not churned, and up to 10 MiB.
+    static let bufferCapacityRange: ClosedRange<UInt32> = 131_073...10_485_760
+    /// The fallback-walker threshold the engine would use; see ``minFramesPerSample``.
+    static let defaultMinFramesPerSample: UInt32 = 3
+
+    /// The configuration every parameter's default gives: 100 ms (10 Hz), a 10 ms drift floor,
+    /// 500 frames per sample and a 1 MiB buffer.
+    public static let `default` = ProfilingConfiguration(
+        validatedSamplingIntervalMs: 100,
+        minSamplingIntervalMs: 10,
+        maxFramesPerSample: 500,
+        bufferCapacityBytes: 1024 * 1024
+    )
+
+    /// Sampling interval in milliseconds. At least 10. Recommend: 100.
     public let samplingIntervalMs: UInt32
 
     /// Minimum sampling interval when recovering from drift (ms).
     /// Prevents back-to-back sampling from starving the main thread.
-    /// Must be less than 50% of samplingIntervalMs (the actual enforced constraint).
-    /// Recommend: around 10% of samplingIntervalMs.
+    /// Above 0 and below half of ``samplingIntervalMs`` (integer division).
     public let minSamplingIntervalMs: UInt32
 
-    /// Maximum number of frames to capture per sample.
-    /// The C layer enforces a hard cap of 1024.
-    /// Recommend: 500
+    /// Maximum number of frames to capture per sample, 1 to 1024. A deeper stack is cut at this depth
+    /// and the sample's flags contain ``ProfilingSample/Flags/truncated``. Recommend: 500.
     public let maxFramesPerSample: UInt32
 
-    /// Minimum frame count before invoking the fallback stack walker (if configured).
-    /// If the primary frame-pointer walk yields fewer than this many frames, the fallback
-    /// walker is called while the thread is still suspended.
-    /// Set to 0 to disable the fallback walker entirely.
-    /// Must be ≤ maxFramesPerSample.
-    /// Recommend: 3. A walk of fewer than 3 frames is at most the PC plus one unreliable frame,
-    /// so it is never a useful stack.
-    ///
-    /// - Note: ``ProfilingEngine`` does not configure a fallback walker yet (it passes `nil` to the
-    ///   C sampler), so this value currently has no effect. The C hook exists for wiring a KSCrash
-    ///   unwinder later; see `DECISIONS.md`.
-    public let minFramesPerSample: UInt32
-
-    /// Ring buffer capacity in bytes (rounded up to a page boundary).
-    /// Less than 128k and you'll get massive churn.
-    /// More than 10M and you'll be wasting RAM.
-    /// Recommend: 1-5 MB
+    /// Ring buffer capacity in bytes (rounded up to a page boundary). Above 128 KiB (131,072 itself is
+    /// rejected) and at most 10 MiB. Also the size of the session file in file-backed mode.
+    /// Recommend: 1-5 MB.
     public let bufferCapacityBytes: UInt32
 
-    public init(
-        samplingIntervalMs: UInt32 = 100,
-        minSamplingIntervalMs: UInt32 = 10,
-        maxFramesPerSample: UInt32 = 500,
-        minFramesPerSample: UInt32 = 3,
-        bufferCapacityBytes: UInt32 = 1024 * 1024
-    ) {
-        self.samplingIntervalMs = samplingIntervalMs
-        self.minSamplingIntervalMs = minSamplingIntervalMs
-        self.maxFramesPerSample = maxFramesPerSample
-        self.minFramesPerSample = minFramesPerSample
-        self.bufferCapacityBytes = bufferCapacityBytes
+    /// Minimum frame count before the C sampler would invoke a fallback stack walker: 3, or
+    /// ``maxFramesPerSample`` when that is smaller, so the sampler's `min_frames <= max_frames` rule
+    /// always holds. A walk of fewer than 3 frames is at most the PC plus one unreliable frame.
+    ///
+    /// Internal and fixed: ``ProfilingEngine`` configures no fallback walker yet (it passes `nil` to the C
+    /// sampler), so the value has no effect. It becomes a parameter when a walker is wired in; see
+    /// `DECISIONS.md`.
+    var minFramesPerSample: UInt32 {
+        min(Self.defaultMinFramesPerSample, maxFramesPerSample)
     }
 
-    var isValid: Bool {
-        samplingIntervalMs >= 10
-            && minSamplingIntervalMs > 0
-            && minSamplingIntervalMs < samplingIntervalMs / 2
-            && maxFramesPerSample > 0
-            && maxFramesPerSample <= 1024 // EMB_MAX_STACK_FRAMES
-            && bufferCapacityBytes > 128 * 1024
-            && bufferCapacityBytes <= 10_485_760 // 10 MB
-            && minFramesPerSample <= maxFramesPerSample
+    /// Creates a configuration, checking each value against the rules the sampler enforces.
+    ///
+    /// - Parameters:
+    ///   - samplingIntervalMs: target gap between samples, at least 10 ms.
+    ///   - minSamplingIntervalMs: floor for the sleep when the worker is catching up after a slow tick.
+    ///     `nil` (the default) means `max(1, samplingIntervalMs / 10)`, which is valid for every valid
+    ///     interval, so changing only the interval never makes the configuration invalid.
+    ///   - maxFramesPerSample: 1 to 1024.
+    ///   - bufferCapacityBytes: above 131,072 and at most 10,485,760.
+    /// - Throws: ``ValidationError`` for the first rule the values break, checked in parameter order.
+    public init(
+        samplingIntervalMs: UInt32 = 100,
+        minSamplingIntervalMs: UInt32? = nil,
+        maxFramesPerSample: UInt32 = 500,
+        bufferCapacityBytes: UInt32 = 1024 * 1024
+    ) throws {
+        let minInterval = minSamplingIntervalMs ?? max(1, samplingIntervalMs / 10)
+        // The first three rules are emb_sampler_config_validate's, in its order: the C sampler refuses a
+        // config that breaks them (EMB_SAMPLER_CONFIG_*). Its last rule, min_frames <= max_frames, holds by
+        // construction (see minFramesPerSample). The buffer bounds are this layer's own.
+        guard samplingIntervalMs >= Self.minimumSamplingIntervalMs else {
+            throw ValidationError.samplingIntervalTooShort(samplingIntervalMs: samplingIntervalMs, minimum: Self.minimumSamplingIntervalMs)
+        }
+        let minIntervalRange: Range<UInt32> = 1..<(samplingIntervalMs / 2)
+        guard minIntervalRange.contains(minInterval) else {
+            throw ValidationError.minSamplingIntervalOutOfRange(minSamplingIntervalMs: minInterval, validRange: minIntervalRange)
+        }
+        guard Self.maxFramesRange.contains(maxFramesPerSample) else {
+            throw ValidationError.maxFramesOutOfRange(maxFramesPerSample: maxFramesPerSample, validRange: Self.maxFramesRange)
+        }
+        guard Self.bufferCapacityRange.contains(bufferCapacityBytes) else {
+            throw ValidationError.bufferCapacityOutOfRange(bufferCapacityBytes: bufferCapacityBytes, validRange: Self.bufferCapacityRange)
+        }
+        self.init(
+            validatedSamplingIntervalMs: samplingIntervalMs,
+            minSamplingIntervalMs: minInterval,
+            maxFramesPerSample: maxFramesPerSample,
+            bufferCapacityBytes: bufferCapacityBytes
+        )
+    }
+
+    /// Stores values already known to be valid.
+    private init(validatedSamplingIntervalMs: UInt32, minSamplingIntervalMs: UInt32, maxFramesPerSample: UInt32, bufferCapacityBytes: UInt32) {
+        self.samplingIntervalMs = validatedSamplingIntervalMs
+        self.minSamplingIntervalMs = minSamplingIntervalMs
+        self.maxFramesPerSample = maxFramesPerSample
+        self.bufferCapacityBytes = bufferCapacityBytes
     }
 }

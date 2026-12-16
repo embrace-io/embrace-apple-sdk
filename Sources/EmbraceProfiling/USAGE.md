@@ -51,7 +51,7 @@ import Foundation
 func profileOnce() {
     let engine = ProfilingEngine.shared
 
-    switch engine.start() {                      // default ProfilingConfiguration, in-memory buffer
+    switch engine.start() {                      // ProfilingConfiguration.default, in-memory buffer
     case .started, .alreadyActive:
         break
     case let other:
@@ -76,19 +76,32 @@ func profileOnce() {
 
 ## 3. Configuration
 
-`ProfilingConfiguration` is an immutable value (`Equatable`, `Hashable`, `Sendable`). Every parameter has
-a default, so `ProfilingConfiguration()` is valid.
+`ProfilingConfiguration` is an immutable value (`Hashable`, `Sendable`) that is always valid: its
+initializer checks every rule below and throws `ProfilingConfiguration.ValidationError` for the first one
+the arguments break. `ProfilingConfiguration.default` is every parameter's default, and is what `start`
+uses when you pass none.
 
-| Property | Default | Valid range | Notes |
+```swift
+let config = try ProfilingConfiguration(samplingIntervalMs: 50)   // minSamplingIntervalMs becomes 5
+```
+
+| Parameter | Default | Valid range | Notes |
 |---|---|---|---|
 | `samplingIntervalMs` | 100 | `>= 10` | Target gap between samples. |
-| `minSamplingIntervalMs` | 10 | `> 0` and `< samplingIntervalMs / 2` (integer division) | Floor for the sleep when the worker is catching up after a slow tick. At a 10 ms interval the only valid values are 1 to 4. |
+| `minSamplingIntervalMs` | `nil`: `max(1, samplingIntervalMs / 10)` | `> 0` and `< samplingIntervalMs / 2` (integer division) | Floor for the sleep when the worker is catching up after a slow tick. At a 10 ms interval the only valid values are 1 to 4. The derived default is valid for every valid interval, so changing only the interval never throws. |
 | `maxFramesPerSample` | 500 | `1 ... 1024` | A deeper stack is cut at this depth and the sample's `flags` contain `.truncated`. |
-| `minFramesPerSample` | 3 | `<= maxFramesPerSample` | **Has no effect today.** It is the threshold for a fallback stack walker, and `ProfilingEngine` does not configure one. |
 | `bufferCapacityBytes` | 1 MiB | `> 131_072` and `<= 10_485_760` | Rounded up to a page. `131_072` itself is rejected. Also the size of the session file in file-backed mode. |
 
-An invalid configuration makes `start` return `.invalidConfiguration` before anything else happens. It is
-never retried into success.
+| `ValidationError` | Rule broken |
+|---|---|
+| `.samplingIntervalTooShort(samplingIntervalMs:minimum:)` | `samplingIntervalMs >= 10` |
+| `.minSamplingIntervalOutOfRange(minSamplingIntervalMs:validRange:)` | `validRange` is `1 ..< samplingIntervalMs / 2` |
+| `.maxFramesOutOfRange(maxFramesPerSample:validRange:)` | `1 ... 1024` |
+| `.bufferCapacityOutOfRange(bufferCapacityBytes:validRange:)` | `131_073 ... 10_485_760` |
+
+The rules are checked in that order and are the ones the C sampler enforces (`emb_sampler_config_validate`),
+plus the buffer bounds. The sampler's threshold for a fallback stack walker is not a parameter: it is fixed
+at 3 frames (or `maxFramesPerSample` if smaller) and has no effect until a fallback walker is wired in.
 
 **Sizing the buffer.** Each record is a 16-byte header plus 8 bytes per frame, and the ring overwrites its
 oldest records when full. At the default 100 ms cadence and 1 MiB, a typical 40-frame stack (336 bytes)
@@ -105,7 +118,7 @@ still wakes on the same cadence, it just skips the suspend, walk and write.
 
 ```swift
 @discardableResult
-func start(configuration: ProfilingConfiguration = ProfilingConfiguration(),
+func start(configuration: ProfilingConfiguration = .default,
            storage: ProfilingStorage = .inMemory,      // or .file(directory:sessionId:), section 7
            paused: Bool = false) -> ProfilingEngine.StartResult
 
@@ -117,7 +130,7 @@ var isFaulted: Bool
 var faultReason: String?
 ```
 
-`start` checks the configuration, then the fault state, then takes an internal gate (a CAS flag it spins
+`start` checks the fault state, then takes an internal gate (a CAS flag it spins
 on for at most 10 ms). With `.inMemory` storage it does no filesystem I/O.
 
 ### `StartResult`
@@ -128,7 +141,6 @@ on for at most 10 ms). With `.inMemory` storage it does no filesystem I/O.
 | `.alreadyActive` | A session is already running with the same configuration and `paused` argument, or a previous `start`'s session is still coming up (neither is compared then). Nothing changed: `storage` and `bufferCapacityBytes` were **ignored**. Never returned while the previous session is stopping. | Treat as success. |
 | `.operationInProgress` | Another thread holds the internal gate (a concurrent `start`, `retrieveSamples`, `flush`, `finalizeStorage` or `recoverableSessions`/`delete`) for more than 10 ms. | Retry shortly. |
 | `.bufferCreationFailed` | In-memory only: the ring buffer or the read buffer could not be allocated. | Treat as memory pressure; try a smaller `bufferCapacityBytes` later, not in a loop. |
-| `.invalidConfiguration` | Fails the rules in section 3. | Fix the configuration. |
 | `.samplerStartFailed` | The C sampler refused: thread creation failed, or the main thread's Mach port is not known (section 8). | Log it. Do not loop. |
 | `.samplerBusy` | The previous session is still being stopped and reaped (`STOPPING` or later, including another thread mid-reap), or an in-memory restart could not reset the buffer because a reader was inside it. Nothing was started and no backing was set up for this call; apart from the reset case, the previous session's samples are untouched. | Poll `isActive` until `false`, then retry once. |
 | `.configMismatch` | The sampler is running with a different configuration or `paused` argument. | `stop()`, wait until `!isActive`, start again. |
@@ -574,11 +586,10 @@ tracked in [DECISIONS.md section 8](DECISIONS.md#8-open-issues-and-follow-ups).
    approximate (section 6).
 8. **Count pause/resume yourself,** apart from the engine's state, and treat a `false` return as "nothing
    happened" (section 5).
-9. **Do not tune `minFramesPerSample`.** It has no effect until a fallback walker is wired in (section 3).
-10. **Treat recovery as lossy.** Timestamps and ASLR slides belong to a dead process; check
+9. **Treat recovery as lossy.** Timestamps and ASLR slides belong to a dead process; check
     `recoveryStoppedEarly` for a cut-short session; some files are hidden from the API, so keep your own
     directory sweep; `[]` from `recoverableSessions` can mean a contended gate, so retry before concluding
     there is nothing. Process one session at a time and release it (section 7.4).
-11. **Other main-thread suspenders.** The sampler suspends the main thread on every tick. Another sampler
+10. **Other main-thread suspenders.** The sampler suspends the main thread on every tick. Another sampler
     doing the same (for example a hang sampler) doubles the suspensions; Mach suspend counts nest, so it is
     safe, but not free.

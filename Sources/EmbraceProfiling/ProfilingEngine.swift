@@ -49,8 +49,6 @@ public final class ProfilingEngine: @unchecked Sendable {
         case operationInProgress
         /// Ring buffer allocation failed.
         case bufferCreationFailed
-        /// The provided configuration is invalid.
-        case invalidConfiguration
         /// The underlying C sampler failed to start.
         case samplerStartFailed
         /// A previous sampler session is still shutting down (stopping, or not yet reaped), or a same-capacity
@@ -214,16 +212,12 @@ public final class ProfilingEngine: @unchecked Sendable {
     ///   has exited (poll ``isActive`` until `false`). Otherwise that session looks crash-like and is
     ///   listed by ``recoverableSessions(in:)`` on the next launch.
     @discardableResult
-    public func start(configuration: ProfilingConfiguration = ProfilingConfiguration(),
+    public func start(configuration: ProfilingConfiguration = .default,
                       storage: ProfilingStorage = .inMemory,
                       paused: Bool = false) -> StartResult {
         #if os(watchOS)
             return .notSupported
         #else
-            guard configuration.isValid else {
-                return .invalidConfiguration
-            }
-
             if let reason = faultReason {
                 return .faulted(reason: reason)
             }
