@@ -131,7 +131,7 @@ on for at most 10 ms). With `directory == nil` it does no filesystem I/O.
 | `.bufferCreationFailed` | In-memory only: the ring buffer or the read buffer could not be allocated. | Treat as memory pressure; try a smaller `bufferCapacityBytes` later, not in a loop. |
 | `.invalidConfiguration` | Fails the rules in section 3. | Fix the configuration. |
 | `.samplerStartFailed` | The C sampler refused: thread creation failed, or the main thread's Mach port is not known (section 8). | Log it. Do not loop. |
-| `.samplerBusy` | The previous session is still being stopped and reaped (`STOPPING` or later), or an in-memory restart could not reset the buffer because a reader was inside it. Nothing was started and no backing was set up for this call. | Poll `isActive` until `false`, then retry once. |
+| `.samplerBusy` | The previous session is still being stopped and reaped (`STOPPING` or later, including another thread mid-reap), or an in-memory restart could not reset the buffer because a reader was inside it. Nothing was started and no backing was set up for this call; apart from the reset case, the previous session's samples are untouched. | Poll `isActive` until `false`, then retry once. |
 | `.configMismatch` | The sampler is running with a different configuration. | `stop()`, wait until `!isActive`, start again. |
 | `.faulted(reason:)` | The sampler is permanently faulted (section 9). | Stop trying for this process. |
 | `.storageSetupFailed(reason:)` | File-backed only: mkdir failed, `sessionId` was not 16 bytes, the store could not be created (the reason carries `errno`), or the read buffer could not be allocated. The engine is left with **no backing**. | Fix the cause (disk full, bad path) before retrying. Do not loop. |
@@ -434,9 +434,12 @@ file, so call it off the main thread.
 | `.unreadable(.ioError(errno:))` | A syscall failed; often transient. | Leave it and retry next launch. |
 | `.notSupported` | watchOS. | |
 
-A torn or zeroed tail stops the walk at that record. Everything before it is returned as `.recovered`, with
-`result.recoveryStoppedEarly == true` to say the rest was dropped. A walk that read every committed record,
-including an empty file, reports `false`.
+A torn, zeroed or garbage record inside the committed data stops the walk at that record. Everything before
+it is returned as `.recovered`, with `result.recoveryStoppedEarly == true` to say the rest was dropped. A walk
+that read every committed record, including an empty file, reports `false`. Don't read the flag as "the app
+crashed": the writer seals each record before advancing the committed end, so the record a crash interrupts
+is past that end and an ordinary crash reports `false`. `true` means damage such as power loss with the
+control page written back ahead of the data, or corruption.
 
 ```swift
 func recoverPreviousSessions(in directory: URL) {

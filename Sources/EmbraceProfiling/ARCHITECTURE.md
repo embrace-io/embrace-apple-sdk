@@ -323,8 +323,7 @@ section covers only how the engine and the store drive it.
   start), the engine tears the new backing down and removes the file this call created, which holds no
   samples but would otherwise be listed as recoverable. Only that file: the previous session's file,
   torn down earlier in the same call, stays on disk. A failure inside `emb_profile_store_create` itself
-  is not cleaned up: after `open` it leaves an empty or zero-filled file, which peek reports as
-  `NOT_OURS`, or, if the final wrapper allocation fails, an empty file that is listed as recoverable.
+  (`ftruncate`, `mmap`, or an allocation after `open`) unlinks the file it opened.
 - After `stop()` the store stays mapped, so `retrieveSamples`, `flush` and `finalizeStorage` keep
   working on the stopped session. It is released by the next `start`.
 - `start(directory:)` does synchronous filesystem work (`createDirectory`, `open`, `ftruncate`,
@@ -467,7 +466,7 @@ caller wins a `start` and exactly one wins the reap.
 
 | Situation | What happens |
 |---|---|
-| Sampler already active | Backing left untouched (the worker may be writing), and a `directory` passed now is ignored. Running or starting: `.alreadyActive`, or `.configMismatch` for a different configuration. Stopping or not yet reaped: `.samplerBusy`. |
+| Sampler already active | Backing left untouched (the worker may be writing), and a `directory` passed now is ignored. Running or starting: `.alreadyActive`, or `.configMismatch` for a different configuration. Stopping, not yet reaped, or being reaped by another thread: `.samplerBusy`, checked before the backing is touched. Faulted: `.faulted`. |
 | Not active, `directory` given | Tear down any prior backing, create a **new file**, attach it. |
 | Not active, in-memory, same capacity as before | Reuse the buffer and **reset it**: earlier samples are gone. |
 | Not active, in-memory, first start or different capacity | Allocate a new buffer. |

@@ -92,11 +92,14 @@ emb_profile_store_t *emb_profile_store_create(const char *path,
     (void)fcntl(fd, F_SETPROTECTIONCLASS, EMB_PROTECTION_CLASS_B);
 #endif
 
-    if (ftruncate(fd, file_size) != 0) { *errno_out = errno; close(fd); return NULL; }
+    // Every failure after a successful open removes the file it created: it holds no samples, and a
+    // partly built one would be left behind invisible to the recovery API (peek reports NOT_OURS) or,
+    // on a late failure, listed as recoverable.
+    if (ftruncate(fd, file_size) != 0) { *errno_out = errno; close(fd); unlink(path); return NULL; }
 
     // --- reserve address space, then place the double-mapped data + guard + footer ---
     void *base = mmap(NULL, reserve_size, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
-    if (base == MAP_FAILED) { *errno_out = errno; close(fd); return NULL; }
+    if (base == MAP_FAILED) { *errno_out = errno; close(fd); unlink(path); return NULL; }
 
     uint8_t *b = (uint8_t *)base;
     // Lower half + aliased upper half: both MAP_SHARED over file offset 0, so a record that
@@ -172,6 +175,7 @@ fail:
     if (*errno_out == 0) { *errno_out = errno; }
     munmap(base, reserve_size);
     close(fd);
+    unlink(path);
     return NULL;
 }
 

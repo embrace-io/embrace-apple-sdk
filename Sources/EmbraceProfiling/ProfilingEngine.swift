@@ -244,6 +244,17 @@ public final class ProfilingEngine: @unchecked Sendable {
             // emb_sampler_start() may still win a fresh session on the kept backing; see the OK case.
             let backingInUse = emb_sampler_is_active()
 
+            // is_active() is also false for REAPING (another thread is joining the old worker, e.g. one
+            // polling isActive) and FAULTED. Neither can start, so emb_sampler_start would refuse, but
+            // only after the code below had reset or replaced the backing and destroyed the previous
+            // session's samples. Refuse first. STOPPED is stable while we hold the gate.
+            if !backingInUse && emb_sampler_get_state() != EMB_SAMPLER_STOPPED {
+                if let reason = faultReason {
+                    return .faulted(reason: reason)
+                }
+                return .samplerBusy
+            }
+
             let createdNewBacking: Bool
             // The session file this call created, if any. Only this file may be removed when the start
             // fails below: the previous session's file was torn down, never deleted, and stays on disk.

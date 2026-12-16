@@ -805,7 +805,9 @@ rationale is in a code comment, not a thread reply.
 odd `seq`, `frame_count == 0`, `frame_count > 1024`, or a record that overruns the committed span. It
 returns `OK` with whatever precedes it, and reports through `emb_profile_recover`'s `stopped_early_out`
 whether it stopped short of `write_pos`; Swift surfaces that as `ProfilingResult.recoveryStoppedEarly`
-on `.recovered`, so a crash-torn session can be told apart from a complete one.
+on `.recovered`, so a session damaged inside its committed data can be told apart from a complete
+one. It is not a crash signal: a record a crash interrupts lies past `write_pos`, because the writer
+seals a record before advancing it, so an ordinary crash reports `false`.
 
 **Why.** A bad `frame_count` or `seq` is the only way to find the next record's start, so there is no
 safe resync; skipping by a guess would emit misaligned frame pointers. This handles a crash-torn tail,
@@ -1030,9 +1032,8 @@ Unanswered design questions:
 
 - **Retention and cleanup.** `recoverableSessions` silently skips unknown and indeterminate files, so
   a corrupt or foreign file is never surfaced for deletion, and retention of every session file is
-  the caller's. The engine removes the file of a file-backed `start` that fails after the store is
-  built, but an allocation failure inside `emb_profile_store_create`, after it commits the identity,
-  still leaves an empty file that is listed as recoverable. Also asked: treat the directory as a FIFO
+  the caller's. A file-backed `start` that fails removes the file it created, whether the failure
+  is inside `emb_profile_store_create` or after it. Also asked: treat the directory as a FIFO
   with a retained-file cap, and whether to put the creation time in the filename.
   [#652 r3525741463](https://github.com/embrace-io/embrace-apple-sdk/pull/652#discussion_r3525741463),
   [#652 r3525744462](https://github.com/embrace-io/embrace-apple-sdk/pull/652#discussion_r3525744462),

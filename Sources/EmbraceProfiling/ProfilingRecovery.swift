@@ -179,9 +179,10 @@ extension ProfilingEngine {
 
     /// Recover one session's samples. **Read-only** — never writes, tombstones, or deletes the file.
     /// Runs synchronously; call it off the main thread. Recovering a `.finalized` handle returns
-    /// ``SessionRecoveryResult/finalized``. A recovery that stopped before the end of the session's data
-    /// (typically a crash-torn final record) still returns `.recovered`, with
-    /// ``ProfilingResult/recoveryStoppedEarly`` set.
+    /// ``SessionRecoveryResult/finalized``. A recovery that stopped at a damaged record before the end of
+    /// the session's committed data still returns `.recovered`, with
+    /// ``ProfilingResult/recoveryStoppedEarly`` set. An ordinary crash does not cause that: see
+    /// ``ProfilingResult/recoveryStoppedEarly``.
     public func recover(_ session: RecoverableSession) -> SessionRecoveryResult {
         #if os(watchOS)
             return .notSupported

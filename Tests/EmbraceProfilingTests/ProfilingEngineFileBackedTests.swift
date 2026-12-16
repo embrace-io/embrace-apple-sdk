@@ -254,6 +254,7 @@
 
             engine.stop()
             let deadline = Date().addingTimeInterval(2)
+            // timed-wait: polls the sampler's worker thread, which has no queue to drain; bounded by the deadline.
             while engine.isActive && Date() < deadline { usleep(1000) }
             XCTAssertFalse(engine.isActive)
 
@@ -297,6 +298,7 @@
                 let second = [UInt8](repeating: 0xC0 | UInt8(attempt), count: 16)
                 XCTAssertEqual(engine.start(configuration: config, directory: dir, sessionId: first), .started)
                 var deadline = Date().addingTimeInterval(2)
+                // timed-wait: polls the sampler's worker thread, which has no queue to drain; bounded by the deadline.
                 while emb_sampler_get_state() != EMB_SAMPLER_RUNNING && Date() < deadline { usleep(1000) }
 
                 engine.stop()
@@ -313,6 +315,7 @@
                 }
 
                 deadline = Date().addingTimeInterval(5)
+                // timed-wait: polls the sampler's worker thread, which has no queue to drain; bounded by the deadline.
                 while engine.isActive && Date() < deadline { usleep(1000) }
                 XCTAssertFalse(engine.isActive)
             }
@@ -376,6 +379,7 @@
             XCTAssertTrue(engine.writeSampleForTesting(timestamp: 100, frames: [0xAA], threadState: 1))
             engine.stop()
             let deadline = Date().addingTimeInterval(2)
+            // timed-wait: polls the sampler's worker thread, which has no queue to drain; bounded by the deadline.
             while engine.isActive && Date() < deadline { usleep(1000) }
             XCTAssertFalse(engine.isActive)
 

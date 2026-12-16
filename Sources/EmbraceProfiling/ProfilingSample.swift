@@ -79,9 +79,14 @@ public struct ProfilingResult: Equatable, Hashable, Sendable {
     public let frames: [UInt]
 
     /// `true` when ``ProfilingEngine/recover(_:)`` stopped at an untrustworthy record (torn, zeroed or
-    /// garbage, typically the record a crash interrupted) before the end of the session's committed data,
-    /// so the records after it were dropped. The samples here are still valid. `false` when recovery read
-    /// every committed record, and always `false` for ``ProfilingEngine/retrieveSamples(from:through:)``.
+    /// garbage) before the end of the session's committed data, so the records after it were dropped.
+    /// The samples here are still valid. `false` when recovery read every committed record, and always
+    /// `false` for ``ProfilingEngine/retrieveSamples(from:through:)``.
+    ///
+    /// This is not a crash signal. The writer seals each record before it advances the committed end,
+    /// so a record a crash interrupted lies past that end and an ordinary crash reports `false`. `true`
+    /// means damage inside the committed data, such as power loss with the control page written back
+    /// ahead of the data pages, or corruption.
     public let recoveryStoppedEarly: Bool
 
     /// Access the frame addresses for a specific sample.
