@@ -134,12 +134,17 @@ typedef int (*emb_fallback_stack_walker_fn)(thread_t thread,
 /// `_Static_assert` on `sizeof(emb_sampler_config_t)` next to that helper
 /// will catch most cases by triggering a build break, but it cannot catch
 /// a new field that fits in existing padding without changing the size.
+///
+/// The rules a config must meet are emb_sampler_config_validate's (below).
 typedef struct {
-    uint32_t sampling_interval_ms;                // Target interval between samples (ms). Must be > 0.
+    uint32_t sampling_interval_ms;                // Target interval between samples (ms).
+                                                  // Must be >= EMB_SAMPLER_MIN_INTERVAL_MS.
     uint32_t min_sampling_interval_ms;            // Minimum interval when recovering from drift (ms).
-                                                  // Must be > 0 and <= sampling_interval_ms.
-    uint32_t max_frames;                          // Maximum frames per sample. Must be > 0.
+                                                  // Must be > 0 and < sampling_interval_ms / 2.
+    uint32_t max_frames;                          // Maximum frames per sample. Must be 1...EMB_MAX_STACK_FRAMES
+                                                  // (emb_sampler_start clamps a larger value first).
     uint32_t min_frames;                          // Minimum frames before fallback to alternate stack walk (0 = no fallback).
+                                                  // Must be <= max_frames.
                                                   // 3 is the useful floor: fewer is at most the PC plus one bad frame.
     emb_fallback_stack_walker_fn fallback_walker; // Fallback stack walker (NULL = no fallback).
     bool start_paused;                            // If true, sampler comes up in RUNNING state but skips
@@ -148,27 +153,58 @@ typedef struct {
                                                   // suspend+walk+write block is gated.
 } emb_sampler_config_t;
 
+/// Shortest sampling interval a config may ask for, in milliseconds.
+#define EMB_SAMPLER_MIN_INTERVAL_MS 10u
+
+/// Outcome of emb_sampler_config_validate: OK, or the first rule the config breaks.
+typedef enum {
+    EMB_SAMPLER_CONFIG_OK                        = 0,
+    EMB_SAMPLER_CONFIG_NULL                      = 1, // The config pointer is NULL.
+    EMB_SAMPLER_CONFIG_INTERVAL_TOO_SHORT        = 2, // sampling_interval_ms < EMB_SAMPLER_MIN_INTERVAL_MS.
+    EMB_SAMPLER_CONFIG_MIN_INTERVAL_OUT_OF_RANGE = 3, // Not 0 < min_sampling_interval_ms < sampling_interval_ms / 2.
+    EMB_SAMPLER_CONFIG_MAX_FRAMES_OUT_OF_RANGE   = 4, // Not 1 <= max_frames <= EMB_MAX_STACK_FRAMES.
+    EMB_SAMPLER_CONFIG_MIN_FRAMES_EXCEEDS_MAX    = 5, // min_frames > max_frames.
+} emb_sampler_config_status_t;
+
+/// Check a config against the rules emb_sampler_start enforces. The interval division is integer
+/// division, as in `sampling_interval_ms / 2`. emb_sampler_start clamps max_frames to
+/// EMB_MAX_STACK_FRAMES before it validates, so a config this rejects only for a max_frames above that
+/// cap still starts; callers that want the strict answer call this first.
+///
+/// Pure function of its argument: no state, no logging. Safe to call from any thread.
+emb_sampler_config_status_t emb_sampler_config_validate(const emb_sampler_config_t *config);
+
 /// Result of an emb_sampler_start() call.
 ///
 /// OK means this call started a fresh session; it is never returned for a session that was already
 /// there. A caller that chose its buffer from an earlier snapshot of the state (e.g. it kept the old
 /// buffer because emb_sampler_is_active() said a worker might still write to it) can rely on that:
 /// OK means the old worker exited after the snapshot and a new one now writes to the buffer it passed.
+///
+/// The values are fixed: new codes are appended. 3 was EMB_SAMPLER_START_ERROR, which covered every
+/// failure that codes 6 to 10 now name; it is retired and never returned.
 typedef enum {
-    EMB_SAMPLER_START_OK,              // This call won STOPPED -> STARTING and created a fresh worker.
-    EMB_SAMPLER_START_BUSY,            // A previous session is still stopping/being reaped. Retry later.
-    EMB_SAMPLER_START_CONFIG_MISMATCH, // Already running with a different config or buffer.
-    EMB_SAMPLER_START_ERROR,           // Permanent failure (invalid config, null buffer, faulted, etc).
-    EMB_SAMPLER_START_ALREADY_RUNNING, // Already RUNNING with the same config+buffer. Nothing was changed.
-    EMB_SAMPLER_START_IN_PROGRESS,     // Another start owns STARTING; its worker has not reached RUNNING
-                                       // yet. Config and buffer are not compared (the owner may still be
-                                       // writing them).
+    EMB_SAMPLER_START_OK                   = 0,  // This call won STOPPED -> STARTING and created a fresh worker.
+    EMB_SAMPLER_START_BUSY                 = 1,  // A previous session is still stopping/being reaped. Retry later.
+    EMB_SAMPLER_START_CONFIG_MISMATCH      = 2,  // Already running with a different config or buffer.
+    EMB_SAMPLER_START_ALREADY_RUNNING      = 4,  // Already RUNNING with the same config+buffer. Nothing was changed.
+    EMB_SAMPLER_START_IN_PROGRESS          = 5,  // Another start owns STARTING; its worker has not reached RUNNING
+                                                 // yet. Config and buffer are not compared (the owner may still be
+                                                 // writing them).
+    EMB_SAMPLER_START_INVALID_ARGS         = 6,  // NULL buffer, or emb_sampler_config_validate rejected the config.
+    EMB_SAMPLER_START_FAULTED              = 7,  // The sampler is FAULTED (permanent); see emb_sampler_get_fault_reason.
+    EMB_SAMPLER_START_NO_MAIN_THREAD       = 8,  // The main thread is not known yet: call start from the main thread
+                                                 // once (see emb_sampler_start).
+    EMB_SAMPLER_START_NO_MEMORY            = 9,  // The frame buffer could not be allocated.
+    EMB_SAMPLER_START_THREAD_CREATE_FAILED = 10, // The worker thread could not be created (err_out has the error
+                                                 // number), or was created but could not be resumed (err_out is 0
+                                                 // and the sampler is now FAULTED).
 } emb_sampler_start_result_t;
 
 /// Start sampling the main thread into the given ring buffer.
 ///
 /// May be called from any thread. Main thread info is captured at load
-/// time via a constructor. If main thread is unavailable, returns ERROR.
+/// time via a constructor. If main thread is unavailable, returns NO_MAIN_THREAD.
 ///
 /// If the library was loaded from a background thread (e.g. via dlopen) and
 /// ``start`` has never been called from the main thread, main thread info may be
@@ -191,9 +227,15 @@ typedef enum {
 /// If the sampler is already running with a different config or buffer,
 /// returns CONFIG_MISMATCH. Callers should stop the current session first.
 ///
-/// Returns ERROR on invalid config, null buffer, thread creation failure,
-/// or if the sampler is in a permanently faulted state.
-emb_sampler_start_result_t emb_sampler_start(emb_ring_buffer_t *buffer, emb_sampler_config_t config);
+/// A failure after this call won STOPPED -> STARTING reverts to STOPPED and returns its cause:
+/// INVALID_ARGS (null buffer, or a config emb_sampler_config_validate rejects after max_frames is
+/// clamped), NO_MAIN_THREAD, NO_MEMORY or THREAD_CREATE_FAILED. Returns FAULTED if the sampler is in
+/// its permanent faulted state.
+///
+/// @param err_out On THREAD_CREATE_FAILED, receives the error number pthread_create_suspended_np
+///                returned, or 0 if the thread was created but could not be resumed. 0 for every
+///                other result. May be NULL.
+emb_sampler_start_result_t emb_sampler_start(emb_ring_buffer_t *buffer, emb_sampler_config_t config, int *err_out);
 
 /// Request the sampler to stop.
 ///

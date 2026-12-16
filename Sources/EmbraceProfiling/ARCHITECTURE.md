@@ -439,14 +439,17 @@ caller wins a `start` and exactly one wins the reap.
   the call that wins that CAS (and creates the worker) returns `OK`. In `RUNNING` it returns
   `ALREADY_RUNNING` if the buffer and config are identical (idempotent) and `CONFIG_MISMATCH`
   otherwise; in `STARTING` it returns `IN_PROGRESS` without comparing (the owner may still be writing
-  the config); in `STOPPING`, `ZOMBIE` or `REAPING` it returns `BUSY`; in `FAULTED` it returns an
-  error.
-- **Setup-failure reverts.** After winning the CAS, `start` validates the buffer pointer, the
-  config, and the main thread port, allocates the frame buffer and creates the thread. Any failure
-  reverts to `STOPPED` (from `STARTING`, or from `STOPPING` if a `stop()` slipped in) and returns
-  an error. The worker is created suspended and resumed only after its handle is stored, so a
-  `stop()` and a reap that both run before `pthread_create` returns still join the right thread; if
-  that resume fails, the sampler faults instead, since the thread can then never be joined. The Swift engine maps that to `.samplerStartFailed`, tears down a backing it created for
+  the config); in `STOPPING`, `ZOMBIE` or `REAPING` it returns `BUSY`; in `FAULTED` it returns
+  `FAULTED`.
+- **Setup-failure reverts.** After winning the CAS, `start` validates the buffer pointer and the
+  config (`emb_sampler_config_validate`, after clamping `max_frames`), resolves the main thread port,
+  allocates the frame buffer and creates the thread. Any failure reverts to `STOPPED` (from
+  `STARTING`, or from `STOPPING` if a `stop()` slipped in) and returns its cause: `INVALID_ARGS`,
+  `NO_MAIN_THREAD`, `NO_MEMORY` or `THREAD_CREATE_FAILED` (with the error number in `err_out`). The
+  worker is created suspended and resumed only after its handle is stored, so a `stop()` and a reap
+  that both run before `pthread_create` returns still join the right thread; if that resume fails,
+  the sampler faults instead, since the thread can then never be joined. The Swift engine maps every
+  such failure to `.samplerStartFailed` (or `.faulted`), tears down a backing it created for
   this call (removing the session file of a file-backed one), and returns.
 - **Stop.** `stop()` CASes `RUNNING` or `STARTING` to `STOPPING` and returns at once. The worker sees
   the new state at the top of its loop (within one interval), and moves `STOPPING -> ZOMBIE`.

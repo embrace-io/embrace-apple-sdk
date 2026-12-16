@@ -42,14 +42,15 @@
             let buf = emb_ring_buffer_create(1024 * 1024, nil)!
             defer { emb_ring_buffer_destroy(buf) }
 
-            // min_frames=999 ensures the FP walker (which typically captures
-            // ~15-30 frames on a sleeping main thread) always falls below the
-            // threshold, triggering the fallback on every sample.
+            // min_frames == max_frames == 1024 ensures the FP walker (which typically
+            // captures ~15-30 frames on a sleeping main thread) always falls below the
+            // threshold, triggering the fallback on every sample. (min_frames may not
+            // exceed max_frames; emb_sampler_config_validate rejects that.)
             let config = emb_sampler_config_t(
                 sampling_interval_ms: 50,
                 min_sampling_interval_ms: 10,
-                max_frames: 128,
-                min_frames: 999,
+                max_frames: 1024,
+                min_frames: 1024,
                 fallback_walker: { _, framesOut, maxFrames, _ in
                     gFallbackCallCount += 1
                     guard let framesOut = framesOut, maxFrames > 0 else { return 0 }
@@ -59,7 +60,7 @@
                 start_paused: false
             )
 
-            XCTAssertEqual(emb_sampler_start(buf, config), EMB_SAMPLER_START_OK)
+            XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
             Thread.sleep(forTimeInterval: 0.3)
             emb_sampler_stop()
             XCTAssertTrue(waitForSamplerToStop())
@@ -87,8 +88,8 @@
             let config = emb_sampler_config_t(
                 sampling_interval_ms: 50,
                 min_sampling_interval_ms: 10,
-                max_frames: 128,
-                min_frames: 999,
+                max_frames: 1024,
+                min_frames: 1024,  // Always above the FP walk, as in the first test.
                 fallback_walker: { _, _, _, _ in
                     gFallbackCallCount += 1
                     return 0  // Zero frames → sampler skips the write.
@@ -96,7 +97,7 @@
                 start_paused: false
             )
 
-            XCTAssertEqual(emb_sampler_start(buf, config), EMB_SAMPLER_START_OK)
+            XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
             Thread.sleep(forTimeInterval: 0.2)
             emb_sampler_stop()
             XCTAssertTrue(waitForSamplerToStop())
@@ -117,8 +118,8 @@
             let config = emb_sampler_config_t(
                 sampling_interval_ms: 50,
                 min_sampling_interval_ms: 10,
-                max_frames: 128,
-                min_frames: 999,
+                max_frames: 1024,
+                min_frames: 1024,  // Always above the FP walk, as in the first test.
                 fallback_walker: { _, _, _, _ in
                     gFallbackCallCount += 1
                     return -1
@@ -126,7 +127,7 @@
                 start_paused: false
             )
 
-            XCTAssertEqual(emb_sampler_start(buf, config), EMB_SAMPLER_START_OK)
+            XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
             Thread.sleep(forTimeInterval: 0.2)
             emb_sampler_stop()
             XCTAssertTrue(waitForSamplerToStop())
@@ -157,7 +158,7 @@
                 start_paused: false
             )
 
-            XCTAssertEqual(emb_sampler_start(buf, config), EMB_SAMPLER_START_OK)
+            XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
             Thread.sleep(forTimeInterval: 0.2)
             emb_sampler_stop()
             XCTAssertTrue(waitForSamplerToStop())

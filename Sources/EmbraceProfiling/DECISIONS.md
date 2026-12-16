@@ -402,7 +402,7 @@ because its owner may still be writing `g_config` and `g_buffer`, which are plai
 
 **Decision.** A `__attribute__((constructor))` caches the main thread's Mach port and `pthread_t` when
 the library loads on main. If it loaded elsewhere (for example `dlopen` on a background thread), the
-first `start` must run on the main thread, otherwise it returns `ERROR`.
+first `start` must run on the main thread, otherwise it returns `NO_MAIN_THREAD`.
 
 **Why.** The Mach port of the target is needed in the worker and cannot be looked up from another
 thread. The header now documents the second case because the failure otherwise only appears in

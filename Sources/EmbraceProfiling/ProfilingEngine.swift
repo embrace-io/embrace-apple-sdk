@@ -307,7 +307,7 @@ public final class ProfilingEngine: @unchecked Sendable {
                 start_paused: configuration.startPaused
             )
 
-            let startResult = emb_sampler_start(ringBuffer, config)
+            let startResult = emb_sampler_start(ringBuffer, config, nil)
 
             if startResult != EMB_SAMPLER_START_OK, createdNewBacking {
                 tearDownBacking()

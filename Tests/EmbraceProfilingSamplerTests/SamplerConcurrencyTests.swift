@@ -53,7 +53,7 @@
             for _ in 0..<threadCount {
                 group.enter()
                 queue.async {
-                    let result = emb_sampler_start(buf, config)
+                    let result = emb_sampler_start(buf, config, nil)
                     lock.lock()
                     switch result {
                     case EMB_SAMPLER_START_OK: okCount += 1
@@ -72,7 +72,7 @@
             XCTAssertEqual(okCount, 1,
                 "Exactly one concurrent start should start a fresh session")
             XCTAssertEqual(otherCount, 0,
-                "No start should return BUSY, CONFIG_MISMATCH or ERROR from a clean state")
+                "No start should return BUSY, CONFIG_MISMATCH or a failure from a clean state")
             XCTAssertEqual(okCount + joinedCount, threadCount,
                 "All calls should be OK, ALREADY_RUNNING or IN_PROGRESS (same config is idempotent)")
 
@@ -99,7 +99,7 @@
             for i in 0..<100 {
                 var result: emb_sampler_start_result_t
                 repeat {
-                    result = emb_sampler_start(buf, config)
+                    result = emb_sampler_start(buf, config, nil)
                     if result == EMB_SAMPLER_START_BUSY {
                         Thread.sleep(forTimeInterval: 0.001)
                     }
@@ -143,7 +143,7 @@
                 group.enter()
                 queue.async {
                     for _ in 0..<20 {
-                        let result = emb_sampler_start(buf, config)
+                        let result = emb_sampler_start(buf, config, nil)
                         if result == EMB_SAMPLER_START_OK {
                             Thread.sleep(forTimeInterval: 0.001)
                             emb_sampler_stop()
@@ -181,7 +181,7 @@
                 min_frames: 0,
                 fallback_walker: nil, start_paused: false)
 
-            XCTAssertEqual(emb_sampler_start(buf, config), EMB_SAMPLER_START_OK)
+            XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
             XCTAssertTrue(waitForSamplerRunning())
 
             // Non-blocking stop.
@@ -189,7 +189,7 @@
 
             // Immediately try to start again. The worker is still alive
             // (STOPPING state), so we expect BUSY.
-            let immediateResult = emb_sampler_start(buf, config)
+            let immediateResult = emb_sampler_start(buf, config, nil)
             // May be BUSY (still stopping) or OK (if worker exited very fast).
             XCTAssertTrue(
                 immediateResult == EMB_SAMPLER_START_BUSY
@@ -199,7 +199,7 @@
             if immediateResult == EMB_SAMPLER_START_BUSY {
                 // Wait for full shutdown, then start should succeed.
                 _ = waitForSamplerToStop()
-                XCTAssertEqual(emb_sampler_start(buf, config), EMB_SAMPLER_START_OK)
+                XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
             }
 
             emb_sampler_stop()

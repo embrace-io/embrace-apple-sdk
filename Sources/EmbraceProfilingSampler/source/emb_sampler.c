@@ -369,7 +369,33 @@ static void cleanup_previous_session(void) {
     sampler_checked_transition(EMB_SAMPLER_REAPING, EMB_SAMPLER_STOPPED);
 }
 
-emb_sampler_start_result_t emb_sampler_start(emb_ring_buffer_t *buffer, emb_sampler_config_t config) {
+emb_sampler_config_status_t emb_sampler_config_validate(const emb_sampler_config_t *config) {
+    if (config == NULL) {
+        return EMB_SAMPLER_CONFIG_NULL;
+    }
+    if (config->sampling_interval_ms < EMB_SAMPLER_MIN_INTERVAL_MS) {
+        return EMB_SAMPLER_CONFIG_INTERVAL_TOO_SHORT;
+    }
+    // Integer division, as ProfilingConfiguration does it: the floor must leave the drift recovery at
+    // least half the target interval.
+    if (config->min_sampling_interval_ms == 0 ||
+        config->min_sampling_interval_ms >= config->sampling_interval_ms / 2) {
+        return EMB_SAMPLER_CONFIG_MIN_INTERVAL_OUT_OF_RANGE;
+    }
+    if (config->max_frames == 0 || config->max_frames > EMB_MAX_STACK_FRAMES) {
+        return EMB_SAMPLER_CONFIG_MAX_FRAMES_OUT_OF_RANGE;
+    }
+    if (config->min_frames > config->max_frames) {
+        return EMB_SAMPLER_CONFIG_MIN_FRAMES_EXCEEDS_MAX;
+    }
+    return EMB_SAMPLER_CONFIG_OK;
+}
+
+emb_sampler_start_result_t emb_sampler_start(emb_ring_buffer_t *buffer, emb_sampler_config_t config, int *err_out) {
+    int dummy_err = 0;
+    if (err_out == NULL) { err_out = &dummy_err; }
+    *err_out = 0;
+
     // Clamp before any comparison so the idempotency check on the RUNNING path
     // sees the same value that will be stored in g_config.
     if (config.max_frames > EMB_MAX_STACK_FRAMES) {
@@ -406,7 +432,7 @@ emb_sampler_start_result_t emb_sampler_start(emb_ring_buffer_t *buffer, emb_samp
             }
             return EMB_SAMPLER_START_CONFIG_MISMATCH;
         case EMB_SAMPLER_FAULTED:  // We're permanently broken.
-            return EMB_SAMPLER_START_ERROR;
+            return EMB_SAMPLER_START_FAULTED;
         case EMB_SAMPLER_STARTING: // Someone else is starting.
             // Not BUSY: a session is coming up, not going away. g_buffer/g_config are not compared,
             // because the STARTING owner may still be writing them (they are plain, non-atomic stores).
@@ -417,39 +443,41 @@ emb_sampler_start_result_t emb_sampler_start(emb_ring_buffer_t *buffer, emb_samp
             return EMB_SAMPLER_START_BUSY;
         default:
             // BUG: We forgot to handle a new state that was added.
-            os_log_debug(emb_profiling_log(), "emb_sampler_start failed: unhandled state %d", state);
+            os_log_error(emb_profiling_log(), "emb_sampler_start failed: unhandled state %d", state);
             sampler_fault("unhandled state in emb_sampler_start");
-            return EMB_SAMPLER_START_ERROR;
+            return EMB_SAMPLER_START_FAULTED;
     }
 
-    // We own the STARTING state. Validate config.
+    // We own the STARTING state. Validate config. The failure logs below are errors, not debug: they
+    // run outside any suspend window, and each names why a start the caller asked for did not happen.
 
     if (buffer == NULL) {
-        os_log_debug(emb_profiling_log(), "emb_sampler_start failed: null buffer");
+        os_log_error(emb_profiling_log(), "emb_sampler_start failed: null buffer");
         sampler_checked_transition(EMB_SAMPLER_STARTING_OR_STOPPING_MASK, EMB_SAMPLER_STOPPED);
-        return EMB_SAMPLER_START_ERROR;
+        return EMB_SAMPLER_START_INVALID_ARGS;
     }
-    if (config.sampling_interval_ms == 0 || config.min_sampling_interval_ms == 0 ||
-        config.max_frames == 0 || config.min_sampling_interval_ms > config.sampling_interval_ms) {
-        os_log_debug(emb_profiling_log(), "emb_sampler_start failed: invalid config");
+    const emb_sampler_config_status_t config_status = emb_sampler_config_validate(&config);
+    if (config_status != EMB_SAMPLER_CONFIG_OK) {
+        os_log_error(emb_profiling_log(), "emb_sampler_start failed: invalid config (status %d)", (int)config_status);
         sampler_checked_transition(EMB_SAMPLER_STARTING_OR_STOPPING_MASK, EMB_SAMPLER_STOPPED);
-        return EMB_SAMPLER_START_ERROR;
+        return EMB_SAMPLER_START_INVALID_ARGS;
     }
 
     // Resolve main thread info. The constructor caches it when loaded on main;
     // if that missed (e.g. dlopen from a background thread), try again now.
     if (!resolve_main_thread_if_current()) {
-        os_log_debug(emb_profiling_log(),
+        os_log_error(emb_profiling_log(),
                      "emb_sampler_start failed: main thread info unavailable"
                      " (call start() from the main thread at least once)");
         sampler_checked_transition(EMB_SAMPLER_STARTING_OR_STOPPING_MASK, EMB_SAMPLER_STOPPED);
-        return EMB_SAMPLER_START_ERROR;
+        return EMB_SAMPLER_START_NO_MAIN_THREAD;
     }
 
     g_stack_frames = malloc((size_t)config.max_frames * sizeof(*g_stack_frames));
     if (g_stack_frames == NULL) {
+        os_log_error(emb_profiling_log(), "emb_sampler_start failed: frame buffer allocation");
         sampler_checked_transition(EMB_SAMPLER_STARTING_OR_STOPPING_MASK, EMB_SAMPLER_STOPPED);
-        return EMB_SAMPLER_START_ERROR;
+        return EMB_SAMPLER_START_NO_MEMORY;
     }
 
     // Compute intervals in mach absolute time ticks.
@@ -484,12 +512,14 @@ emb_sampler_start_result_t emb_sampler_start(emb_ring_buffer_t *buffer, emb_samp
     // everything the worker does, and the worker's CAS to ZOMBIE then carries it to the reaper's CAS
     // to REAPING (see sampler_cas_state for the ordering).
     pthread_t worker;
-    if (pthread_create_suspended_np(&worker, NULL, sampler_thread_func, NULL) != 0) {
-        os_log_debug(emb_profiling_log(), "emb_sampler_start failed: thread creation failure");
+    const int create_err = pthread_create_suspended_np(&worker, NULL, sampler_thread_func, NULL);
+    if (create_err != 0) {
+        os_log_error(emb_profiling_log(), "emb_sampler_start failed: thread creation failure (%d)", create_err);
         free(g_stack_frames);
         g_stack_frames = NULL;
         sampler_checked_transition(EMB_SAMPLER_STARTING_OR_STOPPING_MASK, EMB_SAMPLER_STOPPED);
-        return EMB_SAMPLER_START_ERROR;
+        *err_out = create_err;
+        return EMB_SAMPLER_START_THREAD_CREATE_FAILED;
     }
     g_worker = worker;
 
@@ -498,9 +528,9 @@ emb_sampler_start_result_t emb_sampler_start(emb_ring_buffer_t *buffer, emb_samp
         // The worker exists but can never run, so it can never be joined or reach ZOMBIE. Same
         // philosophy as a runtime fault (see sampler_fault): leak the thread and the frame buffer and
         // go terminal, rather than leave a STARTING state no worker will ever move.
-        os_log_debug(emb_profiling_log(), "emb_sampler_start failed: could not resume the new worker");
+        os_log_error(emb_profiling_log(), "emb_sampler_start failed: could not resume the new worker");
         sampler_fault("could not resume the new worker thread");
-        return EMB_SAMPLER_START_ERROR;
+        return EMB_SAMPLER_START_THREAD_CREATE_FAILED;
     }
 
     return EMB_SAMPLER_START_OK;

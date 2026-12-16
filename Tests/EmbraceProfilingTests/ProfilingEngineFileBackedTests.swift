@@ -327,7 +327,7 @@
 
         /// Forces `emb_sampler_start` to fail after the engine has created the session file: with the
         /// cached main-thread port cleared, a start from a background thread cannot resolve the main
-        /// thread, so the C layer reverts to STOPPED and returns ERROR (`.samplerStartFailed`).
+        /// thread, so the C layer reverts to STOPPED and returns NO_MAIN_THREAD (`.samplerStartFailed`).
         private func startFileBackedWithoutMainThread(sessionId: [UInt8]) -> ProfilingEngine.StartResult? {
             emb_sampler_set_main_thread_for_testing(0, nil)
             defer {
