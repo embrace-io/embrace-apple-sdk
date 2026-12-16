@@ -32,6 +32,11 @@ import XCTest
 /// meaningfully better for fully frameless stacks right now. it is structured
 /// as a fallback in anticipation of KSCrash gaining DWARF-based unwinding (see
 /// TODO below), which will recover full stacks regardless of FP presence.
+///
+/// The `test_benchmark_*` tests are skipped unless the environment variable `EMBRACE_RUN_BENCHMARKS`
+/// is `1`, so the unit test runs stay fast. To run them, set it in the scheme's test environment or on
+/// the command line (`EMBRACE_RUN_BENCHMARKS=1 swift test --filter FallbackBenchmarks`). The one
+/// plain test, that the KSCrash walker handles a stack without frame pointers, always runs.
 final class FallbackBenchmarks: XCTestCase {
 
     private static let walksPerIteration = 10_000
@@ -44,6 +49,12 @@ final class FallbackBenchmarks: XCTestCase {
     private static let maxFrames = 512
 
     // MARK: - Helpers
+
+    /// Skips the calling benchmark unless `EMBRACE_RUN_BENCHMARKS` is `1`.
+    private func skipUnlessBenchmarksEnabled() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["EMBRACE_RUN_BENCHMARKS"] == "1",
+                          "benchmarks run only with EMBRACE_RUN_BENCHMARKS=1")
+    }
 
     private func resolveStackBounds(port: thread_t) -> (bottom: UnsafeRawPointer, top: UnsafeRawPointer)? {
         guard let pth = pthread_from_mach_thread_np(port) else { return nil }
@@ -69,6 +80,7 @@ final class FallbackBenchmarks: XCTestCase {
     // MARK: - Normal stack (with frame pointers)
 
     func test_benchmark_fpWalk_normalStack() throws {
+        try skipUnlessBenchmarksEnabled()
         guard let thread = emb_test_thread_create(Self.stackDepth) else {
             XCTFail("Failed to create test thread")
             return
@@ -98,6 +110,7 @@ final class FallbackBenchmarks: XCTestCase {
     }
 
     func test_benchmark_kscrash_normalStack() throws {
+        try skipUnlessBenchmarksEnabled()
         guard let thread = emb_test_thread_create(Self.stackDepth) else {
             XCTFail("Failed to create test thread")
             return
@@ -123,7 +136,26 @@ final class FallbackBenchmarks: XCTestCase {
 
     // MARK: - No-FP stack (compiled with -fomit-frame-pointer)
 
+    /// Not a benchmark: the KSCrash walker, the intended fallback, returns frames for a suspended
+    /// thread whose code was built without frame pointers, and stays within the buffer it is given.
+    func test_kscrashWalker_noFPStack_returnsFramesWithinBuffer() throws {
+        guard let thread = emb_test_thread_nofp_create(Self.stackDepth) else {
+            XCTFail("Failed to create no-FP test thread")
+            return
+        }
+        defer { emb_test_thread_nofp_destroy(thread) }
+        let port = emb_test_thread_nofp_get_port(thread)
+
+        XCTAssertEqual(thread_suspend(port), KERN_SUCCESS)
+        let frameCount = walkWithKSCrash(port: port)
+        XCTAssertEqual(thread_resume(port), KERN_SUCCESS)
+
+        XCTAssertGreaterThan(frameCount, 0, "the walker should return at least the thread's PC")
+        XCTAssertLessThanOrEqual(frameCount, Self.maxFrames)
+    }
+
     func test_benchmark_fpWalk_noFPStack() throws {
+        try skipUnlessBenchmarksEnabled()
         guard let thread = emb_test_thread_nofp_create(Self.stackDepth) else {
             XCTFail("Failed to create no-FP test thread")
             return
@@ -160,6 +192,7 @@ final class FallbackBenchmarks: XCTestCase {
     ///   XCTAssertGreaterThanOrEqual(frameCount, Int(Self.stackDepth),
     ///       "KSCrash with DWARF unwinding should recover full stack from frameless code")
     func test_benchmark_kscrash_noFPStack() throws {
+        try skipUnlessBenchmarksEnabled()
         guard let thread = emb_test_thread_nofp_create(Self.stackDepth) else {
             XCTFail("Failed to create no-FP test thread")
             return

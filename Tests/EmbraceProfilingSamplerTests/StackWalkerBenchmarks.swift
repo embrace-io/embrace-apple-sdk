@@ -9,7 +9,18 @@
     import EmbraceProfilingTestSupport
     import XCTest
 
+    /// Benchmarks of the frame-pointer stack walker on stacks of several depths.
+    ///
+    /// They are skipped unless the environment variable `EMBRACE_RUN_BENCHMARKS` is `1`, so the unit
+    /// test runs stay fast. To run them, set it in the scheme's test environment or on the command
+    /// line (`EMBRACE_RUN_BENCHMARKS=1 swift test --filter StackWalkerBenchmarks`).
     final class StackWalkerBenchmarks: XCTestCase {
+
+        override func setUpWithError() throws {
+            try super.setUpWithError()
+            try XCTSkipUnless(ProcessInfo.processInfo.environment["EMBRACE_RUN_BENCHMARKS"] == "1",
+                              "benchmarks run only with EMBRACE_RUN_BENCHMARKS=1")
+        }
 
         // MARK: - Helpers
 
