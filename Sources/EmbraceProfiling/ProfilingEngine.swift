@@ -241,6 +241,9 @@ public final class ProfilingEngine: @unchecked Sendable {
             // Decide the backing. If the sampler is already active, leave it untouched (the worker
             // may be writing) and let emb_sampler_start() report the accurate state.
             let createdNewBacking: Bool
+            // The session file this call created, if any. Only this file may be removed when the start
+            // fails below: the previous session's file was torn down, never deleted, and stays on disk.
+            var createdSessionFile: URL?
             if wasActive {
                 createdNewBacking = false
             } else if let directory {
@@ -251,6 +254,7 @@ public final class ProfilingEngine: @unchecked Sendable {
                                                        directory: directory, sessionId: sessionId) {
                     return failure
                 }
+                createdSessionFile = activeSessionFileName.map { directory.appendingPathComponent($0) }
                 createdNewBacking = true
             } else {
                 // IN-MEMORY. If we were previously file-backed, drop the store first.
@@ -292,6 +296,9 @@ public final class ProfilingEngine: @unchecked Sendable {
 
             if startResult != EMB_SAMPLER_START_OK, createdNewBacking {
                 tearDownBacking()
+                // The sampler never wrote to the file this call created, but its identity already says
+                // "recoverable", so left on disk it would be listed by recoverableSessions(in:) next launch.
+                if let createdSessionFile { removeSessionFile(at: createdSessionFile) }
             }
 
             switch startResult {
@@ -378,13 +385,17 @@ public final class ProfilingEngine: @unchecked Sendable {
         guard let storePtr else {
             return .storageSetupFailed(reason: "store create failed (errno \(err))")
         }
+        // From here on the store has created the file and committed its identity, so each failure below
+        // also removes the file: it holds no samples, and next launch would list it as recoverable.
         guard let buf = emb_profile_store_buffer(storePtr) else {
             emb_profile_store_destroy(storePtr)
+            removeSessionFile(at: URL(fileURLWithPath: path))
             return .storageSetupFailed(reason: "store buffer unavailable")
         }
         let capacity = emb_ring_buffer_capacity(buf)
         guard let rb = malloc(capacity) else {
             emb_profile_store_destroy(storePtr)
+            removeSessionFile(at: URL(fileURLWithPath: path))
             return .storageSetupFailed(reason: "read-buffer allocation failed (\(capacity) bytes)")
         }
         store = storePtr
@@ -393,6 +404,13 @@ public final class ProfilingEngine: @unchecked Sendable {
         readBufferSize = capacity
         activeSessionFileName = fileName
         return nil
+    }
+
+    /// Remove a session file that a failed file-backed start created, after its store was destroyed.
+    /// Best-effort: if the removal fails, the file is listed as recoverable next launch, as it was before
+    /// the engine removed such files, and recovering it returns no samples.
+    private func removeSessionFile(at url: URL) {
+        try? FileManager.default.removeItem(at: url)
     }
     #endif  // !os(watchOS)
 

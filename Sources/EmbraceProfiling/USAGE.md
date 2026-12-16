@@ -336,6 +336,9 @@ DispatchQueue.global(qos: .utility).async {                  // never on the mai
 - **`start` does blocking filesystem work on the calling thread** (`createDirectory`, `open`, `ftruncate`,
   `mmap`, `mprotect`) and never hops to another queue. Call it off the main thread.
 - A `start` on an already-active engine returns `.alreadyActive` and ignores `directory` and `sessionId`.
+- A file-backed `start` that fails after creating its session file (for example `.samplerStartFailed`)
+  removes that file, so it is not listed as recoverable next launch. It never removes an earlier
+  session's file.
 - The active session's file is never listed by `recoverableSessions(in:)` and never deleted by `delete(_:)`.
 
 ### 7.2 Flushing

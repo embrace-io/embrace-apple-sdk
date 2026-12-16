@@ -543,12 +543,14 @@ suspended on the main thread or about to write; destroying the buffer then would
 (the cases are in [ARCHITECTURE.md section 7.1](ARCHITECTURE.md#71-start-semantics-in-the-engine); the
 caller-facing rule is in [USAGE.md section 4](USAGE.md#stopping-and-restarting)). A same-capacity in-memory
 restart retries `emb_ring_buffer_reset` up to three times if a reader blocks it. If the C start fails, a
-buffer created for that call is torn down immediately. A `start` while the sampler is still active leaves
+buffer created for that call is torn down immediately, and a file-backed one's session file is removed
+(only that call's file, never an earlier session's). A `start` while the sampler is still active leaves
 the backing alone.
 
 **Why.** Samples after `stop` are needed for retrieval. A failed start used to hold a buffer until the
 next call; it is released now so a later refactor cannot trip over it. The `retrieveSamples` doc
-comment says the same.
+comment says the same. Until #909 the session file of a failed file-backed start stayed on disk with a
+committed identity and no samples, so the next launch listed it as recoverable.
 
 **Status.** In effect. Source:
 [#579 r3179585048](https://github.com/embrace-io/embrace-apple-sdk/pull/579#discussion_r3179585048),
@@ -1013,8 +1015,9 @@ Unanswered design questions:
 
 - **Retention and cleanup.** `recoverableSessions` silently skips unknown and indeterminate files, so
   a corrupt or foreign file is never surfaced for deletion, and retention of every session file is
-  the caller's. A file-backed `start` that fails after the file was created
-  (the sampler then refuses to start) also leaves an empty file behind, listed as recoverable. Also asked: treat the directory as a FIFO
+  the caller's. The engine removes the file of a file-backed `start` that fails after the store is
+  built, but an allocation failure inside `emb_profile_store_create`, after it commits the identity,
+  still leaves an empty file that is listed as recoverable. Also asked: treat the directory as a FIFO
   with a retained-file cap, and whether to put the creation time in the filename.
   [#652 r3525741463](https://github.com/embrace-io/embrace-apple-sdk/pull/652#discussion_r3525741463),
   [#652 r3525744462](https://github.com/embrace-io/embrace-apple-sdk/pull/652#discussion_r3525744462),

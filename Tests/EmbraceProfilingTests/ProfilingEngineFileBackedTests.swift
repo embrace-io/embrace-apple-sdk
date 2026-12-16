@@ -214,6 +214,74 @@
             XCTAssertEqual(result.samples.count, 1)
             XCTAssertEqual(Array(result.frames), [0xAA])
         }
+
+        /// Forces `emb_sampler_start` to fail after the engine has created the session file: with the
+        /// cached main-thread port cleared, a start from a background thread cannot resolve the main
+        /// thread, so the C layer reverts to STOPPED and returns ERROR (`.samplerStartFailed`).
+        private func startFileBackedWithoutMainThread(sessionId: [UInt8]) -> ProfilingEngine.StartResult? {
+            emb_sampler_set_main_thread_for_testing(0, nil)
+            defer {
+                // Restore the cached main thread so later tests can start from any thread.
+                if pthread_main_np() != 0 {
+                    let mainMach = pthread_mach_thread_np(pthread_self())
+                    emb_sampler_set_main_thread_for_testing(mainMach, pthread_self())
+                }
+            }
+
+            let directory: URL = dir
+            let done = expectation(description: "file-backed start from a background thread")
+            var result: ProfilingEngine.StartResult?
+            DispatchQueue.global().async {
+                result = ProfilingEngine.shared.start(directory: directory, sessionId: sessionId)
+                done.fulfill()
+            }
+            wait(for: [done], timeout: 2.0)
+            return result
+        }
+
+        private func sessionFileNames() throws -> [String] {
+            try FileManager.default.contentsOfDirectory(atPath: dir.path)
+                .filter { $0.hasSuffix(".embprof") }
+                .sorted()
+        }
+
+        /// A file-backed start whose sampler then fails to start must not leave its (empty) session file
+        /// behind, or the next launch would list it as recoverable.
+        func test_fileBackedStart_samplerStartFails_leavesNoSessionFile() throws {
+            let sid = [UInt8](repeating: 0xE1, count: 16)
+
+            XCTAssertEqual(startFileBackedWithoutMainThread(sessionId: sid), .samplerStartFailed)
+
+            XCTAssertEqual(try sessionFileNames(), [])
+            XCTAssertTrue(ProfilingEngine.shared.recoverableSessions(in: dir).isEmpty)
+        }
+
+        /// The failed start removes only the file it created. The earlier session's file, which the failed
+        /// start tore down before creating its own, stays on disk and recoverable.
+        func test_fileBackedStart_samplerStartFails_keepsEarlierSessionFile() throws {
+            let engine = ProfilingEngine.shared
+            let earlier = [UInt8](repeating: 0xE2, count: 16)
+            let failing = [UInt8](repeating: 0xE3, count: 16)
+            let earlierName = earlier.map { String(format: "%02x", $0) }.joined() + ".embprof"
+
+            XCTAssertEqual(engine.start(configuration: ProfilingConfiguration(startPaused: true),
+                                        directory: dir, sessionId: earlier), .started)
+            XCTAssertTrue(engine.writeSampleForTesting(timestamp: 100, frames: [0xAA], threadState: 1))
+            engine.stop()
+            let deadline = Date().addingTimeInterval(2)
+            while engine.isActive && Date() < deadline { usleep(1000) }
+            XCTAssertFalse(engine.isActive)
+
+            XCTAssertEqual(startFileBackedWithoutMainThread(sessionId: failing), .samplerStartFailed)
+
+            XCTAssertEqual(try sessionFileNames(), [earlierName])
+            let handle = try XCTUnwrap(engine.recoverableSessions(in: dir).first)
+            XCTAssertEqual(handle.status, .recoverable)
+            guard case let .recovered(result) = engine.recover(handle) else {
+                return XCTFail("the earlier session should still be recoverable")
+            }
+            XCTAssertEqual(result.samples.count, 1)
+        }
     }
 
 #endif

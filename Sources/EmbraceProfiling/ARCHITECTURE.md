@@ -317,8 +317,12 @@ section covers only how the engine and the store drive it.
   and is tested, but is currently unused).
 - Setup failures (`mkdir`, a `sessionId` that is not 16 bytes, `open`/`ftruncate`/`mmap`, the
   read-buffer allocation) return `.storageSetupFailed(reason:)` and leave the engine with no backing.
-  If the store was built but the sampler then fails to start, the engine tears the new backing down;
-  the file it created stays on disk.
+  If the store was built but a later step fails (the read-buffer allocation, or the sampler refusing to
+  start), the engine tears the new backing down and removes the file this call created, which holds no
+  samples but would otherwise be listed as recoverable. Only that file: the previous session's file,
+  torn down earlier in the same call, stays on disk. A failure inside `emb_profile_store_create` itself
+  is not cleaned up: after `open` it leaves an empty or zero-filled file, which peek reports as
+  `NOT_OURS`, or, if the final wrapper allocation fails, an empty file that is listed as recoverable.
 - After `stop()` the store stays mapped, so `retrieveSamples`, `flush` and `finalizeStorage` keep
   working on the stopped session. It is released by the next `start`.
 - `start(directory:)` does synchronous filesystem work (`createDirectory`, `open`, `ftruncate`,
@@ -436,7 +440,7 @@ caller wins a `start` and exactly one wins the reap.
   config, and the main thread port, allocates the frame buffer and creates the thread. Any failure
   reverts to `STOPPED` (from `STARTING`, or from `STOPPING` if a `stop()` slipped in) and returns
   an error. The Swift engine maps that to `.samplerStartFailed`, tears down a backing it created for
-  this call, and returns.
+  this call (removing the session file of a file-backed one), and returns.
 - **Stop.** `stop()` CASes `RUNNING` or `STARTING` to `STOPPING` and returns at once. The worker sees
   the new state at the top of its loop (within one interval), and moves `STOPPING -> ZOMBIE`.
   `STARTING` exists so that a `stop` racing a `start` is visible: the worker finds `STOPPING`
