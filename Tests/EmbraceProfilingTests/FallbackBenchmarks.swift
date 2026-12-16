@@ -35,6 +35,10 @@ import XCTest
 final class FallbackBenchmarks: XCTestCase {
 
     private static let walksPerIteration = 10_000
+    /// KSCrash's walker is roughly 100x slower per walk than the FP walker, so its benchmarks run
+    /// fewer walks to keep each test inside CI's per-test time allowance (2 minutes by default).
+    /// Divide a measured time by the walk count to compare per-walk cost across benchmarks.
+    private static let kscrashWalksPerIteration = 1_000
     private static let stackDepth: size_t = 30
     private static let maxFrames = 512
 
@@ -110,7 +114,7 @@ final class FallbackBenchmarks: XCTestCase {
             "KSCrash walker should capture at least 1 frame on a normal stack")
 
         measure {
-            for _ in 0..<Self.walksPerIteration {
+            for _ in 0..<Self.kscrashWalksPerIteration {
                 _ = self.walkWithKSCrash(port: port)
             }
         }
@@ -170,7 +174,7 @@ final class FallbackBenchmarks: XCTestCase {
         print("KSCrash walk (no-FP stack): \(frameCount) frames")
 
         measure {
-            for _ in 0..<Self.walksPerIteration {
+            for _ in 0..<Self.kscrashWalksPerIteration {
                 _ = self.walkWithKSCrash(port: port)
             }
         }
