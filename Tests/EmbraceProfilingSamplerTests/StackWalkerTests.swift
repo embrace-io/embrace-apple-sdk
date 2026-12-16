@@ -321,6 +321,165 @@
             XCTAssertEqual(count, 0)
         }
 
+        // MARK: - Crafted frame chains
+
+        #if arch(arm64) || arch(x86_64)
+            /// Runs `body` with `port`'s thread suspended and its frame pointer set to `fp`, then puts the
+            /// saved register state back and resumes it. Returns false only when the state could not be put
+            /// back: the thread is then left suspended, and the caller must not destroy it (destroy joins it,
+            /// which would never return), so it leaks. Throws XCTSkip when the system refuses
+            /// thread_set_state, having resumed the thread untouched.
+            private func withFramePointer(
+                _ fp: UnsafeMutableRawPointer, on port: thread_t, _ body: () -> Void
+            ) throws -> Bool {
+                #if arch(arm64)
+                    var saved = arm_thread_state64_t()
+                    let flavor = thread_state_flavor_t(ARM_THREAD_STATE64)
+                #else
+                    var saved = x86_thread_state64_t()
+                    let flavor = thread_state_flavor_t(x86_THREAD_STATE64)
+                #endif
+                let count = mach_msg_type_number_t(MemoryLayout.size(ofValue: saved) / MemoryLayout<natural_t>.size)
+
+                XCTAssertEqual(thread_suspend(port), KERN_SUCCESS)
+                var gotCount = count
+                let getResult = withUnsafeMutablePointer(to: &saved) {
+                    $0.withMemoryRebound(to: natural_t.self, capacity: Int(count)) {
+                        thread_get_state(port, flavor, $0, &gotCount)
+                    }
+                }
+                guard getResult == KERN_SUCCESS else {
+                    thread_resume(port)
+                    XCTFail("thread_get_state returned \(getResult)")
+                    return true
+                }
+
+                var crafted = saved
+                #if arch(arm64)
+                    crafted.__fp = UInt64(UInt(bitPattern: fp))
+                #else
+                    crafted.__rbp = UInt64(UInt(bitPattern: fp))
+                #endif
+                let setResult = withUnsafeMutablePointer(to: &crafted) {
+                    $0.withMemoryRebound(to: natural_t.self, capacity: Int(count)) {
+                        thread_set_state(port, flavor, $0, count)
+                    }
+                }
+                guard setResult == KERN_SUCCESS else {
+                    thread_resume(port)
+                    throw XCTSkip("thread_set_state returned \(setResult)")
+                }
+
+                body()
+
+                let restoreResult = withUnsafeMutablePointer(to: &saved) {
+                    $0.withMemoryRebound(to: natural_t.self, capacity: Int(count)) {
+                        thread_set_state(port, flavor, $0, count)
+                    }
+                }
+                guard restoreResult == KERN_SUCCESS else {
+                    XCTFail("could not restore the thread's registers (\(restoreResult)); leaving it suspended")
+                    return false
+                }
+                XCTAssertEqual(thread_resume(port), KERN_SUCCESS)
+                return true
+            }
+
+            /// A 256-byte, 16-byte-aligned scratch stack of zeroed words, with `records` written as
+            /// (byte offset, saved fp offset or nil, return address) frame records.
+            private func craftedStack(_ records: [(at: Int, next: Int?, ret: UInt)]) -> UnsafeMutableRawPointer {
+                let base = UnsafeMutableRawPointer.allocate(byteCount: 256, alignment: 16)
+                base.initializeMemory(as: UInt.self, repeating: 0, count: 256 / MemoryLayout<UInt>.size)
+                for r in records {
+                    let next = r.next.map { UInt(bitPattern: base + $0) } ?? 0
+                    base.storeBytes(of: next, toByteOffset: r.at, as: UInt.self)
+                    base.storeBytes(of: r.ret, toByteOffset: r.at + 8, as: UInt.self)
+                }
+                return base
+            }
+
+            /// Walks `port`'s thread with its frame pointer at `base + fpOffset` and the stack bounds
+            /// `base ..< base + topOffset`. Returns the frames after the PC, and the truncation flag.
+            private func walkCrafted(
+                _ port: thread_t, base: UnsafeMutableRawPointer, fpOffset: Int, topOffset: Int, maxFrames: Int
+            ) throws -> (restored: Bool, frames: [UInt], truncated: Bool) {
+                var frames = [UInt](repeating: 0, count: maxFrames)
+                var count = 0
+                var truncated = false
+                var walked = false
+                let restored = try withFramePointer(base + fpOffset, on: port) {
+                    walked = stackWalk(port, UnsafeRawPointer(base), UnsafeRawPointer(base + topOffset),
+                                       &frames, maxFrames, &count, &truncated)
+                }
+                XCTAssertTrue(walked)
+                XCTAssertGreaterThan(count, 0, "frame 0 is the PC")
+                return (restored, Array(frames.prefix(count).dropFirst()), truncated)
+            }
+
+            /// A chain that points back to an earlier record stops at the first backwards link instead of
+            /// looping: A -> B -> A yields A's and B's return addresses once each.
+            func test_stackWalk_cyclicChain_stopsAtBackwardsLink() throws {
+                let thread = try XCTUnwrap(emb_test_thread_create(5))
+                var restored = true
+                defer { if restored { emb_test_thread_destroy(thread) } }
+                let base = craftedStack([(at: 0, next: 32, ret: 0xA0), (at: 32, next: 0, ret: 0xB0)])
+                defer { base.deallocate() }
+
+                let walk = try walkCrafted(emb_test_thread_get_port(thread), base: base, fpOffset: 0, topOffset: 256,
+                                           maxFrames: 16)
+                restored = walk.restored
+                XCTAssertEqual(walk.frames, [0xA0, 0xB0])
+                XCTAssertFalse(walk.truncated)
+            }
+
+            /// The walker reads both words of a record, so the whole record must lie below stack_top. A
+            /// record whose second word sits past the top is not read; with the top one word higher, it is.
+            func test_stackWalk_recordCrossingStackTop_isNotRead() throws {
+                let thread = try XCTUnwrap(emb_test_thread_create(5))
+                var restored = true
+                defer { if restored { emb_test_thread_destroy(thread) } }
+                let base = craftedStack([(at: 32, next: nil, ret: 0xC0)])
+                defer { base.deallocate() }
+                let port = emb_test_thread_get_port(thread)
+
+                let inside = try walkCrafted(port, base: base, fpOffset: 32, topOffset: 48, maxFrames: 16)
+                restored = inside.restored
+                guard restored else { return }
+                XCTAssertEqual(inside.frames, [0xC0], "a record ending exactly at stack_top is read")
+
+                let crossing = try walkCrafted(port, base: base, fpOffset: 32, topOffset: 40, maxFrames: 16)
+                restored = crossing.restored
+                XCTAssertEqual(crossing.frames, [], "a record whose return address is past stack_top is not read")
+            }
+
+            /// is_truncated says the buffer filled while the chain still had a frame; a chain that ends
+            /// exactly as the buffer fills is not truncated.
+            func test_stackWalk_isTruncated_onlyWhenChainOutlastsBuffer() throws {
+                let thread = try XCTUnwrap(emb_test_thread_create(5))
+                var restored = true
+                defer { if restored { emb_test_thread_destroy(thread) } }
+                let base = craftedStack([
+                    (at: 0, next: 16, ret: 0x10), (at: 16, next: 32, ret: 0x20),
+                    (at: 32, next: 48, ret: 0x30), (at: 48, next: nil, ret: 0x40)
+                ])
+                defer { base.deallocate() }
+                let port = emb_test_thread_get_port(thread)
+
+                // PC plus two return addresses fill 3 slots; the chain still has two records.
+                let short = try walkCrafted(port, base: base, fpOffset: 0, topOffset: 256, maxFrames: 3)
+                restored = short.restored
+                guard restored else { return }
+                XCTAssertEqual(short.frames, [0x10, 0x20])
+                XCTAssertTrue(short.truncated)
+
+                // PC plus all four return addresses fill 5 slots exactly, and the chain ends there.
+                let exact = try walkCrafted(port, base: base, fpOffset: 0, topOffset: 256, maxFrames: 5)
+                restored = exact.restored
+                XCTAssertEqual(exact.frames, [0x10, 0x20, 0x30, 0x40])
+                XCTAssertFalse(exact.truncated)
+            }
+        #endif
+
         func test_stackWalk_frameAddresses_areRealistic() {
             guard let t = emb_test_thread_create(10) else {
                 XCTFail("Failed to create test thread")
