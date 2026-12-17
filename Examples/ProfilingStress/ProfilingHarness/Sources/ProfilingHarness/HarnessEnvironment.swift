@@ -16,10 +16,15 @@
 
         /// The writable root that `profiling-reports/` and `profiling-sessions/` go under: `override` when
         /// given; inside an app extension, the App Group's container; otherwise `Documents` on iOS and macOS,
-        /// and `Caches` on tvOS, where `Documents` isn't writable.
+        /// and `Caches` on tvOS, where `Documents` isn't writable. A relative `override` is under that default root,
+        /// which is how a driver that can't know the container's path on a device (run.sh) gives each run its own
+        /// directory.
         public static func writableRoot(appGroup: String? = nil, override: String? = nil, fileManager: FileManager = .default) -> URL {
             if let override {
-                return URL(fileURLWithPath: override, isDirectory: true)
+                if override.hasPrefix("/") {
+                    return URL(fileURLWithPath: override, isDirectory: true)
+                }
+                return writableRoot(appGroup: appGroup, fileManager: fileManager).appendingPathComponent(override, isDirectory: true)
             }
             if isAppExtension, let appGroup, let container = fileManager.containerURL(forSecurityApplicationGroupIdentifier: appGroup) {
                 return container

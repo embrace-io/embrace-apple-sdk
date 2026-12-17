@@ -105,7 +105,8 @@
         /// Exit when the report is written: 0 when every criterion passed, 1 otherwise.
         public var exitWhenDone: Bool
         public var crashKind: CrashKind
-        /// Overrides the writable root that `profiling-reports/` goes under (tests, macOS tools).
+        /// Overrides the writable root that `profiling-reports/` and `profiling-sessions/` go under (tests, macOS
+        /// tools, run.sh's per-run directories). A relative path is under the default root.
         public var reportDirectory: String?
         /// Seeds the scenarios' random choices (crashMidSession's moment, lifecycle's call order). Nil
         /// picks one at random; the report records the seed used.
