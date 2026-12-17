@@ -216,6 +216,9 @@ why `isActive` is the signal to poll after `stop()`.
   than the current one (cycle guard).
 - Reports `is_truncated` when it stopped because `max_frames` was reached while the chain still had
   another frame. The sampler stores that as the `TRUNCATED` flag.
+- Reports, through an optional `emb_stack_walk_info_t`, why it stopped (`emb_stack_walk_end_t`, one
+  value per condition above plus `thread_get_state` failure and bad arguments) and how many Swift async
+  frames it followed. The sampler counts both (section 4.3).
 - Stack bounds are resolved by the caller before the suspend, since the pthread APIs that give
   them are not async-safe.
 
@@ -231,7 +234,8 @@ the main thread (the common case for statically linked SwiftPM targets). If it l
 made from the main thread and returns `NO_MAIN_THREAD` until then, which the engine reports as
 `.samplerStartFailed(.noMainThread)`.
 
-The worker runs at `QOS_CLASS_USER_INITIATED`, one tier below the main thread's user-interactive
+The worker names itself `com.embrace.profiling.sampler` (`pthread_setname_np`) as its first act, then
+runs at `QOS_CLASS_USER_INITIATED`, one tier below the main thread's user-interactive
 class: prompt enough to keep the suspend window short, not competing with the main thread.
 
 Per tick, while the state is `RUNNING`:
@@ -241,13 +245,13 @@ Per tick, while the state is `RUNNING`:
 3. Call `thread_info(THREAD_BASIC_INFO)` for the run state and the idle/swapped flags. This is a
    `mach_msg` RPC, so it runs before the suspend ([PROFILING-THREAD-STATE.md](../EmbraceProfilingSampler/PROFILING-THREAD-STATE.md)
    section 2).
-4. `thread_suspend(main)`.
+4. Read `mach_absolute_time`, then `thread_suspend(main)`.
 5. Take the timestamp, run `emb_stack_walk`, and if the walk yielded fewer than `min_frames` and a
    fallback walker is configured, run it. A fallback result of 0 or less drops the sample: it replaces
    even the frames the primary walk had captured.
-6. `thread_resume(main)`.
-7. If at least one frame was captured, `emb_ring_buffer_write` with the thread state and flags
-   (`IDLE`, `SWAPPED`, `TRUNCATED`).
+6. `thread_resume(main)`, then read `mach_absolute_time` again: the suspension's length.
+7. Update the counters (below), then, if at least one frame was captured, `emb_ring_buffer_write` with
+   the thread state and flags (`IDLE`, `SWAPPED`, `TRUNCATED`, `EXTERNALLY_SUSPENDED`).
 8. Sleep until the next deadline, clamped to `[min interval, 2 x interval]` from now (drift
    recovery with a floor so catching up never degenerates into back-to-back sampling).
 
@@ -259,6 +263,14 @@ at least 10 ms, `0 < min_sampling_interval_ms < sampling_interval_ms / 2`, `1 <=
 a start never fails them. `start` does not check that `max_frames` fits the buffer; through the Swift
 API this cannot occur, because the smallest accepted buffer (just over 128 KB) dwarfs the largest
 record (16 bytes of header plus 1024 frames).
+
+The worker counts what it does in process-global counters that `emb_sampler_get_stats` copies out
+(`emb_sampler_stats_t`): attempts, written and dropped samples, truncated walks, walk end reasons,
+suspension time (total, max, log2 histogram), interval overruns (ticks the drift floor pushed back),
+externally suspended samples and async frames walked. The worker is the only writer, every update is a
+relaxed load and store made after `thread_resume`, and `emb_sampler_start` zeroes them before it
+resumes a new worker. A reader on another thread may see fields a sample apart
+([DECISIONS.md](DECISIONS.md) SA-16).
 
 ### 4.4 `emb_profile_store` — file-backed persistence and recovery
 
@@ -667,6 +679,9 @@ per-case result tables and the examples; this is only the map.
   `SessionRecoveryResult`, `RecoveryFailure`, `RecoveryListError` and `DeleteResult` cases and the
   intended reaction to each).
 - **State queries:** `state`, `isCapturing`, `isActive` and `waitUntilInactive(timeout:)` (section 4.5).
+- **Statistics:** `statistics`, a `Statistics` value (with `WalkEndReason` and `SuspensionStatistics`)
+  read from the sampler's counters without the gate (section 4.3;
+  [USAGE.md section 6](USAGE.md#statistics)).
 - **Value types:** `ProfilingConfiguration`, `ProfilingSessionID`, `ProfilingStorage`, `ProfilingSample`
   (with its nested `ThreadState` and `Flags`), `StackFrames` and `ProfilingResult` (section 4.6).
 

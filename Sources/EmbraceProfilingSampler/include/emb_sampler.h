@@ -55,6 +55,7 @@
 #include <stdint.h>
 
 #include "emb_ring_buffer.h"
+#include "emb_stack_walker.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -322,6 +323,54 @@ const char *emb_sampler_get_fault_reason(void);
 /// Returns KERN_SUCCESS if the sampler is not faulted, or if the fault had another cause (a ring
 /// write failure, a state-machine violation).
 kern_return_t emb_sampler_get_fault_kern_return(void);
+
+/// Buckets in emb_sampler_stats_t.suspend_ns_histogram.
+#define EMB_SAMPLER_SUSPEND_HISTOGRAM_BUCKETS 16
+
+/// The name the sampler gives its worker thread, as crash reports, Instruments and thread listings show it.
+#define EMB_SAMPLER_WORKER_THREAD_NAME "com.embrace.profiling.sampler"
+
+/// What the sampler has done since the last successful emb_sampler_start: counters for its own cost and
+/// for what it saw. Every field counts up from zero.
+///
+/// "Attempted" means a worker iteration that was not paused and so tried to suspend the main thread. Every
+/// attempt that resumes the thread ends in exactly one of: a written sample, or a dropped empty one
+/// (samples_attempted == samples_written + samples_dropped_empty; a fault leaves its last attempt with
+/// neither).
+typedef struct {
+    uint64_t samples_attempted;            // Unpaused worker iterations that tried to sample.
+    uint64_t samples_written;              // Records written to the ring buffer.
+    uint64_t samples_dropped_empty;        // Attempts that captured no frames, so wrote nothing (a failed
+                                           // thread_get_state, or a fallback walker that returned <= 0).
+    uint64_t walks_truncated;              // Written records carrying EMB_RECORD_FLAG_TRUNCATED.
+    uint64_t walk_end_reason[EMB_WALK_END_COUNT]; // Why each attempt's frame-pointer walk stopped, indexed
+                                           // by emb_stack_walk_end_t. Counts the primary walk even when the
+                                           // fallback walker then replaced its frames.
+    uint64_t suspend_ns_total;             // Time the main thread was held suspended, summed (ns).
+    uint64_t suspend_ns_max;               // The longest single suspension (ns).
+    uint64_t suspend_ns_histogram[EMB_SAMPLER_SUSPEND_HISTOGRAM_BUCKETS]; // Suspensions by duration, in
+                                           // log2 buckets of microseconds: [0] < 1 µs, [1] 1-2 µs, [2] 2-4 µs,
+                                           // ... [14] 8.19-16.4 ms, [15] >= 16.4 ms.
+    uint64_t interval_overruns;            // Iterations that finished so late that even the drift floor
+                                           // (min_sampling_interval_ms) could not keep the cadence: the next
+                                           // wake-up was pushed back to the floor.
+    uint64_t samples_externally_suspended; // Written records carrying EMB_RECORD_FLAG_EXTERNALLY_SUSPENDED: the
+                                           // thread was already suspended by someone else when sampled.
+    uint64_t async_frames_walked;          // Frame records the walker followed through a Swift async frame
+                                           // pointer (bit 60 set), summed over every attempt.
+} emb_sampler_stats_t;
+
+/// Copy the sampler's counters into `out`. Safe on any thread, at any time, in any state; never blocks.
+///
+/// The counters reset to zero when emb_sampler_start launches a worker (before it runs; also when
+/// resuming that worker then fails and faults the sampler) and keep their values after the session stops
+/// or faults, until the next start launches one.
+///
+/// Each field is read on its own (relaxed atomic loads) while the worker may still be writing, so the
+/// result is not a consistent snapshot: one field may be a sample ahead of another, and the identity in
+/// the struct's comment may be off by one while a session runs. Read it after the sampler stops for an
+/// exact one. NULL `out` does nothing.
+void emb_sampler_get_stats(emb_sampler_stats_t *out);
 
 #ifdef __cplusplus
 }

@@ -46,6 +46,82 @@ static _Atomic int g_fault_kr = KERN_SUCCESS; // kern_return_t of the failed thr
                                            // A lock-free atomic, so it may be stored inside the suspend
                                            // window. Published by sampler_fault's release store.
 
+static uint32_t g_timebase_numer = 1;      // mach_absolute_time -> ns, cached by emb_sampler_start for
+static uint32_t g_timebase_denom = 1;      // the worker's suspension timing.
+
+// The counters emb_sampler_get_stats reports (emb_sampler_stats_t, field for field). The worker is the
+// only writer, so each update is a relaxed load and store rather than a read-modify-write; readers on
+// other threads use relaxed loads and accept that fields may be from slightly different moments. The
+// worker never updates them inside the suspend window: samples_attempted before it, the rest after
+// thread_resume.
+typedef struct {
+    _Atomic uint64_t samples_attempted;
+    _Atomic uint64_t samples_written;
+    _Atomic uint64_t samples_dropped_empty;
+    _Atomic uint64_t walks_truncated;
+    _Atomic uint64_t walk_end_reason[EMB_WALK_END_COUNT];
+    _Atomic uint64_t suspend_ns_total;
+    _Atomic uint64_t suspend_ns_max;
+    _Atomic uint64_t suspend_ns_histogram[EMB_SAMPLER_SUSPEND_HISTOGRAM_BUCKETS];
+    _Atomic uint64_t interval_overruns;
+    _Atomic uint64_t samples_externally_suspended;
+    _Atomic uint64_t async_frames_walked;
+} sampler_stats_storage_t;
+
+static sampler_stats_storage_t g_stats;
+
+_Static_assert(ATOMIC_LLONG_LOCK_FREE == 2, "the stats counters must be lock-free 64-bit atomics");
+
+static inline uint64_t stat_load(_Atomic uint64_t *counter) {
+    return atomic_load_explicit(counter, memory_order_relaxed);
+}
+
+/// Worker only (single writer): add `n` without a read-modify-write.
+static inline void stat_add(_Atomic uint64_t *counter, uint64_t n) {
+    atomic_store_explicit(counter, stat_load(counter) + n, memory_order_relaxed);
+}
+
+static inline void stat_clear(_Atomic uint64_t *counter) {
+    atomic_store_explicit(counter, 0, memory_order_relaxed);
+}
+
+/// Zero every counter. Called only while no worker runs (from emb_sampler_start before it resumes the new
+/// worker, and from reset_for_testing), so it races only with readers.
+static void sampler_stats_reset(void) {
+    stat_clear(&g_stats.samples_attempted);
+    stat_clear(&g_stats.samples_written);
+    stat_clear(&g_stats.samples_dropped_empty);
+    stat_clear(&g_stats.walks_truncated);
+    for (int i = 0; i < EMB_WALK_END_COUNT; i++) { stat_clear(&g_stats.walk_end_reason[i]); }
+    stat_clear(&g_stats.suspend_ns_total);
+    stat_clear(&g_stats.suspend_ns_max);
+    for (int i = 0; i < EMB_SAMPLER_SUSPEND_HISTOGRAM_BUCKETS; i++) { stat_clear(&g_stats.suspend_ns_histogram[i]); }
+    stat_clear(&g_stats.interval_overruns);
+    stat_clear(&g_stats.samples_externally_suspended);
+    stat_clear(&g_stats.async_frames_walked);
+}
+
+/// The histogram bucket for a suspension of `ns`: [0] below 1 µs, then [k] for [2^(k-1), 2^k) µs, with
+/// the last bucket open-ended (>= 2^14 µs, about 16.4 ms).
+static inline int suspend_histogram_bucket(uint64_t ns) {
+    const uint64_t us = ns / 1000;
+    if (us == 0) {
+        return 0;
+    }
+    const int bucket = 64 - __builtin_clzll(us);  // 1 for 1 µs, 2 for 2-3 µs, 3 for 4-7 µs, ...
+    return bucket < EMB_SAMPLER_SUSPEND_HISTOGRAM_BUCKETS ? bucket : EMB_SAMPLER_SUSPEND_HISTOGRAM_BUCKETS - 1;
+}
+
+/// Worker only, after thread_resume: record one suspension of `ticks` mach_absolute_time units.
+static void sampler_stats_record_suspension(uint64_t ticks) {
+    const uint64_t ns = ticks * g_timebase_numer / g_timebase_denom;
+    stat_add(&g_stats.suspend_ns_total, ns);
+    if (ns > stat_load(&g_stats.suspend_ns_max)) {
+        atomic_store_explicit(&g_stats.suspend_ns_max, ns, memory_order_relaxed);
+    }
+    stat_add(&g_stats.suspend_ns_histogram[suspend_histogram_bucket(ns)], 1);
+}
+
 static thread_t g_main_mach_thread_cached = MACH_PORT_NULL;
 static pthread_t g_main_pthread_cached = NULL;
 
@@ -218,6 +294,10 @@ _Static_assert(sizeof(emb_sampler_config_t) == 32,
 static void *sampler_thread_func(void *arg) {
     (void)arg;
 
+    // Named first, so crash reports, Instruments and thread listings identify the worker from its first
+    // instruction. Darwin's pthread_setname_np names the calling thread; a failure only costs the name.
+    (void)pthread_setname_np(EMB_SAMPLER_WORKER_THREAD_NAME);
+
     run_test_hook(&g_test_hook_worker_starting);
 
     // Verify we're in the expected state and transition to RUNNING.
@@ -248,6 +328,8 @@ static void *sampler_thread_func(void *arg) {
         // pause/resume cycles. Relaxed load is sufficient: there's no data
         // dependency between this flag and the sample buffer.
         if (!atomic_load_explicit(&g_paused, memory_order_relaxed)) {
+            stat_add(&g_stats.samples_attempted, 1);
+
             // Re-read stack bounds each cycle. pthread_get_stackaddr_np/stacksize_np
             // are safe to call from any thread and read directly from the pthread
             // struct. Done before thread_suspend so we're outside the async-safe section.
@@ -278,6 +360,9 @@ static void *sampler_thread_func(void *arg) {
                 }
             }
 
+            // Suspension time runs from just before thread_suspend to just after thread_resume.
+            // mach_absolute_time reads the clock in user space (commpage), so it is safe to call here.
+            const uint64_t suspend_start_ticks = mach_absolute_time();
             const kern_return_t suspend_kr = thread_suspend(g_main_thread);
             if (suspend_kr != KERN_SUCCESS) {
                 // Most likely the Mach port is dead/invalid (thread terminated or port recycled), but
@@ -302,6 +387,7 @@ static void *sampler_thread_func(void *arg) {
 
             size_t frame_count = 0;
             bool stack_truncated = false;
+            emb_stack_walk_info_t walk_info = { EMB_WALK_END_INVALID_ARGS, 0 };
             // The return value is ignored on purpose. It is false only for bad arguments or a
             // thread_get_state failure, which happens on process teardown or a broken runtime.
             // Neither is worth faulting the sampler over, and nothing can be logged inside this
@@ -313,7 +399,8 @@ static void *sampler_thread_func(void *arg) {
                            g_stack_frames,
                            g_config.max_frames,
                            &frame_count,
-                           &stack_truncated);
+                           &stack_truncated,
+                           &walk_info);
 
             if (frame_count < g_config.min_frames && fallback_walker != NULL) {
                 bool fb_truncated = false;
@@ -335,6 +422,7 @@ static void *sampler_thread_func(void *arg) {
             }
 
             const kern_return_t resume_kr = thread_resume(g_main_thread);
+            const uint64_t suspend_end_ticks = mach_absolute_time();
             if (resume_kr != KERN_SUCCESS) {
                 // Most likely the Mach port is dead/invalid (unchecked; the code is recorded). The
                 // target thread is left suspended (if it still exists) because we have no valid port
@@ -348,6 +436,12 @@ static void *sampler_thread_func(void *arg) {
 
             // END ASYNC-SAFE SECTION
             // ====================================================================
+
+            sampler_stats_record_suspension(suspend_end_ticks - suspend_start_ticks);
+            if ((unsigned)walk_info.end_reason < EMB_WALK_END_COUNT) {
+                stat_add(&g_stats.walk_end_reason[walk_info.end_reason], 1);
+            }
+            stat_add(&g_stats.async_frames_walked, walk_info.async_frames);
 
             // Write the captured stack trace to the ring buffer.
             // In normal operation this succeeds: the Swift layer's minimum buffer size
@@ -368,6 +462,11 @@ static void *sampler_thread_func(void *arg) {
                     sampler_fault("ring buffer write failed (buffer corrupt or misconfigured)");
                     return NULL;
                 }
+                stat_add(&g_stats.samples_written, 1);
+                if (flags & EMB_RECORD_FLAG_TRUNCATED) { stat_add(&g_stats.walks_truncated, 1); }
+                if (flags & EMB_RECORD_FLAG_EXTERNALLY_SUSPENDED) { stat_add(&g_stats.samples_externally_suspended, 1); }
+            } else {
+                stat_add(&g_stats.samples_dropped_empty, 1);
             }
         }
 
@@ -382,6 +481,9 @@ static void *sampler_thread_func(void *arg) {
         // back-to-back samples, starving the main thread of runtime. If too
         // high, we could effectively lock up this worker thread.
         uint64_t now = mach_absolute_time();
+        if (next_deadline < now + g_min_interval_ticks) {
+            stat_add(&g_stats.interval_overruns, 1);
+        }
         next_deadline = clamp_u64(next_deadline, now + g_min_interval_ticks, now + g_max_interval_ticks);
 
         mach_wait_until(next_deadline);
@@ -541,6 +643,8 @@ emb_sampler_start_result_t emb_sampler_start(emb_ring_buffer_t *buffer, emb_samp
     // Upper bound: 2x target interval. Purely a safeguard against a bad
     // deadline miscalculation producing a huge sleep.
     g_max_interval_ticks = 2 * g_interval_ticks;
+    g_timebase_numer = timebase.numer;
+    g_timebase_denom = timebase.denom;
 
     g_buffer = buffer;
     g_config = config;
@@ -571,6 +675,10 @@ emb_sampler_start_result_t emb_sampler_start(emb_ring_buffer_t *buffer, emb_samp
         return EMB_SAMPLER_START_THREAD_CREATE_FAILED;
     }
     g_worker = worker;
+
+    // Zero the counters while no worker can write them: the previous session's was joined before STOPPED,
+    // and this one cannot run until the resume below, which orders these stores before its first update.
+    sampler_stats_reset();
 
     const mach_port_t worker_port = pthread_mach_thread_np(worker);
     const kern_return_t resume_kr = worker_port == MACH_PORT_NULL ? KERN_INVALID_ARGUMENT : thread_resume(worker_port);
@@ -657,6 +765,25 @@ const char *emb_sampler_get_fault_reason(void) {
     return g_fault_reason;
 }
 
+void emb_sampler_get_stats(emb_sampler_stats_t *out) {
+    if (out == NULL) {
+        return;
+    }
+    out->samples_attempted = stat_load(&g_stats.samples_attempted);
+    out->samples_written = stat_load(&g_stats.samples_written);
+    out->samples_dropped_empty = stat_load(&g_stats.samples_dropped_empty);
+    out->walks_truncated = stat_load(&g_stats.walks_truncated);
+    for (int i = 0; i < EMB_WALK_END_COUNT; i++) { out->walk_end_reason[i] = stat_load(&g_stats.walk_end_reason[i]); }
+    out->suspend_ns_total = stat_load(&g_stats.suspend_ns_total);
+    out->suspend_ns_max = stat_load(&g_stats.suspend_ns_max);
+    for (int i = 0; i < EMB_SAMPLER_SUSPEND_HISTOGRAM_BUCKETS; i++) {
+        out->suspend_ns_histogram[i] = stat_load(&g_stats.suspend_ns_histogram[i]);
+    }
+    out->interval_overruns = stat_load(&g_stats.interval_overruns);
+    out->samples_externally_suspended = stat_load(&g_stats.samples_externally_suspended);
+    out->async_frames_walked = stat_load(&g_stats.async_frames_walked);
+}
+
 kern_return_t emb_sampler_get_fault_kern_return(void) {
     // The acquire load of FAULTED synchronizes with sampler_fault's release store, which follows the
     // relaxed store of the code in sampler_fault_kr.
@@ -682,6 +809,7 @@ bool emb_sampler_reset_for_testing(void) {
     g_fault_reason = NULL;
     atomic_store_explicit(&g_fault_kr, KERN_SUCCESS, memory_order_relaxed);
     atomic_store_explicit(&g_paused, false, memory_order_relaxed);
+    sampler_stats_reset();
     atomic_store_explicit(&g_state, EMB_SAMPLER_STOPPED, memory_order_release);
     return true;
 }

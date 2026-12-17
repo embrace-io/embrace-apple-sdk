@@ -338,6 +338,37 @@ The error is however much the wall clock moved relative to the monotonic clock s
 user setting the time, sleep). Where you can, record `clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)` at the
 moment of the event itself instead of converting from a `Date`.
 
+### Statistics
+
+`statistics` reports what the sampler has done since the last successful `start`: what it cost the main
+thread and what it saw. It reads counters directly, without the engine's gate, so it never blocks and
+is cheap enough to poll from any thread.
+
+```swift
+let stats = ProfilingEngine.shared.statistics
+let suspended = stats.suspension
+print("""
+    \(stats.samplesWritten) samples, \(stats.samplesDroppedEmpty) dropped, \(stats.walksTruncated) truncated
+    main thread suspended \(suspended.totalNanoseconds) ns in total, \
+    p50 ≤ \(suspended.p50Nanoseconds ?? 0) ns, p99 ≤ \(suspended.p99Nanoseconds ?? 0) ns, max \(suspended.maxNanoseconds) ns
+    """)
+```
+
+| Field | Meaning |
+|---|---|
+| `samplesAttempted` | Ticks, while not paused, that tried to sample. Equals `samplesWritten + samplesDroppedEmpty` once stopped, unless the session faulted. |
+| `samplesWritten`, `samplesDroppedEmpty` | Samples written, and attempts that captured no frames. |
+| `walksTruncated` | Written samples with the `truncated` flag. |
+| `walkEndReasons` | Why each walk stopped, every `WalkEndReason` present. `nullFramePointer` is the normal end; many `outOfBounds` or `misaligned` ends suggest code built without frame pointers. |
+| `suspension` | Total and longest suspension, a 16-bucket log2 histogram (microseconds), and p50/p99 estimated from it: an upper bound within a factor of two, capped at the max. |
+| `intervalOverruns` | Ticks so late that even the minimum interval could not keep the cadence. |
+| `samplesExternallySuspended` | Samples with the `externallySuspended` flag: a GC, another profiler, a hang detector or a debugger already held the thread. |
+| `asyncFramesWalked` | Frames the walker followed through Swift async code. |
+
+The counters reset when a session starts and keep their values after it stops or faults, until the next
+start launches a worker. While a session runs, fields are read one at a time and may be a sample apart; read after the
+engine is inactive for exact values. On watchOS every counter is zero.
+
 ## 7. File-backed mode and recovery
 
 File-backed mode persists the ring buffer so that a crash, `SIGKILL`, watchdog termination or Jetsam kill
@@ -558,7 +589,7 @@ thread.
 |---|---|---|
 | `start` | Spins up to 10 ms on the gate. File-backed: blocking filesystem I/O. | Off the main thread when file-backed. |
 | `stop`, `pause`, `resume` | None. A relaxed or CAS atomic. | Any thread, any rate. |
-| `state`, `isActive`, `isCapturing` | None. | `isActive` also joins and cleans up the worker thread once it has exited. |
+| `state`, `isActive`, `isCapturing`, `statistics` | None. | `isActive` also joins and cleans up the worker thread once it has exited. |
 | `waitUntilInactive` | Sleeps in 1 ms steps until inactive or the timeout. | Off the main thread. |
 | `retrieveSamples` | Spins up to 10 ms; allocates in proportion to the result. | Not for hot paths. |
 | `flush`, `finalizeStorage` | Spins up to 10 ms; return `.busy` on contention. | |
