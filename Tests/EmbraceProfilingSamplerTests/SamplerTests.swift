@@ -646,8 +646,9 @@
             defer { emb_sampler_set_main_thread_for_testing(0, nil) }
 
             XCTAssertEqual(thread_suspend(port), KERN_SUCCESS)
+            // The drift floor must stay under half the interval (emb_sampler_config_validate).
             let config = emb_sampler_config_t(
-                sampling_interval_ms: 20, min_sampling_interval_ms: 10,
+                sampling_interval_ms: 50, min_sampling_interval_ms: 10,
                 max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false)
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
             let gotRecords = waitForRecords(buf, atLeast: 3)
