@@ -729,8 +729,9 @@ A short list. [DECISIONS.md](DECISIONS.md) has the reasoning, the alternatives a
   `emb_sampler_reset_for_testing`, `emb_sampler_inject_fault_for_testing` and
   `emb_sampler_set_main_thread_for_testing` (in `emb_sampler.c`), accessors into the opaque ring buffer
   (`emb_ring_buffer_data_for_testing`, `emb_ring_buffer_next_seq_for_testing`,
-  `emb_ring_buffer_set_write_pos_for_testing`, in `emb_ring_buffer.c`) and `emb_profile_store_reset`
-  (in `emb_profile_store.c`). It also provides a helper thread the walker tests sample in place of the real main
+  `emb_ring_buffer_set_write_pos_for_testing`, in `emb_ring_buffer.c`), `emb_profile_store_reset`
+  (in `emb_profile_store.c`) and `emb_profiling_set_test_point_hook_for_testing` (in `emb_ring_buffer.c`),
+  which installs the kill-point hook the ring write and the finalize call (DECISIONS.md TS-8). It also provides a helper thread the walker tests sample in place of the real main
   thread. The `NoFP` variant builds the helper with `-fomit-frame-pointer`, which is effective on
   x86_64 and suppressed by the ABI on arm64; it is for comparing frame-pointer and fallback walks.
   `ProfilingEngine+Testing.swift` adds hermetic helpers (`allocateBufferForTesting`,

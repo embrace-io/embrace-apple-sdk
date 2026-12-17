@@ -34,6 +34,15 @@ uintptr_t emb_stress_marker_lo(void);
 /// The first address after the marker function: the start of a function defined right after it.
 uintptr_t emb_stress_marker_hi(void);
 
+/// Arms `emb_stress_kill_hook`: it raises `SIGKILL` on the `hits`-th call with `point`, an
+/// `emb_test_point_t` value. Call before installing the hook.
+void emb_stress_kill_arm(int point, int64_t hits);
+
+/// A kill-point hook for `emb_profiling_set_test_point_hook_for_testing`. It runs on the engine's
+/// threads at the kill points, so it does only what is async-signal-safe: an atomic count, and on the
+/// armed hit `SIGKILL` to the process, after which it parks the calling thread until the process is gone.
+void emb_stress_kill_hook(int point);
+
 #ifdef __cplusplus
 }
 #endif

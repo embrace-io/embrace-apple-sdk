@@ -43,6 +43,28 @@ uint64_t emb_ring_buffer_next_seq_for_testing(const struct emb_ring_buffer *buf)
 /// No-op if buf is NULL.
 void emb_ring_buffer_set_write_pos_for_testing(struct emb_ring_buffer *buf, uint64_t write_pos);
 
+/// TEST-ONLY kill points (DECISIONS TS-8). The values mirror the sampler's private
+/// `emb_test_point_t` (emb_profiling_internal.h); keep the two the same.
+typedef enum {
+    /// emb_ring_buffer_write: the eviction is published (oldest_pos), the new record not yet started.
+    EMB_TEST_POINT_RING_AFTER_EVICTION = 1,
+    /// emb_ring_buffer_write: the record is copied and sealed, write_pos not yet advanced.
+    EMB_TEST_POINT_RING_BEFORE_PUBLISH = 2,
+    /// The store's version write (finalize, and the test-only reset): the metadata page is writable,
+    /// format_version not yet stored.
+    EMB_TEST_POINT_STORE_VERSION_UNPROTECTED = 3,
+} emb_test_point_t;
+
+/// TEST-ONLY: Install `hook`, called with an `emb_test_point_t` value at every kill point on whatever
+/// thread reaches it (the sampler's worker for the ring points, the finalizing caller for the store
+/// point), or pass NULL to remove it. None is reached while the main thread is suspended, but the ring
+/// points run on the sampler's hot path: keep the hook short and async-signal-safe. A hook that kills
+/// the process must not return afterwards: SIGKILL sent to itself is not immediate, and other threads keep
+/// running, so send it with `kill(getpid(), SIGKILL)` and park the thread in `pause()` (DECISIONS.md
+/// TS-8). The ring-after-eviction point fires on every write, whether or not anything was evicted.
+/// Defined in emb_ring_buffer.c.
+void emb_profiling_set_test_point_hook_for_testing(void (*hook)(int point));
+
 // ---------------------------------------------------------------------------
 // TEST-ONLY state helpers, defined in this test-support target (emb_ring_buffer_test_state.c), not in
 // EmbraceProfilingSampler. They reach the ring buffer's reader count and resetting flag through a

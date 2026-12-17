@@ -383,7 +383,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "EmbraceProfilingStressHelper",
-            dependencies: ["EmbraceProfiling", "EmbraceProfilingStressMarker"],
+            dependencies: ["EmbraceProfiling", "EmbraceProfilingStressMarker", "EmbraceProfilingTestSupport"],
             path: "Tests/EmbraceProfilingStressHelper"
         ),
         .testTarget(

@@ -9,7 +9,9 @@
 
 #if TARGET_OS_OSX
 
+#include <signal.h>
 #include <stdatomic.h>
+#include <unistd.h>
 
 #if __has_feature(ptrauth_calls)
 #include <ptrauth.h>
@@ -61,6 +63,30 @@ uintptr_t emb_stress_marker_lo(void) {
 
 uintptr_t emb_stress_marker_hi(void) {
     return strip_code_pointer(emb_stress_marker_end);
+}
+
+static atomic_int g_kill_point = 0;
+static _Atomic int64_t g_kill_hits = 0;
+static _Atomic int64_t g_kill_seen = 0;
+
+void emb_stress_kill_arm(int point, int64_t hits) {
+    atomic_store_explicit(&g_kill_seen, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_kill_hits, hits, memory_order_relaxed);
+    atomic_store_explicit(&g_kill_point, point, memory_order_release);
+}
+
+void emb_stress_kill_hook(int point) {
+    if (point != atomic_load_explicit(&g_kill_point, memory_order_acquire)) { return; }
+    const int64_t seen = atomic_fetch_add_explicit(&g_kill_seen, 1, memory_order_relaxed) + 1;
+    if (seen == atomic_load_explicit(&g_kill_hits, memory_order_relaxed)) {
+        // SIGKILL is not delivered synchronously: the process is torn down on the kernel's schedule,
+        // and the thread that sent it can return and run on for a moment (seen on GCD worker threads,
+        // which then finished the finalize). Park this thread so it never goes back into the engine.
+        kill(getpid(), SIGKILL);
+        for (;;) {
+            pause();
+        }
+    }
 }
 
 #endif /* TARGET_OS_OSX */

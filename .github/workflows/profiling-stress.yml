@@ -21,7 +21,7 @@ jobs:
   profiling-stress:
     name: Profiling stress (macOS, Xcode ${{ matrix.xcode }})
     if: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:stress') }}
-    # The S1 shards stop starting iterations at 90 s each (about 9 minutes of tests for 8 shards),
+    # The S1 shards stop starting iterations at 90 s each (about 7 minutes of tests for 10 shards, after a ~4 minute build),
     # and `swift test` has no per-test allowance, so this cap is the backstop for a hang.
     timeout-minutes: 30
     runs-on: macos-26

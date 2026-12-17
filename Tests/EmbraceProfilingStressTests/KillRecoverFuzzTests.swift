@@ -18,6 +18,10 @@
     /// - `uniform` shards (0 to 3) run `steady` helpers killed 0 to 2.5 s after the spawn.
     /// - `anchored` shards (4 to 7) run `churn` helpers killed 0 to 1,500 us after the k-th (1 to 3)
     ///   occurrence of a drawn stage marker.
+    /// - `hooked` shards (8 and 9) run helpers that kill themselves from a test-only kill point (DECISIONS
+    ///   TS-8) on its n-th hit: a ring write's (`steady`, n up to twice what the ring holds) or the
+    ///   finalize's (`churn`, n up to 4). The test sends no kill unless the hook never fires, which fails
+    ///   the iteration.
     ///
     /// Shard N draws from SplitMix64 seeded with seed + N. Kill timing is a race, so a seed does not repeat
     /// a kill instant: a failing iteration's files are the reproduction. They are saved, with the helper's
@@ -36,7 +40,7 @@
         /// A full run must complete at least this share of its planned iterations, so a slow runner cannot
         /// quietly do far fewer under the shards' time cap.
         private static let minimumCompletedShare = 0.8
-        private static let shardCount = 8
+        private static let shardCount = 10
 
         // MARK: - Tests
 
@@ -71,6 +75,8 @@
         func test_s1_shard5_anchored() throws { try runShard(5, policy: .anchored) }
         func test_s1_shard6_anchored() throws { try runShard(6, policy: .anchored) }
         func test_s1_shard7_anchored() throws { try runShard(7, policy: .anchored) }
+        func test_s1_shard8_hooked() throws { try runShard(8, policy: .hooked) }
+        func test_s1_shard9_hooked() throws { try runShard(9, policy: .hooked) }
 
         /// Checks, pooled over every shard of this run, that at least 80% of the planned iterations ran, that
         /// each bucket got at least 5 kills and that at least 95% of recovered samples hold a marker
@@ -154,6 +160,9 @@
             var stage: HelperStage = .preStart
             var occurrence = 1
             var jitterUs: UInt64 = 0
+            /// `hooked`: the kill point and the hit the helper dies on.
+            var hookPoint: HookPoint = .afterEviction
+            var hookHits = 1
 
             static func draw(policy: KillPolicy, rng: inout SplitMix64) -> IterationPlan {
                 var plan = IterationPlan(policy: policy, helperSeed: rng.next())
@@ -165,11 +174,26 @@
                     plan.stage = stages[Int(rng.next(below: UInt64(stages.count)))]
                     plan.occurrence = 1 + Int(rng.next(below: 3))
                     plan.jitterUs = rng.next(below: S1Settings.anchoredMaxJitterUs + 1)
+                case .hooked:
+                    let points = HookPoint.allCases
+                    plan.hookPoint = points[Int(rng.next(below: UInt64(points.count)))]
+                    let maxHits = plan.hookPoint.isWritePoint ? S1Settings.hookedMaxWriteHits : S1Settings.hookedMaxFinalizeHits
+                    plan.hookHits = 1 + Int(rng.next(below: maxHits))
                 }
                 return plan
             }
 
-            var mode: String { policy == .uniform ? "steady" : "churn" }
+            var mode: String {
+                switch policy {
+                case .uniform: return "steady"
+                case .anchored: return "churn"
+                case .hooked: return hookPoint.isWritePoint ? "steady" : "churn"
+                }
+            }
+
+            var killArguments: [String] {
+                policy == .hooked ? ["--kill-at", hookPoint.rawValue, "--kill-after", "\(hookHits)"] : []
+            }
 
             var description: String {
                 switch policy {
@@ -177,6 +201,8 @@
                     return "mode=\(mode) policy=uniform killMs=\(String(format: "%.1f", Double(killAfterNs) / 1e6))"
                 case .anchored:
                     return "mode=\(mode) policy=anchored stage=\(stage.rawValue) k=\(occurrence) jitterUs=\(jitterUs)"
+                case .hooked:
+                    return "mode=\(mode) policy=hooked point=\(hookPoint.rawValue) n=\(hookHits)"
                 }
             }
         }
@@ -225,7 +251,8 @@
 
             let spawnedWall = Date()
             let process = try HelperProcess.spawn(
-                executable: helper, arguments: helperArguments(mode: plan.mode, directory: sessions, seed: plan.helperSeed), logURL: logURL)
+                executable: helper, arguments: helperArguments(mode: plan.mode, directory: sessions, seed: plan.helperSeed) + plan.killArguments,
+                logURL: logURL)
 
             var runFailures: [String] = []
             switch plan.policy {
@@ -241,6 +268,14 @@
                 } else {
                     runFailures.append("the helper did not write \(plan.stage.rawValue) \(plan.occurrence) times within 10 s")
                 }
+            case .hooked:
+                // The helper must die by itself, from its hook. Neither mode ends on its own, so a helper
+                // still alive at the deadline means the hook never fired, and the test's kill below fails
+                // the iteration rather than standing in for the hook.
+                let timeout = S1Settings.hookTimeoutNs(hits: plan.hookHits)
+                if !process.waitForExit(until: process.spawnedAt + timeout) {
+                    runFailures.append("hooked: the hook \(plan.hookPoint.rawValue) n=\(plan.hookHits) never fired within \(timeout / 1_000_000_000) s, so the test killed the helper")
+                }
             }
             let reap = process.killAndReap()
             runFailures += reap.problems
@@ -252,7 +287,8 @@
             try copySessionFiles(from: sessions, to: evidence.appendingPathComponent("sessions", isDirectory: true))
 
             let report = RecoveryCheck.check(
-                sessionsDirectory: sessions, events: events, exitStatus: reap.status, upperBoundNs: reap.reapedAt, priorFailures: runFailures)
+                sessionsDirectory: sessions, events: events, exitStatus: reap.status, upperBoundNs: reap.reapedAt, priorFailures: runFailures,
+                hook: plan.policy == .hooked ? (plan.hookPoint, plan.hookHits) : nil)
 
             let line = "iter=\(iteration) \(plan.description) pid=\(process.pid) result=\(report.result)"
             print(line)

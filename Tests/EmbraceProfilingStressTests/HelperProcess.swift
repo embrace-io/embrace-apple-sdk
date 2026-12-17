@@ -156,23 +156,63 @@
             let problems: [String]
         }
 
-        /// Sends `SIGKILL`, reaps the child and reads what it wrote before it died.
+        /// The child's status once ``waitForExit(until:)`` saw it die by itself, and when.
+        private var exitedOnItsOwn: (status: ExitStatus, at: UInt64)?
+        /// The errno of a failed `waitpid` in ``waitForExit(until:)``.
+        private var waitErrno: Int32?
+
+        /// Reads events until the child dies by itself, without killing it, or the deadline passes.
+        /// Returns whether it died.
+        func waitForExit(until deadline: UInt64) -> Bool {
+            while monotonicNow() < deadline {
+                var raw: Int32 = 0
+                let result = waitpid(pid, &raw, WNOHANG)
+                if result == pid {
+                    exitedOnItsOwn = (ExitStatus(raw: raw), monotonicNow())
+                    return true
+                }
+                if result < 0 {
+                    let code = errno
+                    if code == EINTR { continue }
+                    waitErrno = code
+                    return false
+                }
+                if reachedEOF {
+                    // timed-wait: the stream has ended, so the child is dying; poll waitpid until it is reaped.
+                    usleep(1_000)
+                } else {
+                    readAvailable(timeoutMs: 5)
+                }
+            }
+            return false
+        }
+
+        /// Sends `SIGKILL` unless the child already died, reaps it and reads what it wrote before it died.
         func killAndReap() -> Reap {
             var problems: [String] = []
-            kill(pid, SIGKILL)
-            var raw: Int32 = 0
+            if let waitErrno {
+                problems.append("I1: waitpid(\(pid), WNOHANG) failed: \(String(cString: strerror(waitErrno)))")
+            }
             var status: ExitStatus?
-            while true {
-                if waitpid(pid, &raw, 0) >= 0 {
-                    status = ExitStatus(raw: raw)
+            let reapedAt: UInt64
+            if let exitedOnItsOwn {
+                status = exitedOnItsOwn.status
+                reapedAt = exitedOnItsOwn.at
+            } else {
+                kill(pid, SIGKILL)
+                var raw: Int32 = 0
+                while true {
+                    if waitpid(pid, &raw, 0) >= 0 {
+                        status = ExitStatus(raw: raw)
+                        break
+                    }
+                    let code = errno
+                    if code == EINTR { continue }
+                    problems.append("I1: waitpid(\(pid)) failed: \(String(cString: strerror(code))), so how the helper ended is unknown")
                     break
                 }
-                let code = errno
-                if code == EINTR { continue }
-                problems.append("I1: waitpid(\(pid)) failed: \(String(cString: strerror(code))), so how the helper ended is unknown")
-                break
+                reapedAt = monotonicNow()
             }
-            let reapedAt = monotonicNow()
             let deadline = monotonicNow() + 5_000_000_000
             while !reachedEOF && monotonicNow() < deadline {
                 readAvailable(timeoutMs: 100)

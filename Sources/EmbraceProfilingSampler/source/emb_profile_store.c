@@ -53,6 +53,9 @@ static bool store_set_version(emb_profile_store_t *store, uint64_t version)
     // (a harmless false positive: recovery finds a valid file whose records were already retrieved),
     // never a fault. Returns whether the version was written.
     if (mprotect(store->meta_page, store->page, PROT_READ | PROT_WRITE) != 0) { return false; }
+    // TEST-ONLY kill point: the page is writable but the version is unchanged, so a process killed
+    // here leaves the file exactly as it was (for finalize: version 1, still recoverable).
+    emb_run_test_point_hook(EMB_TEST_POINT_STORE_VERSION_UNPROTECTED);
     store->ident->format_version = version;
     (void)mprotect(store->meta_page, store->page, PROT_READ);  // best-effort re-protect
     return true;

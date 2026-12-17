@@ -85,6 +85,7 @@ emb_ring_buffer_t *emb_ring_buffer_attach(uint8_t *data, size_t capacity, emb_ri
 uint8_t *emb_ring_buffer_data_for_testing(emb_ring_buffer_t *buf);
 uint64_t emb_ring_buffer_next_seq_for_testing(const emb_ring_buffer_t *buf);
 void emb_ring_buffer_set_write_pos_for_testing(emb_ring_buffer_t *buf, uint64_t write_pos);
+void emb_profiling_set_test_point_hook_for_testing(void (*hook)(int point));
 bool emb_profile_store_reset(emb_profile_store_t *store);
 
 // MARK: - On-disk structures (format version 1)
@@ -150,6 +151,35 @@ _Static_assert(offsetof(emb_profile_trailer_v1_t, pointer_bytes) == 22, "v1 trai
 _Static_assert(offsetof(emb_profile_trailer_v1_t, footer_bytes) == 24, "v1 trailer layout changed");
 _Static_assert(offsetof(emb_profile_trailer_v1_t, trailer_bytes) == 28, "v1 trailer layout changed");
 _Static_assert(sizeof(emb_profile_trailer_v1_t) == 32, "v1 trailer must stay 32 bytes");
+
+// ---------------------------------------------------------------------------
+// TEST-ONLY kill points (DECISIONS TS-8). A test installs one hook with
+// emb_profiling_set_test_point_hook_for_testing (declared in the test-support target's
+// emb_ring_buffer_testing.h, which mirrors these values) and is called at each point below, so a
+// stress helper can raise SIGKILL exactly inside a window too narrow for a random kill. NULL unless a
+// test installs one: production pays one atomic load of NULL per call site. No point runs while the
+// main thread is suspended: the sampler writes its record after thread_resume, and finalize runs on
+// the caller's thread.
+// ---------------------------------------------------------------------------
+
+typedef enum {
+    /// emb_ring_buffer_write: the eviction is published (oldest_pos), the new record not yet started.
+    EMB_TEST_POINT_RING_AFTER_EVICTION = 1,
+    /// emb_ring_buffer_write: the record is copied and sealed (even seq), write_pos not yet advanced.
+    EMB_TEST_POINT_RING_BEFORE_PUBLISH = 2,
+    /// store_set_version: the metadata page is writable, format_version not yet stored.
+    EMB_TEST_POINT_STORE_VERSION_UNPROTECTED = 3,
+} emb_test_point_t;
+
+typedef void (*emb_test_point_hook_fn)(int point);
+
+/// The installed hook; defined in emb_ring_buffer.c. Hidden: not part of the module's interface.
+__attribute__((visibility("hidden"))) extern _Atomic(emb_test_point_hook_fn) emb_g_test_point_hook;
+
+static inline void emb_run_test_point_hook(emb_test_point_t point) {
+    emb_test_point_hook_fn fn = atomic_load_explicit(&emb_g_test_point_hook, memory_order_acquire);
+    if (fn != NULL) { fn((int)point); }
+}
 
 #ifdef __cplusplus
 }

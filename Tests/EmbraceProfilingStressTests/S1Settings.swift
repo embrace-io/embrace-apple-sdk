@@ -36,9 +36,11 @@
         #if EMBRACE_S1_QUICK
             static let defaultUniformIterations = 6
             static let defaultAnchoredIterations = 10
+            static let defaultHookedIterations = 9
         #else
             static let defaultUniformIterations = 50
             static let defaultAnchoredIterations = 80
+            static let defaultHookedIterations = 60
         #endif
 
         /// A soak's iteration count for every shard, from `EMBRACE_S1_ITERATIONS`.
@@ -46,13 +48,17 @@
 
         static func iterations(for policy: KillPolicy) -> Int {
             if let iterationOverride { return iterationOverride }
-            return policy == .uniform ? defaultUniformIterations : defaultAnchoredIterations
+            switch policy {
+            case .uniform: return defaultUniformIterations
+            case .anchored: return defaultAnchoredIterations
+            case .hooked: return defaultHookedIterations
+            }
         }
 
         /// Whether this run does fewer iterations than the nightly one, so the bucket minimums cannot be
         /// expected to hold.
         static var isReducedRun: Bool {
-            iterations(for: .uniform) < 50 || iterations(for: .anchored) < 80
+            iterations(for: .uniform) < 50 || iterations(for: .anchored) < 80 || iterations(for: .hooked) < 60
         }
 
         /// A shard stops starting iterations after this long, so it never reaches the 120 s per-test
@@ -68,6 +74,11 @@
         static let intervalMs = 10
         static let bufferBytes = 131_073
         static let depth = 200
+        /// The ring's data region: the buffer size rounded up to a page, as the store sizes it.
+        static var dataCapacityBytes: Int {
+            let page = Int(getpagesize())
+            return (bufferBytes + page - 1) / page * page
+        }
 
         /// `uniform` kills land in 0 to 2.5 s after the spawn; `anchored` kills sleep 0 to 1,500 us after
         /// the marker.
@@ -75,6 +86,17 @@
         static let anchoredMaxJitterUs: UInt64 = 1_500
         /// The longest wait for an anchored marker before the iteration fails.
         static let markerTimeoutNs: UInt64 = 10_000_000_000
+
+        /// `hooked` kills at a write point land on the n-th ring write, n in 1 through this: twice the
+        /// roughly 88 records the helper's ring holds, so about half land before the first wrap and half
+        /// after.
+        static let hookedMaxWriteHits: UInt64 = 176
+        /// `hooked` kills at the finalize point land on the n-th finalize, n in 1 through this, so in the
+        /// first to the fifth churn session (every third skips the finalize).
+        static let hookedMaxFinalizeHits: UInt64 = 4
+        /// The longest wait for a hook to fire: startup and slack, plus 20 ms per hit (writes come every
+        /// 10 ms, finalizes every 100 to 300 ms but there are at most 4 of them).
+        static func hookTimeoutNs(hits: Int) -> UInt64 { 5_000_000_000 + UInt64(hits) * 20_000_000 }
 
         static let seed: UInt64 = {
             if let text = environment["EMBRACE_STRESS_SEED"] {
@@ -110,6 +132,22 @@
         case uniform
         /// `churn` mode, killed a random few microseconds after a drawn stage marker.
         case anchored
+        /// The helper kills itself from a test-only kill point (DECISIONS TS-8) on its n-th hit: `steady`
+        /// for the ring write's points, `churn` for the finalize's.
+        case hooked
+    }
+
+    /// A test-only kill point (DECISIONS TS-8), by the name the helper's `--kill-at` takes.
+    enum HookPoint: String, CaseIterable {
+        /// In a ring write, after the eviction is published (reached on every write, whether or not anything was
+        /// evicted) and before the new record is started.
+        case afterEviction = "after-eviction"
+        /// In a ring write, after the record is sealed and before `write_pos` advances.
+        case beforePublish = "before-publish"
+        /// In the finalize, after the metadata page is made writable and before the tombstone is stored.
+        case versionUnprotected = "version-unprotected"
+
+        var isWritePoint: Bool { self != .versionUnprotected }
     }
 
     /// SplitMix64: the suite's own generator, so a seed means the same draws on every platform and build.
