@@ -1,0 +1,766 @@
+{
+  "$comment" : "Generated from Examples/ProfilingStress/ProfilingHarness/Sources/ProfilingHarness/Report.swift by `swift run profharness-schema`. Do not edit.",
+  "$id" : "https://github.com/embrace-io/embrace-apple-sdk/Examples/ProfilingStress/report-schema.json",
+  "$schema" : "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties" : false,
+  "properties" : {
+    "app" : {
+      "additionalProperties" : false,
+      "properties" : {
+        "architecture" : {
+          "type" : "string"
+        },
+        "build" : {
+          "type" : "string"
+        },
+        "bundleIdentifier" : {
+          "type" : "string"
+        },
+        "engineCommit" : {
+          "type" : "string"
+        },
+        "isAppExtension" : {
+          "type" : "boolean"
+        },
+        "name" : {
+          "type" : "string"
+        },
+        "runtimeVersions" : {
+          "additionalProperties" : {
+            "type" : "string"
+          },
+          "type" : "object"
+        },
+        "sdkVersions" : {
+          "additionalProperties" : {
+            "type" : "string"
+          },
+          "type" : "object"
+        },
+        "version" : {
+          "type" : "string"
+        }
+      },
+      "required" : [
+        "architecture",
+        "isAppExtension",
+        "name",
+        "runtimeVersions",
+        "sdkVersions"
+      ],
+      "type" : "object"
+    },
+    "createdAt" : {
+      "type" : "string"
+    },
+    "criteria" : {
+      "items" : {
+        "additionalProperties" : false,
+        "properties" : {
+          "detail" : {
+            "type" : "string"
+          },
+          "name" : {
+            "type" : "string"
+          },
+          "number" : {
+            "type" : "integer"
+          },
+          "status" : {
+            "enum" : [
+              "pass",
+              "fail",
+              "notApplicable",
+              "informational"
+            ],
+            "type" : "string"
+          }
+        },
+        "required" : [
+          "detail",
+          "name",
+          "number",
+          "status"
+        ],
+        "type" : "object"
+      },
+      "type" : "array"
+    },
+    "device" : {
+      "additionalProperties" : false,
+      "properties" : {
+        "activeProcessorCount" : {
+          "type" : "integer"
+        },
+        "chip" : {
+          "type" : "string"
+        },
+        "hardwareModel" : {
+          "type" : "string"
+        },
+        "isSimulator" : {
+          "type" : "boolean"
+        },
+        "lowPowerModeAtEnd" : {
+          "type" : "boolean"
+        },
+        "lowPowerModeAtStart" : {
+          "type" : "boolean"
+        },
+        "model" : {
+          "type" : "string"
+        },
+        "osBuild" : {
+          "type" : "string"
+        },
+        "osName" : {
+          "type" : "string"
+        },
+        "osVersion" : {
+          "type" : "string"
+        },
+        "physicalMemoryBytes" : {
+          "type" : "integer"
+        },
+        "processorCount" : {
+          "type" : "integer"
+        },
+        "suspensionBudgetApplies" : {
+          "type" : "boolean"
+        },
+        "thermalStateAtEnd" : {
+          "enum" : [
+            "nominal",
+            "fair",
+            "serious",
+            "critical",
+            "unknown"
+          ],
+          "type" : "string"
+        },
+        "thermalStateAtStart" : {
+          "enum" : [
+            "nominal",
+            "fair",
+            "serious",
+            "critical",
+            "unknown"
+          ],
+          "type" : "string"
+        }
+      },
+      "required" : [
+        "activeProcessorCount",
+        "isSimulator",
+        "lowPowerModeAtEnd",
+        "lowPowerModeAtStart",
+        "model",
+        "osName",
+        "osVersion",
+        "physicalMemoryBytes",
+        "processorCount",
+        "suspensionBudgetApplies",
+        "thermalStateAtEnd",
+        "thermalStateAtStart"
+      ],
+      "type" : "object"
+    },
+    "errors" : {
+      "items" : {
+        "type" : "string"
+      },
+      "type" : "array"
+    },
+    "failureReasons" : {
+      "items" : {
+        "type" : "string"
+      },
+      "type" : "array"
+    },
+    "footprint" : {
+      "additionalProperties" : false,
+      "properties" : {
+        "availableBytesAtEnd" : {
+          "type" : "integer"
+        },
+        "endBytes" : {
+          "type" : "integer"
+        },
+        "memoryWarnings" : {
+          "type" : "integer"
+        },
+        "peakBytes" : {
+          "type" : "integer"
+        },
+        "startBytes" : {
+          "type" : "integer"
+        }
+      },
+      "required" : [
+        "endBytes",
+        "memoryWarnings",
+        "peakBytes",
+        "startBytes"
+      ],
+      "type" : "object"
+    },
+    "invariants" : {
+      "additionalProperties" : false,
+      "properties" : {
+        "expectedSampleCount" : {
+          "additionalProperties" : false,
+          "properties" : {
+            "actual" : {
+              "type" : "integer"
+            },
+            "maximum" : {
+              "type" : "integer"
+            },
+            "minimum" : {
+              "type" : "integer"
+            },
+            "nominal" : {
+              "type" : "number"
+            },
+            "rule" : {
+              "type" : "string"
+            }
+          },
+          "required" : [
+            "actual",
+            "maximum",
+            "minimum",
+            "nominal",
+            "rule"
+          ],
+          "type" : "object"
+        },
+        "resultsChecked" : {
+          "type" : "integer"
+        },
+        "samplesChecked" : {
+          "type" : "integer"
+        },
+        "violationCount" : {
+          "type" : "integer"
+        },
+        "violations" : {
+          "items" : {
+            "additionalProperties" : false,
+            "properties" : {
+              "check" : {
+                "enum" : [
+                  "timestampsOrdered",
+                  "timestampInWindow",
+                  "frameCountInRange",
+                  "truncatedFlagConsistent",
+                  "incrementalOverlap",
+                  "incrementalSkip",
+                  "sampleCount",
+                  "isCompleteAsExpected",
+                  "resultAllowed",
+                  "sessionFiles"
+                ],
+                "type" : "string"
+              },
+              "detail" : {
+                "type" : "string"
+              },
+              "source" : {
+                "type" : "string"
+              }
+            },
+            "required" : [
+              "check",
+              "detail",
+              "source"
+            ],
+            "type" : "object"
+          },
+          "type" : "array"
+        }
+      },
+      "required" : [
+        "resultsChecked",
+        "samplesChecked",
+        "violationCount",
+        "violations"
+      ],
+      "type" : "object"
+    },
+    "outcome" : {
+      "enum" : [
+        "completed",
+        "killedOnPurpose",
+        "deadlock",
+        "harnessError"
+      ],
+      "type" : "string"
+    },
+    "passed" : {
+      "type" : "boolean"
+    },
+    "run" : {
+      "additionalProperties" : false,
+      "properties" : {
+        "configuration" : {
+          "additionalProperties" : false,
+          "properties" : {
+            "bufferCapacityBytes" : {
+              "type" : "integer"
+            },
+            "maxFramesPerSample" : {
+              "type" : "integer"
+            },
+            "minSamplingIntervalMs" : {
+              "type" : "integer"
+            },
+            "samplingIntervalMs" : {
+              "type" : "integer"
+            }
+          },
+          "required" : [
+            "bufferCapacityBytes",
+            "maxFramesPerSample",
+            "minSamplingIntervalMs",
+            "samplingIntervalMs"
+          ],
+          "type" : "object"
+        },
+        "crashKind" : {
+          "enum" : [
+            "sigkill",
+            "abort"
+          ],
+          "type" : "string"
+        },
+        "durationSeconds" : {
+          "type" : "number"
+        },
+        "endedAt" : {
+          "type" : "string"
+        },
+        "exitWhenDone" : {
+          "type" : "boolean"
+        },
+        "optionsSource" : {
+          "type" : "string"
+        },
+        "requestedDurationSeconds" : {
+          "type" : "number"
+        },
+        "samplingDurationSeconds" : {
+          "type" : "number"
+        },
+        "scenario" : {
+          "type" : "string"
+        },
+        "scenarioIsBuiltIn" : {
+          "type" : "boolean"
+        },
+        "seed" : {
+          "type" : "integer"
+        },
+        "startedAt" : {
+          "type" : "string"
+        },
+        "storage" : {
+          "enum" : [
+            "memory",
+            "file"
+          ],
+          "type" : "string"
+        }
+      },
+      "required" : [
+        "configuration",
+        "durationSeconds",
+        "endedAt",
+        "exitWhenDone",
+        "optionsSource",
+        "requestedDurationSeconds",
+        "scenario",
+        "scenarioIsBuiltIn",
+        "seed",
+        "startedAt",
+        "storage"
+      ],
+      "type" : "object"
+    },
+    "scenarioChecks" : {
+      "items" : {
+        "additionalProperties" : false,
+        "properties" : {
+          "detail" : {
+            "type" : "string"
+          },
+          "name" : {
+            "type" : "string"
+          },
+          "status" : {
+            "enum" : [
+              "pass",
+              "fail",
+              "notApplicable",
+              "informational"
+            ],
+            "type" : "string"
+          }
+        },
+        "required" : [
+          "detail",
+          "name",
+          "status"
+        ],
+        "type" : "object"
+      },
+      "type" : "array"
+    },
+    "scenarioDetails" : {
+      "additionalProperties" : {
+        "type" : "string"
+      },
+      "type" : "object"
+    },
+    "schemaVersion" : {
+      "const" : 1,
+      "type" : "integer"
+    },
+    "stackQuality" : {
+      "additionalProperties" : false,
+      "properties" : {
+        "deepestSymbols" : {
+          "additionalProperties" : {
+            "type" : "integer"
+          },
+          "type" : "object"
+        },
+        "idleFlagShare" : {
+          "type" : "number"
+        },
+        "markerDutyCycle" : {
+          "type" : "number"
+        },
+        "markerHitRate" : {
+          "type" : "number"
+        },
+        "markerHits" : {
+          "type" : "integer"
+        },
+        "markerSamples" : {
+          "type" : "integer"
+        },
+        "markerSeconds" : {
+          "type" : "number"
+        },
+        "reachesMainCount" : {
+          "type" : "integer"
+        },
+        "reachesMainShare" : {
+          "type" : "number"
+        },
+        "samplesAnalyzed" : {
+          "type" : "integer"
+        },
+        "shortWalks" : {
+          "type" : "integer"
+        },
+        "terminalImages" : {
+          "additionalProperties" : {
+            "type" : "integer"
+          },
+          "type" : "object"
+        },
+        "threadStates" : {
+          "additionalProperties" : {
+            "type" : "integer"
+          },
+          "type" : "object"
+        },
+        "truncatedWalks" : {
+          "type" : "integer"
+        },
+        "walkEndReasons" : {
+          "additionalProperties" : {
+            "type" : "integer"
+          },
+          "type" : "object"
+        }
+      },
+      "required" : [
+        "deepestSymbols",
+        "markerHits",
+        "markerSamples",
+        "reachesMainCount",
+        "samplesAnalyzed",
+        "shortWalks",
+        "terminalImages",
+        "threadStates",
+        "truncatedWalks",
+        "walkEndReasons"
+      ],
+      "type" : "object"
+    },
+    "statistics" : {
+      "additionalProperties" : false,
+      "properties" : {
+        "asyncFramesWalked" : {
+          "type" : "integer"
+        },
+        "externallySuspendedShare" : {
+          "type" : "number"
+        },
+        "externallySuspendedSubWindows" : {
+          "items" : {
+            "additionalProperties" : false,
+            "properties" : {
+              "externallySuspended" : {
+                "type" : "integer"
+              },
+              "index" : {
+                "type" : "integer"
+              },
+              "samples" : {
+                "type" : "integer"
+              },
+              "share" : {
+                "type" : "number"
+              },
+              "startSeconds" : {
+                "type" : "number"
+              }
+            },
+            "required" : [
+              "externallySuspended",
+              "index",
+              "samples",
+              "startSeconds"
+            ],
+            "type" : "object"
+          },
+          "type" : "array"
+        },
+        "intervalOverruns" : {
+          "type" : "integer"
+        },
+        "samplesAttempted" : {
+          "type" : "integer"
+        },
+        "samplesDroppedEmpty" : {
+          "type" : "integer"
+        },
+        "samplesExternallySuspended" : {
+          "type" : "integer"
+        },
+        "samplesWritten" : {
+          "type" : "integer"
+        },
+        "subWindowSeconds" : {
+          "type" : "number"
+        },
+        "suspension" : {
+          "additionalProperties" : false,
+          "properties" : {
+            "count" : {
+              "type" : "integer"
+            },
+            "histogram" : {
+              "items" : {
+                "type" : "integer"
+              },
+              "type" : "array"
+            },
+            "maxNanoseconds" : {
+              "type" : "integer"
+            },
+            "meanNanoseconds" : {
+              "type" : "integer"
+            },
+            "p50Nanoseconds" : {
+              "type" : "integer"
+            },
+            "p99Nanoseconds" : {
+              "type" : "integer"
+            },
+            "totalNanoseconds" : {
+              "type" : "integer"
+            }
+          },
+          "required" : [
+            "count",
+            "histogram",
+            "maxNanoseconds",
+            "totalNanoseconds"
+          ],
+          "type" : "object"
+        },
+        "walkEndReasons" : {
+          "additionalProperties" : {
+            "type" : "integer"
+          },
+          "type" : "object"
+        },
+        "walksTruncated" : {
+          "type" : "integer"
+        }
+      },
+      "required" : [
+        "asyncFramesWalked",
+        "externallySuspendedSubWindows",
+        "intervalOverruns",
+        "samplesAttempted",
+        "samplesDroppedEmpty",
+        "samplesExternallySuspended",
+        "samplesWritten",
+        "subWindowSeconds",
+        "suspension",
+        "walkEndReasons",
+        "walksTruncated"
+      ],
+      "type" : "object"
+    },
+    "watchdog" : {
+      "additionalProperties" : false,
+      "properties" : {
+        "abortGuardArmed" : {
+          "type" : "boolean"
+        },
+        "deadlockThresholdMs" : {
+          "type" : "number"
+        },
+        "events" : {
+          "items" : {
+            "additionalProperties" : false,
+            "properties" : {
+              "durationMs" : {
+                "type" : "number"
+              },
+              "engineState" : {
+                "type" : "string"
+              },
+              "kind" : {
+                "enum" : [
+                  "stall",
+                  "deadlock"
+                ],
+                "type" : "string"
+              },
+              "mainThreadSuspended" : {
+                "type" : "boolean"
+              },
+              "maxConsecutiveSuspendedReads" : {
+                "type" : "integer"
+              },
+              "ongoing" : {
+                "type" : "boolean"
+              },
+              "startSeconds" : {
+                "type" : "number"
+              },
+              "suspendCountAtDetection" : {
+                "type" : "integer"
+              },
+              "suspendCountReads" : {
+                "type" : "integer"
+              },
+              "suspendedReads" : {
+                "type" : "integer"
+              }
+            },
+            "required" : [
+              "durationMs",
+              "engineState",
+              "kind",
+              "mainThreadSuspended",
+              "maxConsecutiveSuspendedReads",
+              "ongoing",
+              "startSeconds",
+              "suspendCountAtDetection",
+              "suspendCountReads",
+              "suspendedReads"
+            ],
+            "type" : "object"
+          },
+          "type" : "array"
+        },
+        "eventsDropped" : {
+          "type" : "integer"
+        },
+        "maxReplyLatencyMs" : {
+          "type" : "number"
+        },
+        "pingIntervalMs" : {
+          "type" : "number"
+        },
+        "pingSendFailures" : {
+          "type" : "integer"
+        },
+        "pingsAnswered" : {
+          "type" : "integer"
+        },
+        "pingsSent" : {
+          "type" : "integer"
+        },
+        "replyLatencyHistogram" : {
+          "items" : {
+            "type" : "integer"
+          },
+          "type" : "array"
+        },
+        "stallCount" : {
+          "type" : "integer"
+        },
+        "stallThresholdMs" : {
+          "type" : "number"
+        },
+        "stoppedCleanly" : {
+          "type" : "boolean"
+        },
+        "suspendedReadsThreshold" : {
+          "type" : "integer"
+        },
+        "suspendedStallCount" : {
+          "type" : "integer"
+        }
+      },
+      "required" : [
+        "abortGuardArmed",
+        "deadlockThresholdMs",
+        "events",
+        "eventsDropped",
+        "maxReplyLatencyMs",
+        "pingIntervalMs",
+        "pingSendFailures",
+        "pingsAnswered",
+        "pingsSent",
+        "replyLatencyHistogram",
+        "stallCount",
+        "stallThresholdMs",
+        "stoppedCleanly",
+        "suspendedReadsThreshold",
+        "suspendedStallCount"
+      ],
+      "type" : "object"
+    }
+  },
+  "required" : [
+    "app",
+    "createdAt",
+    "criteria",
+    "device",
+    "errors",
+    "failureReasons",
+    "footprint",
+    "invariants",
+    "outcome",
+    "passed",
+    "run",
+    "scenarioChecks",
+    "scenarioDetails",
+    "schemaVersion",
+    "stackQuality",
+    "watchdog"
+  ],
+  "title" : "ProfilingHarness report",
+  "type" : "object"
+}
