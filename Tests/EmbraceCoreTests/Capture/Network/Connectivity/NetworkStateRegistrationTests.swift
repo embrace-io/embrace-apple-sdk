@@ -64,6 +64,11 @@ final class NetworkStateRegistrationTests: IntegrationTestCase {
     private func endSessionAndBuildPayload() throws -> [SpanPayload] {
         let client = try XCTUnwrap(Embrace.client)
         let session = try XCTUnwrap(client.sessionController.currentSession)
+
+        // `start()` queues the unsent-data sweep on `processingQueue`, and the sweep reads the
+        // current session id when it runs. If the part ends first, the sweep treats it as unsent
+        // and deletes it (no upload is configured here).
+        client.processingQueue.sync {}
         client.sessionController.endSession()
 
         let stored = try XCTUnwrap(client.storage.fetchSession(id: session.id))
