@@ -95,7 +95,7 @@ The engine commit is a build-time string the app passes in; the harness never ru
 | Scenario | Main thread does | Checks |
 | --- | --- | --- |
 | `idle` | Nothing | Baseline cost; the idle flag and waiting state shares (reported, not gated) |
-| `marker` | Spins in `profharness_marker_spin`, 6 ms at a time | At least 95% of samples contain the marker |
+| `marker` | Spins in `profharness_marker_spin`, 6 ms at a time | The marker hit rate reaches 95% of the time spent in the marker (see below) |
 | `runtimeMarker` | App-driven: the app's runtime loops, calling `profharness_marker_leaf` each iteration | Marker hit rate against the measured duty cycle |
 | `lockStorm` | malloc/free, `os_log`, ObjC sends in autorelease pools, `dlopen` `RTLD_NOLOAD`, `NSLock`, `pthread_mutex`, generic metadata, `dispatch_sync` (and one helper thread) | No deadlock; suspension budget |
 | `cpuContention` | lockStorm, with 2x core count burner threads at `USER_INTERACTIVE` | Suspension budget under contention |
@@ -184,9 +184,11 @@ How the harness judges them, where it differs from a plain reading of the plan:
 - **Reaching main**: the walk's deepest frame is `main` or in dyld, or resolves to no image with such a
   frame just above it. On the iOS 27 simulator a complete walk ends in a dyld frame (`dladdr` names it
   `dyld-internal`) and then one address `dladdr` can't place.
-- **runtimeMarker** passes when the hit rate is at least 95% of the duty cycle, less three standard errors
+- **marker and runtimeMarker** pass when the hit rate is at least 95% of the duty cycle, less three standard errors
   of the sampled share. Below 30 expected hits (duty cycle × samples) that allowance swallows the whole
-  threshold, so the run fails as too little marker time to judge.
+  threshold, so the run fails as too little marker time to judge. `marker` is judged this way too, not
+  against an absolute 95%: its run loop turns between spins, and in a SwiftUI app it spends only about
+  94% of its time in the marker.
 - **The sample count** must be 50%–110% + 2 of sampling time ÷ interval; the report names the bounds
   (`invariants.expectedSampleCount`).
 - **Frame counts** are checked against `1...maxFramesPerSample`: the engine writes any walk with a frame,

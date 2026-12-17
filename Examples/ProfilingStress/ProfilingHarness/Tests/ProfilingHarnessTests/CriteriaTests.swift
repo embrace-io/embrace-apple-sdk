@@ -85,9 +85,12 @@
         }
 
         func test_criterion5_markerAndDutyCycle() {
-            XCTAssertEqual(status(5, inputs(marker: .spin, hitRate: 0.95)), .pass)
-            XCTAssertEqual(status(5, inputs(marker: .spin, hitRate: 0.949)), .fail)
-            XCTAssertEqual(status(5, inputs(marker: .spin, hitRate: nil)), .fail)
+            // marker is judged against its duty cycle too: the SwiftUI sample app's 94.0% hit rate at a 94.3% duty
+            // cycle over 301 samples passes, though it is under an absolute 95%.
+            XCTAssertEqual(status(5, inputs(marker: .spin, hitRate: 0.940, duty: 0.943, markerSamples: 301)), .pass)
+            XCTAssertEqual(status(5, inputs(marker: .spin, hitRate: 0.85, duty: 0.943, markerSamples: 301)), .fail)
+            XCTAssertEqual(status(5, inputs(marker: .spin, hitRate: nil, duty: 0.943)), .fail)
+            XCTAssertEqual(status(5, inputs(marker: .spin, hitRate: 0.99, duty: nil)), .fail)
             // runtimeMarker: 95% of the duty cycle less 3 standard errors; the example has 1000 marker samples.
             XCTAssertEqual(Criteria.dutyCycleThreshold(dutyCycle: 0.5, samples: 1000), 0.475 - 3 * (0.25 / 1000).squareRoot(), accuracy: 1e-12)
             XCTAssertEqual(status(5, inputs(marker: .dutyCycle, hitRate: 0.43, duty: 0.5)), .pass)
