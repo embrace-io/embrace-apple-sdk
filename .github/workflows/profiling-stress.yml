@@ -1,0 +1,64 @@
+name: Profiling Stress Tests
+
+# Long-running stress suites for EmbraceProfiling (S1 kill-and-recover fuzz, and later S2-S4). They
+# skip in the PR test matrix, which pays only for compiling them. Here they run nightly, on demand,
+# and on a pull request labeled `ci:stress` (only users with write or triage access can add labels).
+on:
+  workflow_dispatch: {}
+  schedule:
+    - cron: "0 8 * * *"
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  profiling-stress:
+    name: Profiling stress (macOS, Xcode ${{ matrix.xcode }})
+    if: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:stress') }}
+    # The S1 shards stop starting iterations at 90 s each (about 9 minutes of tests for 8 shards),
+    # and `swift test` has no per-test allowance, so this cap is the backstop for a hang.
+    timeout-minutes: 30
+    runs-on: macos-26
+    strategy:
+      matrix:
+        xcode: ["26.6"]
+
+    steps:
+      - name: Select Xcode
+        # See https://github.com/actions/runner-images/blob/main/images/macos/macos-26-Readme.md
+        env:
+          XCODE_VERSION: ${{ matrix.xcode }}
+        run: |
+          sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app"
+          xcodebuild -version
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
+        with:
+          persist-credentials: false
+
+      - name: Run profiling stress tests
+        env:
+          EMBRACE_RUN_STRESS: "1"
+          # A failing iteration saves its session files, the helper's log and events here.
+          EMBRACE_STRESS_ARTIFACTS: ${{ runner.temp }}/embrace-stress
+        run: |
+          set -o pipefail
+          swift test --filter EmbraceProfilingStressTests 2>&1 | tee stress.log
+
+      - name: Upload failing iterations
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: profiling-stress-xcode${{ matrix.xcode }}
+          path: |
+            ${{ runner.temp }}/embrace-stress
+            stress.log
+          if-no-files-found: ignore
+          retention-days: 14

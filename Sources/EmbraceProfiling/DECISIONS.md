@@ -1300,9 +1300,12 @@ ThreadSanitizer only flags the by-design seqlock read/write pattern.
 
 **Why.** The kill modes cannot be triggered from an in-process unit test.
 
-**Status.** In effect. The cross-process kill tests are not automated: the C harness used for them is
-not in the repo, and `ProfileRecoveryTests.swift` covers only the in-process half.
-Source: [#652 body](https://github.com/embrace-io/embrace-apple-sdk/pull/652).
+**Status.** In effect. The host `SIGKILL` test is now automated on macOS: `EmbraceProfilingStressTests`
+spawns `EmbraceProfilingStressHelper`, which samples file-backed, kills it at random moments (uniformly
+in time, or just after a start, stop or finalize begins), recovers its files in the test process and
+checks them, 520 times a night in the `profiling-stress.yml` workflow; the tests skip unless
+`EMBRACE_RUN_STRESS=1`. Jetsam and on-device kills are still manual, and the original C harness is not
+in the repo. Source: [#652 body](https://github.com/embrace-io/embrace-apple-sdk/pull/652).
 
 ## 8. Open issues and follow-ups
 
