@@ -6,10 +6,8 @@
     import Foundation
     import UIKit
 
-    #if !EMBRACE_COCOAPOD_BUILDING_SDK
-        import EmbraceCommonInternal
-        import EmbraceConfiguration
-    #endif
+    import EmbraceCommonInternal
+    import EmbraceConfiguration
 
     /// Which appearance callback a view controller is reporting.
     enum ScreenAppearancePhase {

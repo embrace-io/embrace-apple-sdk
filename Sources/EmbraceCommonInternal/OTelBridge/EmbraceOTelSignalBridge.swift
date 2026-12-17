@@ -2,11 +2,8 @@
 //  Copyright © 2025 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceSemantics
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceSemantics
-#endif
 
 /// Protocol used to bridge telemetry signals created through our SDK into 3rd party OTel implementations
 public protocol EmbraceOTelSignalBridge {

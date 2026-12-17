@@ -2,12 +2,9 @@
 //  Copyright © 2026 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCaptureService
+import EmbraceCore
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCore
-    import EmbraceCaptureService
-#endif
 
 /// Class used to create and customize an `EmbraceIO.CaptureServicesOptions` instance.
 public final class CaptureServicesOptionsBuilder {

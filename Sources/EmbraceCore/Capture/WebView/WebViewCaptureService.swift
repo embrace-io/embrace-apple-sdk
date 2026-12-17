@@ -3,14 +3,12 @@
 //
 
 #if canImport(WebKit)
+    import EmbraceCaptureService
+    import EmbraceCommonInternal
+    import EmbraceObjCUtilsInternal
+    import EmbraceSemantics
     import Foundation
     import WebKit
-    #if !EMBRACE_COCOAPOD_BUILDING_SDK
-        import EmbraceCommonInternal
-        import EmbraceCaptureService
-        import EmbraceSemantics
-        import EmbraceObjCUtilsInternal
-    #endif
 
     /// Service that generates OpenTelemetry span events when a `WKWebView` loads an URL or throws an error.
     public final class WebViewCaptureService: CaptureService {

@@ -3,15 +3,12 @@
 //
 
 import CoreData
+import EmbraceCommonInternal
+import EmbraceObjCUtilsInternal
 import Foundation
 
 #if canImport(UIKit)
     import UIKit
-#endif
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-    import EmbraceObjCUtilsInternal
 #endif
 
 public class CoreDataWrapper {
