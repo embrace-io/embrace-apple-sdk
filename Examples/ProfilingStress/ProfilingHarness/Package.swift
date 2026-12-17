@@ -14,7 +14,11 @@ let package = Package(
         .iOS(.v15), .tvOS(.v15), .macOS(.v13), .watchOS(.v9)
     ],
     products: [
-        .library(name: "ProfilingHarness", targets: ["ProfilingHarness", "ProfilingHarnessC"])
+        .library(name: "ProfilingHarness", targets: ["ProfilingHarness", "ProfilingHarnessC"]),
+        // The same targets as one dynamic library, with the engine linked in: what `run.sh build-xcframework`
+        // archives into ProfilingHarnessKit.xcframework for apps that call the C ABI (Unity, React Native, Flutter,
+        // .NET MAUI, Kotlin/Native). Swift apps use the product above.
+        .library(name: "ProfilingHarnessKit", type: .dynamic, targets: ["ProfilingHarness", "ProfilingHarnessC"])
     ],
     dependencies: [
         .package(name: "EmbraceIO", path: "../../..")
@@ -40,9 +44,18 @@ let package = Package(
             name: "profharness-schema",
             dependencies: ["ProfilingHarness"]
         ),
+        // Turns a directory of reports into one table (`run.sh summarize`), decoding them with Report.swift's types.
+        .target(
+            name: "ProfilingHarnessSummary",
+            dependencies: ["ProfilingHarness"]
+        ),
+        .executableTarget(
+            name: "profharness-summarize",
+            dependencies: ["ProfilingHarnessSummary"]
+        ),
         .testTarget(
             name: "ProfilingHarnessTests",
-            dependencies: ["ProfilingHarness", "ProfilingHarnessC"]
+            dependencies: ["ProfilingHarness", "ProfilingHarnessC", "ProfilingHarnessSummary"]
         )
     ]
 )
