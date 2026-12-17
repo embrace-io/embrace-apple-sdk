@@ -47,6 +47,8 @@
         private(set) var stages: [StageEvent] = []
         private(set) var witnesses: [WitnessEvent] = []
         private(set) var faults: [String] = []
+        /// The hook the helper armed (`--kill-at`), if any: its point and the hit it raises `SIGKILL` on.
+        private(set) var armedHook: (point: String, hits: Int)?
         /// Lines that did not parse; any is a failure, since the helper and the test disagree on the format.
         private(set) var malformed: [String] = []
 
@@ -70,6 +72,12 @@
 
             if head == "fault" {
                 faults.append(line)
+            } else if head == "hook-armed" {
+                guard let point = fields["point"], let hits = fields["n"].flatMap({ Int($0) }) else {
+                    malformed.append(line)
+                    return
+                }
+                armedHook = (point, hits)
             } else if head == "marker" {
                 guard let lo = fields["lo"].flatMap(Self.hex), let hi = fields["hi"].flatMap(Self.hex), lo < hi else {
                     malformed.append(line)

@@ -1302,10 +1302,35 @@ ThreadSanitizer only flags the by-design seqlock read/write pattern.
 
 **Status.** In effect. The host `SIGKILL` test is now automated on macOS: `EmbraceProfilingStressTests`
 spawns `EmbraceProfilingStressHelper`, which samples file-backed, kills it at random moments (uniformly
-in time, or just after a start, stop or finalize begins), recovers its files in the test process and
-checks them, 520 times a night in the `profiling-stress.yml` workflow; the tests skip unless
+in time, just after a start, stop or finalize begins, or at a kill point inside a ring write or the
+finalize, TS-8), recovers its files in the test process and
+checks them, 640 times a night in the `profiling-stress.yml` workflow; the tests skip unless
 `EMBRACE_RUN_STRESS=1`. Jetsam and on-device kills are still manual, and the original C harness is not
 in the repo. Source: [#652 body](https://github.com/embrace-io/embrace-apple-sdk/pull/652).
+
+### TS-8. Test-only kill points inside the ring write and the finalize
+
+**Decision.** Three test-only points call one hook, installed with
+`emb_profiling_set_test_point_hook_for_testing` (declared in `EmbraceProfilingTestSupport`'s
+`emb_ring_buffer_testing.h`, defined in `emb_ring_buffer.c`): in `emb_ring_buffer_write` after the
+eviction is published (on every write, evicting or not) and before the new record is started (`EMB_TEST_POINT_RING_AFTER_EVICTION`), and
+after the record is copied and sealed and before `write_pos` advances
+(`EMB_TEST_POINT_RING_BEFORE_PUBLISH`); and in `store_set_version` after the metadata page is made
+writable and before `format_version` is stored (`EMB_TEST_POINT_STORE_VERSION_UNPROTECTED`, which a
+finalize reaches with the file still at version 1). The stress helper installs a hook that sends its
+process `SIGKILL` on the n-th hit of a drawn point and then parks the thread, since the kill is not
+delivered synchronously: without the park, a GCD worker thread was seen returning from the hook and
+storing the tombstone before the process died. The S1 suite's `hooked` policy checks the file it
+leaves: a kill at either write point recovers complete, without the record in flight; a kill at the
+finalize point recovers as `.recovered`, since nothing has changed the file yet.
+
+**Why.** A sample write takes about a microsecond in each 10 ms tick and the finalize is an `mprotect`
+and an 8-byte store, so random kills (TS-7) land inside them about once in a thousand iterations.
+
+**Status.** In effect. The hook is an `_Atomic` function pointer, NULL unless a test installs one, so
+production pays one atomic load per point. No point runs while the main thread is suspended: the
+sampler writes its record after `thread_resume`, and the finalize runs on its caller's thread. The
+store point also fires inside the test-only `emb_profile_store_reset`.
 
 ## 8. Open issues and follow-ups
 

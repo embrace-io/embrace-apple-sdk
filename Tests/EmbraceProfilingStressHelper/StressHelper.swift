@@ -7,12 +7,18 @@
     import Darwin
     import EmbraceProfiling
     import EmbraceProfilingStressMarker
+    import EmbraceProfilingTestSupport
     import Foundation
 
-    /// `EmbraceProfilingStressHelper --dir <path> --mode steady|churn --interval-ms <n> --buffer-bytes <n> --depth <n> [--seed <n>]`
+    /// `EmbraceProfilingStressHelper --dir <path> --mode steady|churn --interval-ms <n> --buffer-bytes <n> --depth <n> [--seed <n>]
+    /// [--kill-at after-eviction|before-publish|version-unprotected --kill-after <n>]`
     ///
-    /// Samples its own main thread file-backed, through the public API only, until the S1 test kills it
-    /// with `SIGKILL`. The main thread recurses `--depth` frames into the C marker function and spins
+    /// Samples its own main thread file-backed, through the engine's public API, until the S1 test kills
+    /// it with `SIGKILL`, or until it kills itself: with `--kill-at`, it installs a test-only kill-point
+    /// hook (DECISIONS TS-8; `emb_profiling_set_test_point_hook_for_testing` from
+    /// EmbraceProfilingTestSupport, the one thing it uses beyond the public API) that raises `SIGKILL` on
+    /// the n-th hit of that point: a ring write's after-eviction or before-publish point, or the
+    /// finalize's version-unprotected point. The main thread recurses `--depth` frames into the C marker function and spins
     /// there, so it never blocks; the engine runs on a background queue (USAGE section 7.1). The module is
     /// linked statically, so its constructor cached the main thread's port at load (USAGE section 8).
     ///
@@ -20,6 +26,7 @@
     /// written just before its stage begins, so a kill that follows it landed in that stage or later:
     ///
     ///     marker lo=0x<hex> hi=0x<hex> pid=<pid>                 at launch: the marker function's range
+    ///     hook-armed point=<point> n=<n>                         at launch, with --kill-at: the armed hook
     ///     stage=<stage> t=<ns> sid=<hex>                         pre-start, post-start, pre-stop, pre-wait,
     ///                                                            pre-retrieve, pre-finalize, post-finalize
     ///     witness sid=<hex> t=<ns> count=<n> first=<ns> oldest=<ns> wrapped=0|1 samples=<ns>:<hash>,...
@@ -48,6 +55,23 @@
             var bufferBytes: UInt32 = 131_073
             var depth: Int = 200
             var seed: UInt64 = 0
+            var killAt: KillPoint?
+            var killAfter: Int64 = 1
+        }
+
+        /// The kill points `--kill-at` names, and their `emb_test_point_t` values.
+        enum KillPoint: String {
+            case afterEviction = "after-eviction"
+            case beforePublish = "before-publish"
+            case versionUnprotected = "version-unprotected"
+
+            var testPoint: emb_test_point_t {
+                switch self {
+                case .afterEviction: return EMB_TEST_POINT_RING_AFTER_EVICTION
+                case .beforePublish: return EMB_TEST_POINT_RING_BEFORE_PUBLISH
+                case .versionUnprotected: return EMB_TEST_POINT_STORE_VERSION_UNPROTECTED
+                }
+            }
         }
 
         /// How many of the newest samples a witness lists.
@@ -61,7 +85,9 @@
             signal(SIGPIPE, SIG_IGN)
             guard let options = parse(Array(CommandLine.arguments.dropFirst())) else {
                 FileHandle.standardError.write(
-                    Data("usage: EmbraceProfilingStressHelper --dir <path> --mode steady|churn --interval-ms <n> --buffer-bytes <n> --depth <n> [--seed <n>]\n".utf8))
+                    Data(
+                        ("usage: EmbraceProfilingStressHelper --dir <path> --mode steady|churn --interval-ms <n> --buffer-bytes <n> --depth <n> [--seed <n>]"
+                            + " [--kill-at after-eviction|before-publish|version-unprotected --kill-after <n>]\n").utf8))
                 exit(64)
             }
 
@@ -70,6 +96,11 @@
             emit("marker lo=0x\(String(lo, radix: 16)) hi=0x\(String(hi, radix: 16)) pid=\(getpid())")
             if hi <= lo {
                 fault(sid: nil, "the marker's end symbol is not after the marker function")
+            }
+            if let point = options.killAt {
+                emb_stress_kill_arm(Int32(point.testPoint.rawValue), options.killAfter)
+                emb_profiling_set_test_point_hook_for_testing(emb_stress_kill_hook)
+                emit("hook-armed point=\(point.rawValue) n=\(options.killAfter)")
             }
 
             let configuration: ProfilingConfiguration
@@ -273,6 +304,14 @@
             if let value = values["--seed"] {
                 guard let parsed = UInt64(value) else { return nil }
                 options.seed = parsed
+            }
+            if let value = values["--kill-at"] {
+                guard let point = KillPoint(rawValue: value) else { return nil }
+                options.killAt = point
+            }
+            if let value = values["--kill-after"] {
+                guard let parsed = Int64(value), parsed >= 1 else { return nil }
+                options.killAfter = parsed
             }
             return options
         }

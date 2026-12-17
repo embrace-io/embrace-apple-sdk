@@ -22,10 +22,23 @@
         case stopping
         /// `pre-finalize` or `post-finalize`.
         case finalizing
+        /// `hooked`: killed in a ring write after the eviction was published, before the first wrap
+        /// (nothing evicted yet) or after it.
+        case hookedAfterEvictionBeforeWrap = "hooked-after-eviction-before-wrap"
+        case hookedAfterEvictionAfterWrap = "hooked-after-eviction-after-wrap"
+        /// `hooked`: killed in a ring write after the record was sealed, before `write_pos` advanced.
+        case hookedBeforePublishBeforeWrap = "hooked-before-publish-before-wrap"
+        case hookedBeforePublishAfterWrap = "hooked-before-publish-after-wrap"
+        /// `hooked`: killed in a finalize after the metadata page was made writable, before the tombstone.
+        case hookedVersionUnprotected = "hooked-version-unprotected"
 
         /// The buckets a full run must cover, each with at least ``S1Settings/minimumKillsPerBucket`` kills.
         /// `launch` is reported but not required: a kill there never reaches the engine.
-        static let required: [KillBucket] = [.beforeStartReturned, .steadyBeforeWrap, .steadyAfterWrap, .stopping, .finalizing]
+        static let required: [KillBucket] = [
+            .beforeStartReturned, .steadyBeforeWrap, .steadyAfterWrap, .stopping, .finalizing,
+            .hookedAfterEvictionBeforeWrap, .hookedAfterEvictionAfterWrap, .hookedBeforePublishBeforeWrap, .hookedBeforePublishAfterWrap,
+            .hookedVersionUnprotected
+        ]
     }
 
     /// What one iteration, a shard or a whole run saw. Failures are counted here; their messages travel
@@ -108,15 +121,19 @@
         ///   - exitStatus: how the helper ended, or `nil` when it did not run (recover-only).
         ///   - upperBoundNs: the test's clock once the helper was reaped; no sample can be newer.
         ///   - priorFailures: what the run itself got wrong before the checks (a missed marker, a failed reap).
-        static func check(sessionsDirectory: URL, events: HelperEvents?, exitStatus: ExitStatus?, upperBoundNs: UInt64, priorFailures: [String] = []) -> IterationReport {
+        ///   - hook: for a `hooked` iteration, the kill point and the hit the helper was told to die on.
+        static func check(
+            sessionsDirectory: URL, events: HelperEvents?, exitStatus: ExitStatus?, upperBoundNs: UInt64, priorFailures: [String] = [],
+            hook: (point: HookPoint, hits: Int)? = nil
+        ) -> IterationReport {
             var report = IterationReport()
             report.failures = priorFailures
             report.stats.iterations = 1
             func fail(_ message: String) { report.failures.append(message) }
 
-            // I1: the helper died of the test's SIGKILL, and reported nothing it did not expect.
+            // I1: the helper died of SIGKILL (the test's, or its own hook's), and reported nothing it did not expect.
             if let exitStatus, !exitStatus.diedOfSIGKILL {
-                fail("I1: the helper ended with \(exitStatus), not the SIGKILL the test sent")
+                fail("I1: the helper ended with \(exitStatus), not SIGKILL")
             }
             if let events {
                 for line in events.faults { fail("I1: the helper reported a fault: \(line)") }
@@ -158,6 +175,7 @@
             let newest = events?.stages.last
             var newestFileOutcome = "no-file"
             var newestFileOldestSample: UInt64?
+            var newestResult: ProfilingResult?
 
             for handle in listed {
                 let sid = handle.sessionId.hexString
@@ -217,11 +235,18 @@
                     if sid == newest?.sid {
                         newestFileOutcome = "recovered"
                         newestFileOldestSample = result.samples.first?.timestamp
+                        newestResult = result
                     }
                 }
             }
 
-            report.bucket = bucket(newest: newest, events: events, newestFileOldestSample: newestFileOldestSample)
+            if let hook {
+                report.bucket = checkHooked(
+                    point: hook.point, hits: hook.hits, events: events, newest: newest, newestOutcome: newestFileOutcome, newestResult: newestResult,
+                    report: &report)
+            } else {
+                report.bucket = bucket(newest: newest, events: events, newestFileOldestSample: newestFileOldestSample)
+            }
             if events != nil {
                 report.stats.killsPerBucket[report.bucket] = 1
                 report.stats.newestFileOutcomePerBucket[report.bucket] = [newestFileOutcome: 1]
@@ -254,6 +279,82 @@
             let verdict = report.failures.isEmpty ? "ok" : "FAIL(\(report.failures.count))"
             report.result = "\(verdict) bucket=\(report.bucket.rawValue) files=\(s.files) recovered=\(s.recoveredFiles) finalized=\(s.finalizedFiles) interrupted=\(interrupted) samples=\(s.samples)"
             return report
+        }
+
+        // MARK: - Hooked kills
+
+        /// The exact state a `hooked` kill must leave (DECISIONS TS-8), and its bucket. The helper raises
+        /// `SIGKILL` itself on the `hits`-th hit of `point`, and only there, so:
+        ///
+        /// - At a ring write's point (`steady`, one session, the sampler the only writer, each write
+        ///   hitting each point once), `hits - 1` records were published before the write in flight,
+        ///   which is not. With nothing evicted yet, the file recovers exactly those `hits - 1` samples;
+        ///   after the first wrap it recovers fewer, and the eviction for the record in flight is already
+        ///   published, so the committed bytes leave room for one more record. More than `hits - 1` would
+        ///   mean the record in flight was recovered.
+        /// - At the finalize's point (`churn`), the `hits`-th finalize had made the metadata page writable
+        ///   but not stored the tombstone, so its session's file is unchanged: version 1, recovered as
+        ///   `.recovered` with every sample the helper retrieved after stopping it.
+        private static func checkHooked(
+            point: HookPoint, hits: Int, events: HelperEvents?, newest: StageEvent?, newestOutcome: String, newestResult: ProfilingResult?,
+            report: inout IterationReport
+        ) -> KillBucket {
+            func fail(_ message: String) { report.failures.append("hooked \(point.rawValue) n=\(hits): \(message)") }
+            let armed = events?.armedHook
+            if armed?.point != point.rawValue || armed?.hits != hits {
+                fail("the helper did not report arming this hook (it reported \(armed.map { "\($0.point) n=\($0.hits)" } ?? "none"))")
+            }
+
+            guard point.isWritePoint else {
+                let finalizes = events?.count(of: .preFinalize) ?? 0
+                if finalizes != hits || newest?.stage != .preFinalize {
+                    fail("the kill came after \(finalizes) finalizes, at stage \(newest?.stage.rawValue ?? "none"); it must come inside finalize \(hits)")
+                }
+                guard newestOutcome == "recovered", let result = newestResult else {
+                    fail("the session killed inside its finalize recovered as \(newestOutcome), not .recovered: the tombstone is stored after this point")
+                    return .hookedVersionUnprotected
+                }
+                if let sid = newest?.sid, let witness = events?.lastWitness(for: sid), witness.count != result.samples.count {
+                    fail("recovered \(result.samples.count) samples, but the helper retrieved \(witness.count) after stopping the session")
+                }
+                return .hookedVersionUnprotected
+            }
+
+            if newest?.stage != .postStart && newest?.stage != .preStart {
+                fail("the kill came at stage \(newest?.stage.rawValue ?? "none"), but a write point fires only while the session samples")
+            }
+            let beforeWrap: KillBucket = point == .afterEviction ? .hookedAfterEvictionBeforeWrap : .hookedBeforePublishBeforeWrap
+            let afterWrap: KillBucket = point == .afterEviction ? .hookedAfterEvictionAfterWrap : .hookedBeforePublishAfterWrap
+            guard newestOutcome == "recovered", let result = newestResult else {
+                fail("the sampling session's file recovered as \(newestOutcome), not .recovered")
+                return beforeWrap
+            }
+            let published = hits - 1
+            let recovered = result.samples.count
+            if recovered == published { return beforeWrap }
+            if recovered > published {
+                fail("recovered \(recovered) samples, but only \(published) writes were published before the hooked one: the record in flight was recovered")
+                return afterWrap
+            }
+            // Fewer than published: the ring must have wrapped, and evicted no more than the record in flight
+            // needed. Eviction stops as soon as that record fits, so the committed bytes leave room for it
+            // (at most capacity minus one record) but not for it and one more evicted record (more than
+            // capacity minus two). The helper's stack depth is fixed, so its records are all about one
+            // size; the slack covers a few frames of difference.
+            let recordSizes = result.samples.map { 16 + 8 * $0.frames.count }
+            let committed = recordSizes.reduce(0, +)
+            let smallest = recordSizes.min() ?? 0
+            let largest = recordSizes.max() ?? 0
+            let capacity = S1Settings.dataCapacityBytes
+            let slack = 64
+            // The in-flight record may be a little shorter than any recovered one, so both bounds get the slack.
+            if committed + smallest > capacity + slack {
+                fail("\(committed) committed bytes leave no room for another record in \(capacity): the hooked write's eviction was not published")
+            }
+            if committed + 2 * largest + slack <= capacity {
+                fail("recovered \(recovered) of \(published) published samples, but \(committed) committed bytes of \(capacity) show the ring was not full: samples were lost")
+            }
+            return afterWrap
         }
 
         // MARK: - Classification

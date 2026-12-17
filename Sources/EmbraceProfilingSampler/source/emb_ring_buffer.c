@@ -336,6 +336,11 @@ emb_ring_write_status_t emb_ring_buffer_write(emb_ring_buffer_t *buf,
     // overwritten. The seq_cst fence closes this window.
     atomic_thread_fence(memory_order_seq_cst);
 
+    // TEST-ONLY kill point: the eviction above is published, nothing of the new record is written. A
+    // process killed here leaves a file whose committed span lost the evicted records and does not
+    // include this one.
+    emb_run_test_point_hook(EMB_TEST_POINT_RING_AFTER_EVICTION);
+
     // Now that space is guaranteed, mark the record as "writing" via seqlock.
     //
     // NOTE: The seqlock (odd seq = writing, even seq = stable) is an advisory
@@ -368,6 +373,10 @@ emb_ring_write_status_t emb_ring_buffer_write(emb_ring_buffer_t *buf,
 
     // Seal the seqlock (transition to even = stable).
     atomic_store_explicit(&header->seq, (uint32_t)buf->control->next_seq, memory_order_release);
+
+    // TEST-ONLY kill point: the record is complete and sealed but lies past write_pos, so a process
+    // killed here leaves it outside the committed span (PROFILING-DISK-FORMAT.md section 6).
+    emb_run_test_point_hook(EMB_TEST_POINT_RING_BEFORE_PUBLISH);
 
     // Advance write_pos by the actual record size.
     atomic_store_explicit(&buf->control->write_pos, write_pos + record_size(frame_count), memory_order_release);
@@ -702,6 +711,14 @@ uint8_t *emb_ring_buffer_data_for_testing(emb_ring_buffer_t *buf)
 uint64_t emb_ring_buffer_next_seq_for_testing(const emb_ring_buffer_t *buf)
 {
     return buf ? buf->control->next_seq : 0;
+}
+
+_Atomic(emb_test_point_hook_fn) emb_g_test_point_hook = NULL;
+
+// TEST-ONLY: declared in EmbraceProfilingTestSupport's emb_ring_buffer_testing.h.
+void emb_profiling_set_test_point_hook_for_testing(void (*hook)(int point))
+{
+    atomic_store_explicit(&emb_g_test_point_hook, hook, memory_order_release);
 }
 
 void emb_ring_buffer_set_write_pos_for_testing(emb_ring_buffer_t *buf, uint64_t write_pos)
