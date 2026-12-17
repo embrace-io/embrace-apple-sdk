@@ -153,12 +153,10 @@ final class DefaultURLSessionTaskHandler: NSObject, URLSessionTaskHandler {
          The `{http.route}` corresponds to the template of the path so it's necessary to understand the templating system being employed.
          For instance, a template for a request such as http://embrace.io/users/12345?hello=world
          would be reported as /users/:userId (or /users/:userId? in other templating system).
-
          Until a decision is made regarding the method to convey this information and the heuristics to extract it,
          the `.path` method will be utilized temporarily. This approach may introduce higher cardinality on the backend,
          which is less than optimal.
          It will be important to address this in the near future to enhance performance for the backend.
-
          Additional information can be found at:
          - HTTP Name attribute: https://opentelemetry.io/docs/specs/semconv/http/http-spans/#name
          - HTTP Attributes: https://opentelemetry.io/docs/specs/semconv/attributes-registry/http/
@@ -417,5 +415,29 @@ extension DefaultURLSessionTaskHandler {
 
     fileprivate static func capturedDataQueue() -> DispatchableQueue {
         .with(label: "com.embrace.URLSessionTask.embraceData", qos: .utility)
+    }
+}
+
+extension URLSessionTaskHandler {
+    /// Starts capturing a task created through one of the swizzled `URLSession` task creation methods.
+    ///
+    /// On watchOS, `URLSession` performs the app's requests through internal sessions, and creates
+    /// internal copies of the app's tasks through the same swizzled methods. Those copies are flagged
+    /// as ignored here, so they're never captured: the app's own task already has a span.
+    ///
+    /// - Parameters:
+    ///   - task: The task that was just created.
+    ///   - session: The session that created it.
+    /// - Returns: `true` if the task was captured by this call.
+    @discardableResult
+    func create(task: URLSessionTask, createdBy session: URLSession) -> Bool {
+        #if os(watchOS)
+            if session.isWatchOSInternalSession {
+                task.embraceIgnored = true
+                return false
+            }
+        #endif
+
+        return create(task: task)
     }
 }
