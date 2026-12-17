@@ -235,6 +235,16 @@ struct SessionTaskResumeSwizzler: URLSessionSwizzler {
     func install() throws {
         try swizzleInstanceMethod { originalImplementation -> BlockImplementationType in
             return { [weak handler = self.handler] task in
+                #if os(watchOS)
+                    // Tasks watchOS creates internally to perform the app's requests: the copies flagged
+                    // when they were created, and the background task that carries out every request.
+                    // Capturing them would add spans that never end, next to the app task's own span.
+                    if task.embraceIgnored || task.isWatchOSInternalBackgroundTask {
+                        originalImplementation(task, Self.selector)
+                        return
+                    }
+                #endif
+
                 let handled = handler?.create(task: task) ?? true
 
                 // setting task delegate on background tasks is not supported and throws an exception.
@@ -298,7 +308,7 @@ struct DataTaskWithURLRequestSwizzler: URLSessionSwizzler {
             return { [weak handler = self.handler] urlSession, urlRequest -> URLSessionDataTask in
                 let request = urlRequest.addEmbraceHeaders()
                 let dataTask = originalImplementation(urlSession, Self.selector, request)
-                handler?.create(task: dataTask)
+                handler?.create(task: dataTask, createdBy: urlSession)
                 return dataTask
             }
         }
@@ -367,7 +377,7 @@ struct DataTaskWithURLRequestAndCompletionSwizzler: URLSessionSwizzler {
 
                 guard let completion = completion else {
                     let task = originalImplementation(urlSession, Self.selector, request, completion)
-                    handler?.create(task: task)
+                    handler?.create(task: task, createdBy: urlSession)
                     return task
                 }
 
@@ -381,7 +391,7 @@ struct DataTaskWithURLRequestAndCompletionSwizzler: URLSessionSwizzler {
                 }
 
                 originalTask = dataTask
-                handler?.create(task: dataTask)
+                handler?.create(task: dataTask, createdBy: urlSession)
                 return dataTask
             }
         }
@@ -408,7 +418,7 @@ struct UploadTaskWithRequestFromDataSwizzler: URLSessionSwizzler {
             return { [weak handler = self.handler] urlSession, urlRequest, data -> URLSessionUploadTask in
                 let request = urlRequest.addEmbraceHeaders()
                 let dataTask = originalImplementation(urlSession, Self.selector, request, data)
-                handler?.create(task: dataTask)
+                handler?.create(task: dataTask, createdBy: urlSession)
                 return dataTask
             }
         }
@@ -443,7 +453,7 @@ struct UploadTaskWithRequestFromDataWithCompletionSwizzler: URLSessionSwizzler {
 
                 guard let completion = completion else {
                     let task = originalImplementation(urlSession, Self.selector, urlRequest, uploadData, completion)
-                    handler?.create(task: task)
+                    handler?.create(task: task, createdBy: urlSession)
                     return task
                 }
 
@@ -458,7 +468,7 @@ struct UploadTaskWithRequestFromDataWithCompletionSwizzler: URLSessionSwizzler {
                 }
 
                 originalTask = uploadTask
-                handler?.create(task: uploadTask)
+                handler?.create(task: uploadTask, createdBy: urlSession)
                 return uploadTask
             }
         }
@@ -485,7 +495,7 @@ struct UploadTaskWithRequestFromFileSwizzler: URLSessionSwizzler {
             return { [weak handler = self.handler] urlSession, urlRequest, url -> URLSessionUploadTask in
                 let request = urlRequest.addEmbraceHeaders()
                 let uploadTask = originalImplementation(urlSession, Self.selector, request, url)
-                handler?.create(task: uploadTask)
+                handler?.create(task: uploadTask, createdBy: urlSession)
                 return uploadTask
             }
         }
@@ -520,7 +530,7 @@ struct UploadTaskWithRequestFromFileWithCompletionSwizzler: URLSessionSwizzler {
 
                 guard let completion = completion else {
                     let task = originalImplementation(urlSession, Self.selector, request, url, completion)
-                    handler?.create(task: task)
+                    handler?.create(task: task, createdBy: urlSession)
                     return task
                 }
 
@@ -533,7 +543,7 @@ struct UploadTaskWithRequestFromFileWithCompletionSwizzler: URLSessionSwizzler {
                     completion(data, response, error)
                 }
                 originalTask = uploadTask
-                handler?.create(task: uploadTask)
+                handler?.create(task: uploadTask, createdBy: urlSession)
                 return uploadTask
             }
         }
@@ -561,7 +571,7 @@ struct DownloadTaskWithURLRequestSwizzler: URLSessionSwizzler {
             return { [weak handler = self.handler] urlSession, urlRequest -> URLSessionDownloadTask in
                 let request = urlRequest.addEmbraceHeaders()
                 let downloadTask = originalImplementation(urlSession, Self.selector, request)
-                handler?.create(task: downloadTask)
+                handler?.create(task: downloadTask, createdBy: urlSession)
                 return downloadTask
             }
         }
@@ -597,7 +607,7 @@ struct DownloadTaskWithURLRequestWithCompletionSwizzler: URLSessionSwizzler {
 
                 guard let completion = completion else {
                     let task = originalImplementation(urlSession, Self.selector, request, completion)
-                    handler?.create(task: task)
+                    handler?.create(task: task, createdBy: urlSession)
                     return task
                 }
 
@@ -613,7 +623,7 @@ struct DownloadTaskWithURLRequestWithCompletionSwizzler: URLSessionSwizzler {
                     completion(url, response, error)
                 }
                 originalTask = downloadTask
-                handler?.create(task: downloadTask)
+                handler?.create(task: downloadTask, createdBy: urlSession)
                 return downloadTask
             }
         }
@@ -642,7 +652,7 @@ struct UploadTaskWithStreamedRequestSwizzler: URLSessionSwizzler {
                 let request = urlRequest.addEmbraceHeaders()
                 let uploadTask = originalImplementation(
                     urlSession, UploadTaskWithStreamedRequestSwizzler.selector, request)
-                handler?.create(task: uploadTask)
+                handler?.create(task: uploadTask, createdBy: urlSession)
                 return uploadTask
             }
         }
