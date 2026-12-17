@@ -26,7 +26,11 @@ let package = Package(
         .library(name: "EmbraceCore", targets: ["EmbraceCore", "EmbraceConfiguration"]),
         .library(name: "EmbraceSemantics", targets: ["EmbraceSemantics"]),
         .library(name: "EmbraceMacros", targets: ["EmbraceMacros", "EmbraceCore"]),
-        .library(name: "EmbraceKSCrashBacktraceSupport", targets: ["EmbraceKSCrashBacktraceSupport"])
+        .library(name: "EmbraceKSCrashBacktraceSupport", targets: ["EmbraceKSCrashBacktraceSupport"]),
+        // Unsupported: the profiling engine, exposed so internal test apps and stress harnesses outside
+        // this package can link it. Not public API; the leading underscore says so. Do not depend on it
+        // from an app you ship. It will be renamed when the SDK integration decides its public shape.
+        .library(name: "_EmbraceProfiling", targets: ["EmbraceProfiling", "EmbraceProfilingSampler"])
     ],
     dependencies: [
         .package(
