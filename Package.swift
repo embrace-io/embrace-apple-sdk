@@ -333,6 +333,45 @@ let package = Package(
             dependencies: ["EmbraceObjCUtilsInternal", "TestSupport"]
         ),
 
+        // profiling ----------------------------------------------------------------
+        .target(
+            name: "EmbraceProfilingSampler",
+            exclude: ["PROFILING-DISK-FORMAT.md", "PROFILING-THREAD-STATE.md"],
+            publicHeadersPath: "include"
+        ),
+        .target(
+            name: "EmbraceProfiling",
+            dependencies: [
+                "EmbraceProfilingSampler",
+                "EmbraceAtomicsShim"
+            ],
+            exclude: ["ARCHITECTURE.md", "DECISIONS.md", "USAGE.md"]
+        ),
+        .testTarget(
+            name: "EmbraceProfilingTests",
+            dependencies: [
+                "EmbraceProfiling",
+                "EmbraceProfilingSampler",
+                "EmbraceProfilingTestSupport",
+                "EmbraceProfilingTestSupportNoFP",
+                .product(name: "Recording", package: "KSCrash")
+            ]
+        ),
+        .target(
+            name: "EmbraceProfilingTestSupport",
+            dependencies: ["EmbraceProfilingSampler"],
+            path: "Tests/EmbraceProfilingTestSupport"
+        ),
+        .target(
+            name: "EmbraceProfilingTestSupportNoFP",
+            path: "Tests/EmbraceProfilingTestSupportNoFP",
+            cSettings: [.unsafeFlags(["-fomit-frame-pointer"])]
+        ),
+        .testTarget(
+            name: "EmbraceProfilingSamplerTests",
+            dependencies: ["EmbraceProfilingSampler", "EmbraceProfilingTestSupport"]
+        ),
+
         // test support --------------------------------------------------------------
         .target(
             name: "TestSupport",
