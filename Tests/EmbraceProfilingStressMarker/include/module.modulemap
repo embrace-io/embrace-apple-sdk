@@ -1,0 +1,9 @@
+//
+//  Copyright © 2026 Embrace Mobile, Inc. All rights reserved.
+//
+
+module EmbraceProfilingStressMarker {
+    umbrella header "EmbraceProfilingStressMarker.h"
+    export *
+    module * { export * }
+}

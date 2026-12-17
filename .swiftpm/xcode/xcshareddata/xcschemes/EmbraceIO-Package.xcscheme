@@ -482,6 +482,48 @@
                ReferencedContainer = "container:">
             </BuildableReference>
          </BuildActionEntry>
+         <BuildActionEntry
+            buildForTesting = "YES"
+            buildForRunning = "NO"
+            buildForProfiling = "NO"
+            buildForArchiving = "NO"
+            buildForAnalyzing = "YES">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "EmbraceProfilingStressMarker"
+               BuildableName = "EmbraceProfilingStressMarker"
+               BlueprintName = "EmbraceProfilingStressMarker"
+               ReferencedContainer = "container:">
+            </BuildableReference>
+         </BuildActionEntry>
+         <BuildActionEntry
+            buildForTesting = "YES"
+            buildForRunning = "NO"
+            buildForProfiling = "NO"
+            buildForArchiving = "NO"
+            buildForAnalyzing = "YES">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "EmbraceProfilingStressHelper"
+               BuildableName = "EmbraceProfilingStressHelper"
+               BlueprintName = "EmbraceProfilingStressHelper"
+               ReferencedContainer = "container:">
+            </BuildableReference>
+         </BuildActionEntry>
+         <BuildActionEntry
+            buildForTesting = "YES"
+            buildForRunning = "NO"
+            buildForProfiling = "NO"
+            buildForArchiving = "NO"
+            buildForAnalyzing = "YES">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "EmbraceProfilingStressTests"
+               BuildableName = "EmbraceProfilingStressTests"
+               BlueprintName = "EmbraceProfilingStressTests"
+               ReferencedContainer = "container:">
+            </BuildableReference>
+         </BuildActionEntry>
       </BuildActionEntries>
    </BuildAction>
    <TestAction
@@ -723,6 +765,16 @@
                BlueprintIdentifier = "EmbraceProfilingSamplerTests"
                BuildableName = "EmbraceProfilingSamplerTests"
                BlueprintName = "EmbraceProfilingSamplerTests"
+               ReferencedContainer = "container:">
+            </BuildableReference>
+         </TestableReference>
+         <TestableReference
+            skipped = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "EmbraceProfilingStressTests"
+               BuildableName = "EmbraceProfilingStressTests"
+               BlueprintName = "EmbraceProfilingStressTests"
                ReferencedContainer = "container:">
             </BuildableReference>
          </TestableReference>
