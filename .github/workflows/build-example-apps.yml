@@ -96,3 +96,72 @@ jobs:
           scheme: ${{ env.SCHEME }}
           platform: iOS
           action: build
+
+  build-profiling-harness:
+    name: Build Profiling Harness and Sample App
+    timeout-minutes: 30
+    runs-on: macos-26
+    strategy:
+      fail-fast: false
+      matrix:
+        xcode_version: ["26.6"]
+    env:
+      HARNESS_DIR: ./Examples/ProfilingStress/ProfilingHarness
+      SAMPLE_APP_DIR: ./Examples/ProfilingStress/SampleApp
+      # tuist.zip from https://github.com/tuist/tuist/releases, checked against its SHASUMS256.txt.
+      TUIST_VERSION: "4.220.0"
+      TUIST_SHA256: 3a045932a93aaf4e328e0bc0a5f6a3b475d76bb5736f8e7f86a5983bef83bfa0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 4
+        with:
+          persist-credentials: false
+
+      - name: Check project exists
+        id: check
+        run: |
+          if [[ ! -f "$HARNESS_DIR/Package.swift" || ! -f "$SAMPLE_APP_DIR/Project.swift" ]]; then
+            echo "::notice title=Example app not on this branch::$HARNESS_DIR or $SAMPLE_APP_DIR is absent — skipping the build"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Select Xcode
+        if: steps.check.outputs.skip != 'true'
+        # See https://github.com/actions/runner-images/blob/main/images/macos/macos-26-Readme.md
+        run: |
+          sudo xcode-select -s /Applications/Xcode_${{ matrix.xcode_version }}.app
+          xcodebuild -version
+
+      - name: Build the harness
+        if: steps.check.outputs.skip != 'true'
+        uses: ./.github/actions/run-xcodebuild
+        with:
+          workspace: ${{ env.HARNESS_DIR }}/.swiftpm/xcode/package.xcworkspace
+          scheme: ProfilingHarness-Package
+          platform: iOS
+          action: build
+
+      - name: Install Tuist
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/tuist.zip" "https://github.com/tuist/tuist/releases/download/${TUIST_VERSION}/tuist.zip"
+          echo "${TUIST_SHA256}  $RUNNER_TEMP/tuist.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/tuist.zip" -d "$RUNNER_TEMP/tuist"
+          echo "$RUNNER_TEMP/tuist" >> "$GITHUB_PATH"
+
+      - name: Generate the sample app
+        if: steps.check.outputs.skip != 'true'
+        working-directory: ${{ env.SAMPLE_APP_DIR }}
+        run: |
+          tuist version
+          tuist install
+          tuist generate --no-open
+
+      - name: Build the sample app
+        if: steps.check.outputs.skip != 'true'
+        uses: ./.github/actions/run-xcodebuild
+        with:
+          workspace: ${{ env.SAMPLE_APP_DIR }}/SampleApp.xcworkspace
+          scheme: SampleApp
+          platform: iOS
+          action: build
