@@ -26,7 +26,8 @@
         /// How the marker check (README criterion 5) applies.
         public enum MarkerExpectation: Sendable {
             case none
-            /// The main thread spins in `profharness_marker_spin`: at least 95% of samples contain a marker.
+            /// The main thread spins in `profharness_marker_spin`; judged like `dutyCycle`, since the run loop still
+            /// turns between spins.
             case spin
             /// The app's runtime calls `profharness_marker_leaf` from its own loop: the hit rate is compared with
             /// the measured share of time inside the marker (its duty cycle).
