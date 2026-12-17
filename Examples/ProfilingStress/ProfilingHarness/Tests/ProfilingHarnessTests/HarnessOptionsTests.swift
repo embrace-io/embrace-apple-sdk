@@ -203,6 +203,7 @@
                 XCTAssertEqual(root.lastPathComponent, "Documents")
             #endif
             XCTAssertEqual(HarnessEnvironment.reportsDirectory(root: root).lastPathComponent, "profiling-reports")
+            XCTAssertEqual(HarnessEnvironment.writableRoot(override: "profharness-runs/run-1").path, root.appendingPathComponent("profharness-runs/run-1").path)
         }
 
         func test_deviceModelHelpers() {

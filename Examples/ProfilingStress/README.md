@@ -23,6 +23,10 @@ supported API.
 | `ProfilingHarness` (Swift) | Option parsing, `ScenarioRunner`, the built-in scenarios, the watchdog, the checks, `Report.swift`, and the Swift half of the C ABI (`@_cdecl`). |
 | `ProfilingHarnessC` (C, frame pointers kept, no sibling calls) | The marker functions, the lockStorm and cpuContention workloads, and the header `profharness.h`. |
 | `profharness-schema` (macOS executable) | Prints `report-schema.json`. |
+| `ProfilingHarnessSummary`, `profharness-summarize` (macOS executable) | `run.sh summarize`: one table from a directory of reports. |
+
+Products: `ProfilingHarness` for Swift apps, and `ProfilingHarnessKit`, the same targets as one dynamic library,
+which `run.sh build-xcframework` packages for the cross-platform apps.
 
 Platforms: iOS 15, tvOS 15 and macOS 13, as the root package. On watchOS, where the engine does nothing,
 every source compiles to nothing.
@@ -55,7 +59,7 @@ Every app does the same, so one driver can run all of them.
    | `-ProfExitWhenDone YES` | `PROF_EXIT_WHEN_DONE` | `ProfExitWhenDone` | `exitWhenDone` | Exit when the report is written. |
    | `-ProfCrashKind sigkill\|abort` | `PROF_CRASH_KIND` | `ProfCrashKind` | `crashKind` | How crashMidSession dies. |
    | `-ProfSeed <n>` | `PROF_SEED` | `ProfSeed` | `seed` | Repeats a run's random choices; the report records the seed. |
-   | `-ProfReportDir <path>` | `PROF_REPORT_DIR` | `ProfReportDir` | `reportDir` | Overrides the writable root (tests, macOS tools). |
+   | `-ProfReportDir <path>` | `PROF_REPORT_DIR` | `ProfReportDir` | `reportDir` | Overrides the writable root (tests, macOS tools, run.sh). A relative path is under the default root. |
 
    A `-Prof` argument with no value, an unknown `-Prof` argument, an unknown `-ProfConfig` field and a
    value of the wrong type are errors, never ignored.
@@ -195,5 +199,142 @@ How the harness judges them, where it differs from a plain reading of the plan:
   and `minFramesPerSample` is only the threshold of a fallback walker it doesn't wire. Shorter walks are
   counted under stack quality.
 
-The driver script (`run.sh`, with `build-xcframework` and `summarize`), the sample app and the CI jobs
-come next.
+## The sample app
+
+`SampleApp/` is a throwaway SwiftUI app, the seed of A1. It follows the contract with
+`ProfilingHarness.runFromLaunchContract`, names its architecture `native-swiftui-sample`, and drives
+`runtimeMarker` with its own Swift loop on the main thread. Without `-ProfScenario` it shows the scenarios and a
+status line. Its bundle id is `io.embrace.profiling.SampleApp`.
+
+It is a Tuist project. The harness comes in through Xcode's own package integration (`packages:` in
+`Project.swift`), because Tuist's integration of a local package pulls in the root package's test targets and
+fails. Generate it and build it for the simulator from the repository root:
+
+```bash
+(cd Examples/ProfilingStress/SampleApp && tuist install && tuist generate --no-open)
+xcodebuild build -workspace Examples/ProfilingStress/SampleApp/SampleApp.xcworkspace -scheme SampleApp \
+  -destination 'generic/platform=iOS Simulator' -derivedDataPath DerivedData \
+  PROF_ENGINE_COMMIT=$(git rev-parse --short HEAD)
+```
+
+`PROF_ENGINE_COMMIT` is optional; it goes into the report as `app.engineCommit`. The generated `.xcodeproj` and
+`.xcworkspace` are ignored by git. For a device, build with `-destination 'generic/platform=iOS'` and your own
+`DEVELOPMENT_TEAM`.
+
+## run.sh
+
+`run.sh` runs an app through the contract, collects its reports, builds the XCFramework, and summarizes. It runs
+on a Mac with Xcode; `run.sh --help` lists every option.
+
+### Running scenarios
+
+```bash
+Examples/ProfilingStress/run.sh SampleApp all --sim <udid> --duration 10 --interval-ms 10
+Examples/ProfilingStress/run.sh SampleApp marker                  # the booted simulator
+Examples/ProfilingStress/run.sh SampleApp crashMidSession --repeat 20
+Examples/ProfilingStress/run.sh path/to/Other.app lockStorm --device <udid>
+Examples/ProfilingStress/run.sh path/to/MacApp.app idle          # macOS: runs the executable
+```
+
+- **The app** is `SampleApp`, which run.sh finds in `DerivedData/Build/Products` at the repository root (or in
+  `$PROFHARNESS_DERIVED_DATA`), or a path: an iOS or tvOS `.app` for `--sim` and `--device`, a macOS `.app`,
+  or a macOS executable. Without `--sim` or `--device` an iOS app runs on the booted simulator.
+- **The scenario** is any scenario the app knows, or `all` for every built-in one in order (crashMidSession is
+  followed by the recoverCheck that recovers its session).
+- **`--repeat n`** runs the scenario n times. For crashMidSession or recoverCheck it runs the pair
+  crashMidSession, recoverCheck n times. recoverCheck finds a session only right after crashMidSession in the
+  same invocation, since that is the only time the two share a report root (below).
+- **Each run has its own report root**: run.sh passes `-ProfReportDir profharness-runs/<invocation>-<n>`
+  (relative, so under the app's `Documents`, or `Caches` on tvOS), and the app writes `profiling-reports/` and
+  `profiling-sessions/` there. Only that directory's reports are collected, so a report from another run can't
+  be taken for this one's. recoverCheck shares the root of the crashMidSession before it. A macOS app that isn't
+  sandboxed gets a root in `$TMPDIR` instead, so it needs no access to `Documents`. run.sh removes the roots on
+  the simulator and the Mac when the run is done; on a device they stay until the app is deleted.
+- **Simulator**: run.sh boots the simulator if needed, installs the app and launches it with
+  `xcrun simctl launch --console-pty`, passing the contract as launch arguments and as `SIMCTL_CHILD_PROF_*`
+  variables. It waits for the app to exit, and stops it after the duration plus 120 s (`--timeout`).
+- **Device**: run.sh installs and launches with `xcrun devicectl`, passing the contract only as
+  `--environment-variables` (devicectl would read app arguments as its own options), and copies the run's
+  report root from the app's data container with `devicectl device copy from`, logging to
+  `devicectl-copy.log`. The app must be signed for the device.
+- **macOS**: run.sh runs the executable with the arguments and the `PROF_*` variables.
+
+Each run gets a new directory under `--out` (default `Examples/ProfilingStress/out/<UTC time>/`, ignored by
+git); run.sh never reuses one that exists, so an earlier run's files can't stand in for a run that wrote none:
+
+| File | What it is |
+| --- | --- |
+| `console.log` | The app's standard output and error. |
+| `reports/` | The report files and `.deadlock` markers the run wrote in its report root. A file that isn't this run's report (another scenario, a start before the run's, or cut short) is renamed `*.rejected`. |
+| `report.json` | Only when `reports/` has no report of the run: the console's `PROFHARNESS_REPORT` line, if it is a complete report of the run. A line cut short goes to `report.json.partial` instead. |
+| `crash/` | Crash reports for the app written during the run (simulator and macOS). After a crash or a deadlock run.sh waits up to 10 s for one. |
+| `run.json` | run.sh's record: app, scenario, device, exit status where known, result, the report it judged by, and why. |
+
+The report files are written atomically, so run.sh prefers them to the console line, which a crash can cut
+short. It checks a report without a JSON parser: the file must be one complete JSON object, its `run.scenario`
+the run's scenario, and its `run.startedAt` no earlier than the run's start (with 60 s of slack for a device's
+clock).
+
+The result is `pass`, `fail` (the report failed), `deadlock` (the report says so, or the abort guard's
+`PROFHARNESS_DEADLOCK` line or marker), `crash`, `timeout`, or `noReport`. `simctl` and `devicectl` don't
+pass the app's exit status through, so on a simulator or device the report decides; a run that ends with
+no report and no `PROFHARNESS_ERROR` line is counted as a crash. A run still going after its timeout gets
+SIGTERM, then SIGKILL 5 s later. run.sh exits 0 when every run passed (crashMidSession killing itself on purpose
+passes), 1 when one did not, and 2 for a usage or setup error (a simulator that doesn't boot, an install that
+fails, no data container); a setup error during a run is recorded in its `run.json` too. Known findings don't
+change run.sh's exit status; `summarize` is where they are left out.
+
+### Summarizing
+
+```bash
+Examples/ProfilingStress/run.sh summarize Examples/ProfilingStress/out/<run> [--json] [--known-finding <scenario>]...
+```
+
+This builds and runs `profharness-summarize`, which reads every report, `run.json` and `.deadlock` marker under
+the directory, counts each run once, and prints a Markdown table: one row per architecture and device, one
+column per scenario, each cell `pass`, `FAIL` (or another result), or `2/3 pass` for repeated runs. A details
+table follows with the sample count, the suspension p99 and max, the marker hit rate against its duty cycle,
+the share of walks reaching `main`, F1 stalls and the failure reasons. `--json` prints the same as JSON. A run
+is counted once: every report under a run's directory is that run's, and when the report its `run.json` names
+doesn't decode, the newest decodable report of its scenario there stands in for it.
+
+It exits 0 when every run passed and 1 when one did not. `--known-finding <scenario>` (repeatable) names a
+scenario whose failure is a known finding rather than a regression (an open question not decided yet): a run
+of it whose report failed still shows its result and numbers, marked `FAIL (known finding)`, but doesn't count
+against the exit status. A crash, deadlock, timeout or missing report in that scenario is not the known finding
+and still counts.
+
+### The XCFramework
+
+```bash
+Examples/ProfilingStress/run.sh build-xcframework [--out <dir>] [--platforms ios,ios-simulator,tvos,tvos-simulator,macos]
+```
+
+This archives the `ProfilingHarnessKit` product (the engine and the harness, as one dynamic library) for each
+platform (by default iOS and the iOS simulator), adds `profharness.h`, an umbrella header and a module map to
+each framework, and combines them with their dSYMs into `ProfilingHarnessKit.xcframework` (default
+`Examples/ProfilingStress/out/xcframework/`). Embed it in the app and call the C ABI: `#include
+<ProfilingHarnessKit/profharness.h>` from C, or `import ProfilingHarnessKit` from Swift. Only the C ABI is
+exported as an interface; the framework has no Swift module.
+
+The archive signs the simulator slices as bundles (ad hoc), which seals the framework's files, and SwiftPM has no
+step between linking and signing to add the headers in. So run.sh signs each framework that came out with a
+bundle signature again, ad hoc (`codesign --force --sign -`), after adding them, and verifies it. Slices with
+only the linker's signature seal no files and are left as they are. An app re-signs the framework when it embeds
+it.
+
+## CI
+
+- **Build Example Apps** (`build-example-apps.yml`, every pull request) builds the harness for the iOS
+  simulator, then generates the sample app with Tuist and builds it.
+- **Profiling Harness** (`profiling-harness.yml`) runs nightly, on demand (with a duration per scenario), and
+  on a pull request labeled `ci:stress`. It builds the sample app, boots an iOS simulator, runs
+  `run.sh SampleApp all`, writes the `summarize` table to the job summary, and uploads every run's directory as
+  the `profiling-harness-reports` artifact. Its verdict is summarize's, with the scenarios in the workflow's
+  `KNOWN_FINDINGS` passed as `--known-finding`: today cpuContention, whose failure under its `USER_INTERACTIVE`
+  burners comes down to the profiler worker's priority, until the plan's open question Q3 (that priority) is
+  decided. cpuContention's report still fails and the summary shows it.
+  The job fails when run.sh exits 2 (a setup error), when summarize exits non-zero (a run failed other than as
+  a known finding, or summarize itself failed), or when run.sh and summarize disagree other than over known
+  findings: the runs run.sh didn't pass must be just the known-finding runs summarize counted, one run per
+  `run.json`.
