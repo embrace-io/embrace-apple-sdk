@@ -2,15 +2,12 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCaptureService
+import EmbraceCommonInternal
+import EmbraceConfiguration
+import EmbraceObjCUtilsInternal
 import Foundation
 import OpenTelemetryApi
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCaptureService
-    import EmbraceCommonInternal
-    import EmbraceObjCUtilsInternal
-    import EmbraceConfiguration
-#endif
 
 typealias URLSessionCompletion = (Data?, URLResponse?, Error?) -> Void
 typealias DownloadTaskCompletion = (URL?, URLResponse?, Error?) -> Void

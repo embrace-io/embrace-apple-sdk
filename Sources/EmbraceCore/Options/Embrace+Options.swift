@@ -2,16 +2,13 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCaptureService
+import EmbraceCommonInternal
+import EmbraceConfigInternal
+import EmbraceConfiguration
+import EmbraceKSCrashBacktraceSupport
+import EmbraceOTelInternal
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCaptureService
-    import EmbraceCommonInternal
-    import EmbraceOTelInternal
-    import EmbraceConfigInternal
-    import EmbraceConfiguration
-    import EmbraceKSCrashBacktraceSupport
-#endif
 
 extension Embrace {
 

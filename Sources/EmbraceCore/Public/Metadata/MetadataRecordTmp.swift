@@ -3,12 +3,9 @@
 //
 
 import CoreData
+import EmbraceCommonInternal
+import EmbraceStorageInternal
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-    import EmbraceStorageInternal
-#endif
 
 @objc(MetadataRecordTmp)
 public class MetadataRecordTmp: NSManagedObject {

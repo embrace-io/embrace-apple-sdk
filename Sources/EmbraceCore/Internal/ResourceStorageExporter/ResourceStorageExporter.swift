@@ -2,16 +2,13 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceOTelInternal
+import EmbraceObjCUtilsInternal
+import EmbraceSemantics
+import EmbraceStorageInternal
 import Foundation
 import OpenTelemetryApi
 import OpenTelemetrySdk
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceObjCUtilsInternal
-    import EmbraceStorageInternal
-    import EmbraceOTelInternal
-    import EmbraceSemantics
-#endif
 
 class ResourceStorageExporter: EmbraceResourceProvider {
     private(set) weak var storage: EmbraceStorage?

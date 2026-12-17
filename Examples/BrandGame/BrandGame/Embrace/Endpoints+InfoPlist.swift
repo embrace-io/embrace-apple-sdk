@@ -2,13 +2,8 @@
 //  Copyright © 2023 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCore
 import Foundation
-
-#if COCOAPODS
-    import EmbraceIO
-#else
-    import EmbraceCore
-#endif
 
 extension Embrace.Endpoints {
     static func fromInfoPlist() -> Embrace.Endpoints? {

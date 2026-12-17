@@ -2,12 +2,9 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceSemantics
 import OpenTelemetryApi
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-    import EmbraceSemantics
-#endif
 
 extension SpanBuilder {
     @discardableResult func setAttribute(key: String, value: String) -> Self {

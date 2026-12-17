@@ -2,12 +2,9 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceOTelInternal
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceOTelInternal
-    import EmbraceCommonInternal
-#endif
 
 struct SpanEventPayload: Encodable {
     let name: String

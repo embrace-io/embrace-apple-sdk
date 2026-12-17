@@ -2,14 +2,11 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceSemantics
+import EmbraceStorageInternal
 import Foundation
 import OpenTelemetrySdk
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceStorageInternal
-    import EmbraceCommonInternal
-    import EmbraceSemantics
-#endif
 
 extension SpanData {
     func spanDataByRemovingEvents() -> SpanData {

@@ -2,15 +2,12 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceConfigInternal
+import EmbraceConfiguration
+import EmbraceOTelInternal
+import EmbraceStorageInternal
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-    import EmbraceOTelInternal
-    import EmbraceStorageInternal
-    import EmbraceConfigInternal
-    import EmbraceConfiguration
-#endif
 
 class BaseInternalLogger: InternalLogger {
 

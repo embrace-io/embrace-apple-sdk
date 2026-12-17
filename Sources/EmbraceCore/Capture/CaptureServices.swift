@@ -2,15 +2,12 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCaptureService
+import EmbraceCommonInternal
+import EmbraceConfiguration
+import EmbraceStorageInternal
+import EmbraceUploadInternal
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCaptureService
-    import EmbraceCommonInternal
-    import EmbraceStorageInternal
-    import EmbraceUploadInternal
-    import EmbraceConfiguration
-#endif
 
 final class CaptureServices {
 

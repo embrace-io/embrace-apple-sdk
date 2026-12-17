@@ -4,13 +4,10 @@
 
 #if !os(watchOS) && !os(macOS)
 
+    import EmbraceCommonInternal
+    import EmbraceConfiguration
+    import EmbraceObjCUtilsInternal
     import Foundation
-
-    #if !EMBRACE_COCOAPOD_BUILDING_SDK
-        import EmbraceCommonInternal
-        import EmbraceConfiguration
-        import EmbraceObjCUtilsInternal
-    #endif
 
     /// Lock-free state shared between the sampler and its background poll loop. Both hold the **same**
     /// instance (it's a reference type), so the main-thread beacon's writes, the public lifecycle

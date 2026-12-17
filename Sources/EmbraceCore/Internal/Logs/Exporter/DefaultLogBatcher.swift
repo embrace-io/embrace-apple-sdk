@@ -2,15 +2,12 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceConfiguration
+import EmbraceStorageInternal
 import Foundation
 import OpenTelemetryApi
 import OpenTelemetrySdk
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceStorageInternal
-    import EmbraceCommonInternal
-    import EmbraceConfiguration
-#endif
 
 protocol LogBatcherDelegate: AnyObject {
     func batchFinished(withLogs logs: [EmbraceLog], sessionId: EmbraceIdentifier?)

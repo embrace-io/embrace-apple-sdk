@@ -3,12 +3,9 @@
 //
 
 import CoreData
+import EmbraceCommonInternal
 import Foundation
 import OpenTelemetryApi
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-#endif
 
 @objc(LogRecord)
 public class LogRecord: NSManagedObject {

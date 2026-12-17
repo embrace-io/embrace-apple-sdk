@@ -2,12 +2,9 @@
 //  Copyright © 2025 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+@_exported import EmbraceCore  // so users don't have to import EmbraceIO AND EmbraceCore
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    @_exported import EmbraceCore  // so users don't have to import EmbraceIO AND EmbraceCore
-    import EmbraceCommonInternal
-#endif
 
 /// Main class used to interact with the Embrace SDK.
 ///

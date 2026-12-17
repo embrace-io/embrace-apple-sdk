@@ -2,14 +2,11 @@
 //  Copyright © 2025 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
 import Foundation
 
 #if canImport(MetricKit)
     import MetricKit
-#endif
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
 #endif
 
 @objc class MetricKitHandler: NSObject, MetricKitPayloadProvider {

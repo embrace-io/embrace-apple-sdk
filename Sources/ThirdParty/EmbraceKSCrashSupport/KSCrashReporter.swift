@@ -2,17 +2,9 @@
 //  Copyright © 2025 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-#endif
-
-#if canImport(KSCrashRecording)
-    import KSCrashRecording
-#elseif canImport(KSCrash)
-    import KSCrash
-#endif
+import KSCrashRecording
 
 @objc(KSCrashReporter)
 public final class KSCrashReporter: NSObject, CrashReporter {

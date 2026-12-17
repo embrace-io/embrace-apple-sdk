@@ -3,14 +3,12 @@
 //
 
 #if canImport(UIKit) && !os(watchOS)
-    import UIKit
+    import EmbraceCaptureService
+    import EmbraceCommonInternal
+    import EmbraceOTelInternal
+    import EmbraceSemantics
     import OpenTelemetryApi
-    #if !EMBRACE_COCOAPOD_BUILDING_SDK
-        import EmbraceCaptureService
-        import EmbraceOTelInternal
-        import EmbraceCommonInternal
-        import EmbraceSemantics
-    #endif
+    import UIKit
 
     protocol UIViewControllerHandlerDataSource: AnyObject {
         var serviceState: CaptureServiceState { get }

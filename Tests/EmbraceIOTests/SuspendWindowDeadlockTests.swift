@@ -4,16 +4,13 @@
 
 #if !os(watchOS) && !os(macOS)
 
+    import EmbraceCommonInternal
+    import EmbraceKSCrashBacktraceSupport
     import Foundation
     import ObjectiveC
     import TestSupport
     import XCTest
     import os
-
-    #if !EMBRACE_COCOAPOD_BUILDING_SDK
-        import EmbraceCommonInternal
-        import EmbraceKSCrashBacktraceSupport
-    #endif
 
     @testable import EmbraceCore
     @testable import EmbraceIO

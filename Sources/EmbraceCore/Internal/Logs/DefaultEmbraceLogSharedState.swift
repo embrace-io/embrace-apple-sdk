@@ -2,14 +2,11 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceOTelInternal
+import EmbraceStorageInternal
 import Foundation
 import OpenTelemetrySdk
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceOTelInternal
-    import EmbraceStorageInternal
-    import EmbraceCommonInternal
-#endif
 
 class DefaultEmbraceLogSharedState: EmbraceLogSharedState {
     let processors: [LogRecordProcessor]

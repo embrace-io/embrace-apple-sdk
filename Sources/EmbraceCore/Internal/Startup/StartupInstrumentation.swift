@@ -2,15 +2,12 @@
 //  Copyright © 2025 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceOTelInternal
+import EmbraceObjCUtilsInternal
+import EmbraceSemantics
 import Foundation
 import OpenTelemetryApi
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-    import EmbraceOTelInternal
-    import EmbraceSemantics
-    import EmbraceObjCUtilsInternal
-#endif
 
 @objc(EMBStartupInstrumentation)
 public class StartupInstrumentation: NSObject {

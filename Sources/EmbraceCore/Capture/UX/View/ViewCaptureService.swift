@@ -2,17 +2,15 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 #if canImport(UIKit) && !os(watchOS)
-    import UIKit
-    import SwiftUI
-    #if !EMBRACE_COCOAPOD_BUILDING_SDK
-        import EmbraceCaptureService
-        import EmbraceCommonInternal
-        import EmbraceOTelInternal
-        import EmbraceConfigInternal
-        import EmbraceConfiguration
-    #endif
-    import OpenTelemetryApi
+    import EmbraceCaptureService
+    import EmbraceCommonInternal
+    import EmbraceConfigInternal
+    import EmbraceConfiguration
+    import EmbraceOTelInternal
     import Foundation
+    import OpenTelemetryApi
+    import SwiftUI
+    import UIKit
 
     @objc(EMBViewCaptureService)
     public final class ViewCaptureService: CaptureService, UIViewControllerHandlerDataSource {

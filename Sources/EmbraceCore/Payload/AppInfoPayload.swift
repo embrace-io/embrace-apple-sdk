@@ -2,13 +2,10 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceObjCUtilsInternal
+import EmbraceStorageInternal
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceStorageInternal
-    import EmbraceCommonInternal
-    import EmbraceObjCUtilsInternal
-#endif
 
 struct AppInfoPayload: Codable {
     var buildID: String?

@@ -2,16 +2,13 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceObjCUtilsInternal
+import EmbraceSemantics
+import EmbraceStorageInternal
 import Foundation
 import OpenTelemetryApi
 import OpenTelemetrySdk
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceStorageInternal
-    import EmbraceObjCUtilsInternal
-    import EmbraceCommonInternal
-    import EmbraceSemantics
-#endif
 
 struct ResourcePayload: Codable {
     var jailbroken: Bool?

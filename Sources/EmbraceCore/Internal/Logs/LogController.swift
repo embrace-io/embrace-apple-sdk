@@ -2,19 +2,16 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceConfigInternal
+import EmbraceConfiguration
+import EmbraceOTelInternal
+import EmbraceObjCUtilsInternal
+import EmbraceSemantics
+import EmbraceStorageInternal
+import EmbraceUploadInternal
 import Foundation
 import os
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceStorageInternal
-    import EmbraceUploadInternal
-    import EmbraceCommonInternal
-    import EmbraceSemantics
-    import EmbraceConfigInternal
-    import EmbraceOTelInternal
-    import EmbraceConfiguration
-    import EmbraceObjCUtilsInternal
-#endif
 
 protocol LogControllable: LogBatcherDelegate {
     func uploadAllPersistedLogs(_ completion: (() -> Void)?)

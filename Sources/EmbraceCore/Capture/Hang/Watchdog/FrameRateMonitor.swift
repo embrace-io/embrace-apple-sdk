@@ -4,12 +4,9 @@
 
 #if !os(watchOS) && !os(macOS)
 
+    import EmbraceCommonInternal
     import Foundation
     import QuartzCore
-
-    #if !EMBRACE_COCOAPOD_BUILDING_SDK
-        import EmbraceCommonInternal
-    #endif
 
     /// Monitors frame rendering timing to detect main-thread hangs.
     ///

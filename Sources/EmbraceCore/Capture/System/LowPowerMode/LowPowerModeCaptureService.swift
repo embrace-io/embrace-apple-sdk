@@ -2,15 +2,12 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCaptureService
+import EmbraceCommonInternal
+import EmbraceOTelInternal
+import EmbraceSemantics
 import Foundation
 import OpenTelemetryApi
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCaptureService
-    import EmbraceCommonInternal
-    import EmbraceOTelInternal
-    import EmbraceSemantics
-#endif
 
 /// Service that generates OpenTelemetry spans when the phone is running in low power mode.
 @objc(EMBLowPowerModeCaptureService)

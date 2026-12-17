@@ -2,17 +2,14 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceConfigInternal
+import EmbraceOTelInternal
+import EmbraceObjCUtilsInternal
+import EmbraceStorageInternal
+import EmbraceUploadInternal
 import Foundation
 import OpenTelemetrySdk
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-    import EmbraceConfigInternal
-    import EmbraceOTelInternal
-    import EmbraceStorageInternal
-    import EmbraceUploadInternal
-    import EmbraceObjCUtilsInternal
-#endif
 
 /// Main class used to interact with the Embrace SDK.
 ///
@@ -33,7 +30,7 @@ import OpenTelemetrySdk
 
     /**
      Returns the current `Embrace` client.
-    
+
      This will be `nil` until the `setup` method is called, or if the setup process fails.
      */
     @objc public internal(set) static var client: Embrace?

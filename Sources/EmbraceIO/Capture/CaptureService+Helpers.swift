@@ -2,11 +2,8 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCaptureService
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCaptureService
-#endif
 
 @objc extension CaptureService {
     /// Returns a `URLSessionCaptureService` with the given `URLSessionCaptureService.Options`.

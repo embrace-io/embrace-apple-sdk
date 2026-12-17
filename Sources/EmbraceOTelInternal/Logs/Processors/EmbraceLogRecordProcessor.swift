@@ -2,11 +2,8 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
 import OpenTelemetrySdk
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-#endif
 
 extension Array where Element == any LogRecordProcessor {
     /// Returns an inline processor for `embraceExporters`, plus a `QueuedLogRecordProcessor` wrapping

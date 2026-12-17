@@ -3,11 +3,8 @@
 //
 
 import CoreData
+import EmbraceCommonInternal
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-#endif
 
 /// Represents a span in the storage
 @objc(SpanRecord)

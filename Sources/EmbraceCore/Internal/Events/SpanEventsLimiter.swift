@@ -2,15 +2,12 @@
 //  Copyright © 2025 Embrace Mobile, Inc. All rights reserved.
 //
 
+import EmbraceCommonInternal
+import EmbraceConfigInternal
+import EmbraceConfiguration
+import EmbraceOTelInternal
+import EmbraceSemantics
 import Foundation
-
-#if !EMBRACE_COCOAPOD_BUILDING_SDK
-    import EmbraceCommonInternal
-    import EmbraceConfigInternal
-    import EmbraceConfiguration
-    import EmbraceOTelInternal
-    import EmbraceSemantics
-#endif
 
 /// Note: Currently we only have 1 type of custom SpanEvent (breadcrumbs)
 /// However this class was built in a way that should be easy to add limits for any type of event in the future
