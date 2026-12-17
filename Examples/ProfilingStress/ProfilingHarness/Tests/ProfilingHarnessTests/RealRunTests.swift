@@ -1,0 +1,528 @@
+//
+//  Copyright © 2026 Embrace Mobile, Inc. All rights reserved.
+//
+
+#if !os(watchOS)
+    import EmbraceProfiling
+    import ProfilingHarnessC
+    import XCTest
+
+    @testable import ProfilingHarness
+
+    /// Short real runs, through the runner and through the C ABI: the engine samples this test process's main
+    /// thread while XCTest's wait spins the main run loop.
+    final class RealRunTests: XCTestCase {
+        private var root: URL!
+
+        override func setUpWithError() throws {
+            root = FileManager.default.temporaryDirectory.appendingPathComponent("profharness-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        }
+
+        override func tearDownWithError() throws {
+            // A test may have made the sessions directory read-only.
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: HarnessEnvironment.sessionsDirectory(root: root).path)
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        private func run(
+            _ scenario: String, seconds: Double = 3, storage: StorageKind = .memory, scenarios: [Scenario] = [], hooks: RunnerHooks = RunnerHooks()
+        ) throws -> RunOutcome {
+            let options = HarnessOptions(
+                scenario: scenario, durationSeconds: seconds, samplingIntervalMs: 10, storage: storage, reportDirectory: root.path, seed: 1)
+            let runner = ScenarioRunner(
+                options: options, app: AppInfo(name: "ProfilingHarnessTests", architecture: "xctest"), scenarios: scenarios, appGroup: nil,
+                policy: WatchdogPolicy(), symbolResolver: DladdrResolver(), hooks: hooks)
+            let finished = expectation(description: "\(scenario) report")
+            var outcome: RunOutcome?
+            try runner.start { result in
+                outcome = result
+                finished.fulfill()
+            }
+            wait(for: [finished], timeout: seconds + 30)
+            let result = try XCTUnwrap(outcome)
+            Self.printSummary(result.report)
+            return result
+        }
+
+        /// The run failed, and `error` (a prefix) is among its errors and its failure reasons.
+        private func assertFailed(_ report: HarnessReport, error prefix: String, file: StaticString = #filePath, line: UInt = #line) {
+            XCTAssertFalse(report.passed, file: file, line: line)
+            XCTAssertTrue(report.errors.contains { $0.contains(prefix) }, "\(report.errors)", file: file, line: line)
+            XCTAssertTrue(report.failureReasons.contains { $0.hasPrefix("error: ") && $0.contains(prefix) }, "\(report.failureReasons)", file: file, line: line)
+        }
+
+        private func criterion(_ number: Int, _ report: HarnessReport) -> CriterionResult? {
+            report.criteria.first { $0.number == number }
+        }
+
+        /// What every completed run must show.
+        private func assertSane(_ report: HarnessReport, file: StaticString = #filePath, line: UInt = #line) throws {
+            XCTAssertEqual(report.outcome, .completed, file: file, line: line)
+            XCTAssertEqual(report.errors, [], file: file, line: line)
+            let statistics = try XCTUnwrap(report.statistics, file: file, line: line)
+            XCTAssertGreaterThan(statistics.samplesWritten, 0, file: file, line: line)
+            XCTAssertGreaterThan(statistics.suspension.count, 0, file: file, line: line)
+            XCTAssertGreaterThan(statistics.suspension.maxNanoseconds, 0, file: file, line: line)
+            XCTAssertEqual(report.invariants.violationCount, 0, "\(report.invariants.violations)", file: file, line: line)
+            XCTAssertEqual(criterion(1, report)?.status, .pass, file: file, line: line)
+            XCTAssertEqual(criterion(3, report)?.status, .pass, file: file, line: line)
+            XCTAssertEqual(criterion(4, report)?.status, .pass, file: file, line: line)
+            XCTAssertGreaterThan(report.watchdog.pingsAnswered, 0, file: file, line: line)
+            XCTAssertTrue(report.watchdog.abortGuardArmed, file: file, line: line)
+            XCTAssertTrue(report.watchdog.stoppedCleanly, file: file, line: line)
+            XCTAssertEqual(report.watchdog.pingSendFailures, 0, file: file, line: line)
+            XCTAssertEqual(report.watchdog.suspendedStallCount, 0, file: file, line: line)
+            XCTAssertLessThan(report.watchdog.maxReplyLatencyMs, 250, file: file, line: line)
+            XCTAssertGreaterThan(report.footprint.peakBytes, 0, file: file, line: line)
+            XCTAssertEqual(report.stackQuality.samplesAnalyzed, Int(statistics.samplesWritten), file: file, line: line)
+            let expected = try XCTUnwrap(report.invariants.expectedSampleCount, file: file, line: line)
+            XCTAssertEqual(expected.actual, Int(statistics.samplesWritten), file: file, line: line)
+            XCTAssertEqual(expected.minimum, Int((expected.nominal * 0.5).rounded(.down)), "the 50% floor", file: file, line: line)
+
+            let data = try ReportOutput.encode(report, pretty: false)
+            let problems = SchemaValidator.validate(try JSONSerialization.jsonObject(with: data), against: try SchemaValidator.committedSchema())
+            XCTAssertEqual(problems, [], file: file, line: line)
+        }
+
+        static func printSummary(_ report: HarnessReport) {
+            let suspension = report.statistics?.suspension
+            let quality = report.stackQuality
+            print(
+                String(
+                    format: "PROFHARNESS_TEST_SUMMARY %@ samples=%llu p50<=%.1fus p99<=%.1fus max=%.1fus markerHit=%@ duty=%@ reachesMain=%@ pings=%llu maxReply=%.2fms passed=%@",
+                    report.run.scenario, report.statistics?.samplesWritten ?? 0, Double(suspension?.p50Nanoseconds ?? 0) / 1000,
+                    Double(suspension?.p99Nanoseconds ?? 0) / 1000, Double(suspension?.maxNanoseconds ?? 0) / 1000,
+                    quality.markerHitRate.map { String(format: "%.4f", $0) } ?? "-", quality.markerDutyCycle.map { String(format: "%.4f", $0) } ?? "-",
+                    quality.reachesMainShare.map { String(format: "%.4f", $0) } ?? "-", report.watchdog.pingsAnswered, report.watchdog.maxReplyLatencyMs,
+                    report.passed ? "yes" : "no"))
+            print("PROFHARNESS_TEST_DEEPEST \(report.run.scenario) \(quality.deepestSymbols) terminal=\(quality.terminalImages) states=\(quality.threadStates)")
+        }
+
+        // MARK: Through the runner
+
+        func test_idle_runsAndReports() throws {
+            let outcome = try run("idle")
+            let report = outcome.report
+            try assertSane(report)
+            XCTAssertEqual(report.run.scenario, "idle")
+            XCTAssertEqual(report.run.configuration.samplingIntervalMs, 10)
+            XCTAssertEqual(report.run.seed, 1)
+            XCTAssertNil(report.stackQuality.markerHitRate)
+            XCTAssertEqual(criterion(5, report)?.status, .informational)
+            XCTAssertEqual(report.scenarioChecks.map(\.name), ["idleMainThread"])
+            XCTAssertEqual(report.failureReasons, [])
+            XCTAssertTrue(report.passed)
+            // 3 s at 10 ms: the invariants already hold the count to 150...332.
+            XCTAssertGreaterThanOrEqual(report.statistics?.samplesWritten ?? 0, 150)
+            XCTAssertFalse(report.statistics?.externallySuspendedSubWindows.isEmpty ?? true)
+
+            let url = try XCTUnwrap(outcome.fileURL)
+            XCTAssertTrue(url.path.hasPrefix(root.path))
+            XCTAssertTrue(url.lastPathComponent.hasSuffix("-idle.json"))
+            XCTAssertEqual(try JSONDecoder().decode(HarnessReport.self, from: Data(contentsOf: url)), report)
+        }
+
+        func test_marker_hitRateMeetsTheBudget() throws {
+            let report = try run("marker").report
+            try assertSane(report)
+            let quality = report.stackQuality
+            XCTAssertEqual(quality.markerSamples, quality.samplesAnalyzed)
+            XCTAssertGreaterThanOrEqual(quality.markerHitRate ?? 0, Criteria.markerHitRateBudget)
+            XCTAssertGreaterThan(quality.markerDutyCycle ?? 0, 0.8, "the main thread spins in the marker almost all the time")
+            XCTAssertEqual(criterion(5, report)?.status, .pass)
+            XCTAssertGreaterThan(quality.reachesMainShare ?? 0, 0.9, "\(quality.deepestSymbols)")
+            XCTAssertLessThan(report.watchdog.maxReplyLatencyMs, 50, "6 ms slices answer pings within a slice or two")
+            XCTAssertEqual(report.failureReasons, [])
+            XCTAssertTrue(report.passed)
+        }
+
+        func test_marker_fileBacked_finalizesAndDeletesItsSession() throws {
+            let report = try run("marker", seconds: 2, storage: .file).report
+            try assertSane(report)
+            XCTAssertEqual(report.run.storage, .file)
+            let sessions = HarnessEnvironment.sessionsDirectory(root: root)
+            let left = (try? FileManager.default.contentsOfDirectory(atPath: sessions.path)) ?? []
+            XCTAssertEqual(left.filter { $0.hasSuffix(".embprof") }, [], "the run deletes its finalized session")
+        }
+
+        func test_lockStorm_short() throws {
+            let report = try run("lockStorm", seconds: 2).report
+            try assertSane(report)
+            XCTAssertGreaterThan(Int(report.scenarioDetails["mainIterations"] ?? "0") ?? 0, 0)
+            XCTAssertGreaterThan(Int(report.scenarioDetails["helperIterations"] ?? "0") ?? 0, 0)
+        }
+
+        func test_lifecycle_short() throws {
+            let options = HarnessOptions(scenario: "lifecycle", durationSeconds: 2, samplingIntervalMs: 10, reportDirectory: root.path, seed: 3)
+            let runner = ScenarioRunner(options: options, app: AppInfo(name: "ProfilingHarnessTests", architecture: "xctest"))
+            let finished = expectation(description: "lifecycle report")
+            var outcome: RunOutcome?
+            try runner.start { result in
+                outcome = result
+                finished.fulfill()
+            }
+            wait(for: [finished], timeout: 40)
+            let report = try XCTUnwrap(outcome).report
+            Self.printSummary(report)
+            XCTAssertEqual(report.outcome, .completed)
+            XCTAssertEqual(report.errors, [])
+            XCTAssertEqual(report.invariants.violationCount, 0, "\(report.invariants.violations)")
+            XCTAssertEqual(criterion(1, report)?.status, .pass)
+            XCTAssertTrue(report.scenarioDetails["calls"]?.contains("start:started") ?? false, report.scenarioDetails["calls"] ?? "")
+        }
+
+        func test_lifecycle_fileBacked_short() throws {
+            let report = try run("lifecycle", seconds: 2, storage: .file).report
+            XCTAssertEqual(report.outcome, .completed)
+            XCTAssertEqual(report.errors, [])
+            XCTAssertEqual(report.invariants.violationCount, 0, "\(report.invariants.violations)")
+            let calls = report.scenarioDetails["calls"] ?? ""
+            XCTAssertTrue(calls.contains("finalize:finalized"), calls)
+            XCTAssertTrue(calls.contains("flush:flushed"), calls)
+            let sessions = HarnessEnvironment.sessionsDirectory(root: root)
+            let left = (try? FileManager.default.contentsOfDirectory(atPath: sessions.path)) ?? []
+            XCTAssertEqual(left.filter { $0.hasSuffix(".embprof") }, [], "lifecycle deletes every session it created")
+        }
+
+        func test_cpuContention_short() throws {
+            // Under contention the suspension budget and the sample count may legitimately suffer (F1 is what
+            // this scenario looks for), so only what must hold regardless is asserted.
+            let report = try run("cpuContention", seconds: 2).report
+            XCTAssertEqual(report.outcome, .completed)
+            XCTAssertEqual(report.errors, [])
+            XCTAssertEqual(criterion(1, report)?.status, .pass)
+            XCTAssertGreaterThan(report.statistics?.samplesWritten ?? 0, 0)
+            XCTAssertEqual(Int(report.scenarioDetails["burnerThreads"] ?? "0"), 2 * ProcessInfo.processInfo.activeProcessorCount)
+        }
+
+        func test_recoverCheck_emptyDirectory_andAMissingExpectedSession() throws {
+            let clean = try run("recoverCheck", seconds: 10).report
+            XCTAssertEqual(clean.outcome, .completed)
+            XCTAssertNil(clean.statistics, "recoverCheck does not sample")
+            XCTAssertLessThan(clean.run.durationSeconds, 9, "it finishes as soon as it is done")
+            XCTAssertEqual(clean.scenarioDetails["listedSessions"], "0")
+            XCTAssertEqual(clean.invariants.violationCount, 0)
+            XCTAssertEqual(clean.errors, [])
+            XCTAssertEqual(criterion(2, clean)?.status, .notApplicable)
+            XCTAssertTrue(clean.passed)
+
+            // A sidecar for a session that is not there: crashMidSession's session was lost.
+            let sessions = HarnessEnvironment.sessionsDirectory(root: root)
+            try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
+            let expectation = CrashExpectation(
+                sessionId: ProfilingSessionID.random().hexString, sessionStartNs: 1, killAtNs: 2, samplingIntervalMs: 10, maxFramesPerSample: 500,
+                crashKind: .sigkill, samplesWrittenBeforeKill: 10)
+            try JSONEncoder().encode(expectation).write(to: sessions.appendingPathComponent(expectation.sessionId + CrashExpectation.suffix))
+            let missing = try run("recoverCheck", seconds: 10).report
+            XCTAssertEqual(missing.invariants.violations.map(\.check), [.sessionFiles])
+            XCTAssertEqual(criterion(4, missing)?.status, .fail)
+            XCTAssertFalse(missing.passed)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: sessions.path), [], "the sidecar is removed")
+        }
+
+        // MARK: Errors fail the run
+
+        func test_engineStillActiveAfterStop_failsTheRun() throws {
+            var hooks = RunnerHooks()
+            hooks.waitUntilInactive = { timeout in
+                _ = ProfilingEngine.shared.waitUntilInactive(timeout: timeout)  // leave the engine clean for the next test
+                return false
+            }
+            assertFailed(try run("idle", seconds: 1, hooks: hooks).report, error: "the engine was still active 5 s after stop()")
+        }
+
+        func test_engineStillActiveAfterStop_inLifecycle_failsTheRun() throws {
+            var hooks = RunnerHooks()
+            hooks.waitUntilInactive = { timeout in
+                _ = ProfilingEngine.shared.waitUntilInactive(timeout: timeout)
+                return false
+            }
+            assertFailed(try run("lifecycle", seconds: 1, hooks: hooks).report, error: "the engine was still active 5 s after stop()")
+        }
+
+        func test_scenarioThreadThatDoesNotEnd_failsTheRun() throws {
+            let stuck = Scenario(name: "stuckThread", summary: "A helper thread that ignores the end of the run.") { context in
+                context.startThread(name: "stuck") { _ in
+                    // timed-wait: outlives the runner's 0.5 s wait for scenario threads, on purpose.
+                    profharness_sleep_ns(2_000_000_000)
+                }
+            }
+            var hooks = RunnerHooks()
+            hooks.threadJoinTimeout = 0.5
+            assertFailed(try run("stuckThread", seconds: 1, scenarios: [stuck], hooks: hooks).report, error: "a scenario thread did not end")
+        }
+
+        func test_cpuContention_withTooFewBurners_failsTheRun() throws {
+            let starved = BuiltInScenarios.makeCPUContention { _ in profharness_burners_start(1) }
+            let report = try run("cpuContention", seconds: 1, scenarios: [starved]).report
+            XCTAssertEqual(report.scenarioDetails["burnerThreads"], "1")
+            assertFailed(report, error: "only 1 of \(2 * ProcessInfo.processInfo.activeProcessorCount) burner threads started")
+        }
+
+        /// recoverCheck as the built-in runs it, with the check a test configures.
+        private func recoverCheck(_ make: @escaping (ScenarioContext) -> RecoveryCheck) -> Scenario {
+            Scenario(name: "recoverCheck", summary: "recoverCheck with a test's file system.", engineUse: .none) { context in
+                context.startThread(name: "recover") { context in
+                    make(context).run()
+                    context.finish()
+                }
+            }
+        }
+
+        func test_recoverCheck_sessionsPathIsAFile_failsTheRun() throws {
+            let sessions = HarnessEnvironment.sessionsDirectory(root: root)
+            try Data("not a directory".utf8).write(to: sessions)
+            assertFailed(try run("recoverCheck", seconds: 10).report, error: "could not read")
+        }
+
+        func test_recoverCheck_listingThrows_failsTheRun() throws {
+            let scenario = recoverCheck { context in
+                RecoveryCheck(context: context, listSessions: { _ in throw RecoveryListError.ioError(errno: EACCES) })
+            }
+            assertFailed(try run("recoverCheck", seconds: 10, scenarios: [scenario]).report, error: "recoverableSessions failed")
+        }
+
+        func test_recoverCheck_listingStaysBusy_failsTheRun() throws {
+            let scenario = recoverCheck { context in
+                RecoveryCheck(context: context, listSessions: { _ in throw RecoveryListError.busy }, busyRetryDelayNs: 1_000_000)
+            }
+            assertFailed(try run("recoverCheck", seconds: 10, scenarios: [scenario]).report, error: "recoverableSessions stayed busy")
+        }
+
+        func test_recoverCheck_sweepFails_failsTheRun() throws {
+            final class Reads {
+                var count = 0
+            }
+            let reads = Reads()
+            let scenario = recoverCheck { context in
+                RecoveryCheck(
+                    context: context,
+                    listDirectory: { _ in
+                        reads.count += 1
+                        if reads.count > 1 { throw CocoaError(.fileReadNoPermission) }
+                        return []
+                    })
+            }
+            let report = try run("recoverCheck", seconds: 10, scenarios: [scenario]).report
+            XCTAssertEqual(reads.count, 2)
+            assertFailed(report, error: "could not sweep")
+        }
+
+        // MARK: crashMidSession (with a kill that returns)
+
+        /// Stops the engine instead of killing the test process, so the run delivers its report.
+        private var survivableKill: RunnerHooks {
+            var hooks = RunnerHooks()
+            hooks.killProcess = { _ in
+                ProfilingEngine.shared.stop()
+                _ = ProfilingEngine.shared.waitUntilInactive(timeout: 2)
+            }
+            return hooks
+        }
+
+        func test_crashMidSession_reportsKilledOnPurpose_andLeavesItsSidecar() throws {
+            let report = try run("crashMidSession", seconds: 2, hooks: survivableKill).report
+            XCTAssertEqual(report.outcome, .killedOnPurpose)
+            XCTAssertEqual(report.run.storage, .file)
+            XCTAssertEqual(report.errors, [])
+            XCTAssertEqual(criterion(1, report)?.status, .pass)
+            XCTAssertTrue(report.passed, "\(report.failureReasons)")
+            let sessions = try FileManager.default.contentsOfDirectory(atPath: HarnessEnvironment.sessionsDirectory(root: root).path)
+            XCTAssertEqual(sessions.filter { $0.hasSuffix(CrashExpectation.suffix) }.count, 1, "\(sessions)")
+            XCTAssertEqual(sessions.filter { $0.hasSuffix(".embprof") }.count, 1, "the session is left unfinalized for recoverCheck")
+        }
+
+        func test_crashMidSession_sidecarWriteFailure_failsTheRun() throws {
+            // The sessions directory turns read-only once the engine has its file open: the sidecar cannot be written.
+            let readOnly = Scenario(name: "crashMidSession", summary: "crashMidSession, unable to write its sidecar.", requiresFileStorage: true) {
+                context in
+                try? FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: context.sessionsDirectory.path)
+                context.loopOnMain { _ in profharness_marker_spin(5) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { context.terminate(.sigkill) }
+            }
+            let report = try run("crashMidSession", seconds: 3, scenarios: [readOnly], hooks: survivableKill).report
+            XCTAssertEqual(report.outcome, .killedOnPurpose)
+            assertFailed(report, error: "could not write the crash sidecar")
+        }
+
+        func test_unknownScenario_andRunInProgress_throw() throws {
+            let app = AppInfo(name: "ProfilingHarnessTests", architecture: "xctest")
+            XCTAssertThrowsError(try ScenarioRunner(options: HarnessOptions(scenario: "nope"), app: app).start { _ in }) { error in
+                XCTAssertEqual(error as? ScenarioRunnerError, .unknownScenario("nope"))
+            }
+            XCTAssertThrowsError(try ScenarioRunner(options: HarnessOptions(), app: app).start { _ in }) { error in
+                XCTAssertEqual(error as? ScenarioRunnerError, .noScenario)
+            }
+
+            let first = ScenarioRunner(options: HarnessOptions(scenario: "idle", durationSeconds: 1, reportDirectory: root.path), app: app)
+            let finished = expectation(description: "first run")
+            try first.start { _ in finished.fulfill() }
+            XCTAssertThrowsError(try ScenarioRunner(options: HarnessOptions(scenario: "idle", reportDirectory: root.path), app: app).start { _ in }) { error in
+                XCTAssertEqual(error as? ScenarioRunnerError, .runInProgress)
+            }
+            wait(for: [finished], timeout: 30)
+        }
+
+        func test_appScenario_replacesOrAddsToTheBuiltIns() throws {
+            var ran = false
+            let custom = Scenario(name: "appOwn", summary: "An app's own scenario.") { context in
+                ran = true
+                context.loopOnMain { _ in profharness_marker_spin(2) }
+            }
+            let options = HarnessOptions(scenario: "appOwn", durationSeconds: 1, samplingIntervalMs: 10, reportDirectory: root.path)
+            let runner = ScenarioRunner(options: options, app: AppInfo(name: "ProfilingHarnessTests", architecture: "xctest"), scenarios: [custom])
+            XCTAssertEqual(runner.scenarios.count, BuiltInScenarios.all.count + 1)
+            let finished = expectation(description: "app scenario report")
+            var outcome: RunOutcome?
+            try runner.start { result in
+                outcome = result
+                finished.fulfill()
+            }
+            wait(for: [finished], timeout: 30)
+            XCTAssertTrue(ran)
+            let report = try XCTUnwrap(outcome).report
+            XCTAssertFalse(report.run.scenarioIsBuiltIn)
+            XCTAssertGreaterThan(report.statistics?.samplesWritten ?? 0, 0)
+        }
+
+        // MARK: Through the C ABI
+
+        /// What the C callback fills in.
+        final class CallbackBox {
+            var json: String?
+            var callbacks = 0
+            let expectation: XCTestExpectation
+
+            init(_ expectation: XCTestExpectation) {
+                self.expectation = expectation
+            }
+        }
+
+        func test_cABI_marker_reportArrivesThroughTheCallbackAndTheQueue() throws {
+            let box = CallbackBox(expectation(description: "C callback"))
+            let callback: profharness_report_cb = { json, context in
+                guard let json, let context else { return }
+                let box = Unmanaged<CallbackBox>.fromOpaque(context).takeUnretainedValue()
+                box.json = String(cString: json)
+                box.callbacks += 1
+                box.expectation.fulfill()
+            }
+            let request = """
+                {"scenario": "marker", "duration": 3, "intervalMs": 10, "architecture": "c-abi-test", "appName": "CABITests",
+                 "runtimeVersions": {"c": "11"}, "engineCommit": "test", "reportDir": "\(root.path)"}
+                """
+            XCTAssertNil(profharness_take_report())
+            XCTAssertEqual(profharness_run(request, callback, Unmanaged.passUnretained(box).toOpaque()), PROFHARNESS_RUN_STARTED)
+            XCTAssertFalse(profharness_is_done())
+            XCTAssertEqual(profharness_run(request, nil, nil), PROFHARNESS_RUN_IN_PROGRESS)
+            wait(for: [box.expectation], timeout: 40)
+            XCTAssertTrue(profharness_is_done())
+            XCTAssertEqual(box.callbacks, 1)
+
+            let taken = try XCTUnwrap(profharness_take_report())
+            let json = String(cString: taken)
+            free(taken)
+            XCTAssertEqual(json, box.json)
+            XCTAssertNil(profharness_take_report(), "taken once")
+
+            let report = try JSONDecoder().decode(HarnessReport.self, from: Data(json.utf8))
+            Self.printSummary(report)
+            try assertSane(report)
+            XCTAssertEqual(report.app.architecture, "c-abi-test")
+            XCTAssertEqual(report.app.name, "CABITests")
+            XCTAssertEqual(report.app.runtimeVersions, ["c": "11"])
+            XCTAssertEqual(report.app.engineCommit, "test")
+            XCTAssertEqual(report.run.optionsSource, "json")
+            XCTAssertGreaterThanOrEqual(report.stackQuality.markerHitRate ?? 0, Criteria.markerHitRateBudget)
+        }
+
+        func test_cABI_runtimeMarker_appDrivenLoop_pollsForTheReport() throws {
+            let request = #"{"scenario": "runtimeMarker", "duration": 3, "intervalMs": 10, "architecture": "c-abi-loop", "reportDir": "\#(root.path)"}"#
+            XCTAssertEqual(profharness_run(request, nil, nil), PROFHARNESS_RUN_STARTED)
+
+            // The "runtime": a loop on the main thread that calls the leaf marker each iteration and does work
+            // of its own between calls, returning to the run loop every 6 ms, until the harness says done; then
+            // it polls for the report, as a runtime without a callback would.
+            let received = expectation(description: "report polled")
+            var json: String?
+            var iterations = 0
+            func slice() {
+                if !profharness_is_done() {
+                    let deadline = profharness_now_ns() + 6_000_000
+                    repeat {
+                        profharness_marker_leaf(800)
+                        let ownWork = profharness_now_ns() + 200_000
+                        var accumulator = 0
+                        while profharness_now_ns() < ownWork { accumulator &+= 1 }
+                        iterations += accumulator > 0 ? 1 : 0
+                    } while profharness_now_ns() < deadline
+                } else if let taken = profharness_take_report() {
+                    json = String(cString: taken)
+                    free(taken)
+                    received.fulfill()
+                    return
+                }
+                DispatchQueue.main.async(execute: slice)
+            }
+            DispatchQueue.main.async(execute: slice)
+            wait(for: [received], timeout: 40)
+
+            let report = try JSONDecoder().decode(HarnessReport.self, from: Data(try XCTUnwrap(json).utf8))
+            Self.printSummary(report)
+            try assertSane(report)
+            XCTAssertGreaterThan(iterations, 0)
+            let quality = report.stackQuality
+            let duty = try XCTUnwrap(quality.markerDutyCycle)
+            XCTAssertEqual(duty, 0.8, accuracy: 0.15, "800 us in the leaf for every 200 us outside it")
+            XCTAssertEqual(criterion(5, report)?.status, .pass, criterion(5, report)?.detail ?? "")
+        }
+
+        func test_cABI_runAcceptedThenRefused_stillDeliversAFailingReport() throws {
+            // A run started through the Swift API holds the engine; the C ABI accepts its request, then the runner
+            // refuses it. The caller must still get a report, not a done flag with nothing to take.
+            let app = AppInfo(name: "ProfilingHarnessTests", architecture: "xctest")
+            let swiftRun = expectation(description: "Swift API run")
+            try ScenarioRunner(options: HarnessOptions(scenario: "idle", durationSeconds: 1, reportDirectory: root.path), app: app).start { _ in
+                swiftRun.fulfill()
+            }
+
+            let box = CallbackBox(expectation(description: "C callback"))
+            let callback: profharness_report_cb = { json, context in
+                guard let json, let context else { return }
+                let box = Unmanaged<CallbackBox>.fromOpaque(context).takeUnretainedValue()
+                box.json = String(cString: json)
+                box.callbacks += 1
+                box.expectation.fulfill()
+            }
+            let request = #"{"scenario": "idle", "duration": 1, "reportDir": "\#(root.path)"}"#
+            XCTAssertEqual(profharness_run(request, callback, Unmanaged.passUnretained(box).toOpaque()), PROFHARNESS_RUN_STARTED)
+            wait(for: [box.expectation], timeout: 10)
+            XCTAssertTrue(profharness_is_done())
+            let taken = try XCTUnwrap(profharness_take_report())
+            let json = String(cString: taken)
+            free(taken)
+            XCTAssertEqual(json, box.json)
+            let report = try JSONDecoder().decode(HarnessReport.self, from: Data(json.utf8))
+            XCTAssertEqual(report.outcome, .harnessError)
+            assertFailed(report, error: "the run was accepted but could not start")
+            wait(for: [swiftRun], timeout: 30)
+        }
+
+        func test_cABI_rejectsBadRequests() throws {
+            XCTAssertEqual(profharness_run(nil, nil, nil), PROFHARNESS_RUN_INVALID_JSON)
+            XCTAssertEqual(profharness_run("{", nil, nil), PROFHARNESS_RUN_INVALID_JSON)
+            XCTAssertEqual(profharness_run(#"{"scenario": "idle", "intervalMs": 1}"#, nil, nil), PROFHARNESS_RUN_INVALID_JSON)
+            XCTAssertEqual(profharness_run(#"{"scenario": "nope"}"#, nil, nil), PROFHARNESS_RUN_UNKNOWN_SCENARIO)
+            XCTAssertEqual(profharness_run(#"{"duration": 1}"#, nil, nil), PROFHARNESS_RUN_UNKNOWN_SCENARIO)
+        }
+
+        func test_cABI_scenariosJSON_listsTheBuiltIns() throws {
+            let text = String(cString: profharness_scenarios_json())
+            let entries = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [[String: Any]])
+            XCTAssertEqual(entries.compactMap { $0["name"] as? String }, BuiltInScenarios.all.map(\.name))
+            XCTAssertEqual(entries.first { $0["name"] as? String == "runtimeMarker" }?["appDriven"] as? Bool, true)
+            XCTAssertEqual(profharness_scenarios_json(), profharness_scenarios_json(), "the same harness-owned string")
+        }
+    }
+#endif
