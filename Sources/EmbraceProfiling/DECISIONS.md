@@ -97,7 +97,12 @@ mid-prologue) is not worth ending the session.
 **Alternatives.** A status enum (`EMB_STACK_OK`, `..._THREAD_STATE`, ...) with failure counters, or
 splitting the Mach calls into Swift so the `kern_return_t` is visible, were proposed and declined.
 
-**Status.** In effect. Source:
+**Status.** In effect, extended. The walk still returns `bool` and the sampler still neither logs nor
+faults on it, but an optional `emb_stack_walk_info_t` out-parameter now says why every walk stopped
+(`emb_stack_walk_end_t`: NULL frame pointer, NULL return address, non-increasing frame pointer, out of
+bounds, misaligned, buffer full, `thread_get_state` failed, bad arguments) and how many Swift async
+frames it followed. The sampler counts them (SA-16), which is the failure counter declined above, kept
+outside the suspended window. Source:
 [#538 r3158895921](https://github.com/embrace-io/embrace-apple-sdk/pull/538#discussion_r3158895921),
 [#538 r3162364507](https://github.com/embrace-io/embrace-apple-sdk/pull/538#discussion_r3162364507),
 [#579 r3179060703](https://github.com/embrace-io/embrace-apple-sdk/pull/579#discussion_r3179060703).
@@ -589,6 +594,33 @@ costs nothing.
 **Status.** In effect. Approximate: read before the sampler's own suspend, so a suspension that starts
 in between is missed. Source: commit "Walk through Swift async frames and flag externally suspended
 samples".
+
+### SA-16. The sampler counts its own cost, and names its worker
+
+**Decision.** The worker keeps counters that `emb_sampler_get_stats` (C) and `ProfilingEngine.statistics`
+(Swift) report: attempts, written and dropped samples, truncated walks, why each walk stopped,
+suspension time (total, max and a 16-bucket log2 histogram in microseconds), interval overruns,
+externally suspended samples and Swift async frames walked. They reset whenever a start launches a
+worker and keep their values after a stop or fault. The worker names itself `com.embrace.profiling.sampler`
+before anything else.
+
+**Why.** The engine recorded nothing about its own cost, and the stress suites, device runs and later
+field telemetry all need it: suspension time is what the main thread pays, and the histogram is how a
+slow walker (the fallback, if ever wired) would show. The externally suspended count is the input to
+detecting another profiler in the same app. The name lets crash reports, Instruments and a watchdog
+identify the worker.
+
+**How.** The worker is the only writer, so each counter is an `_Atomic uint64_t` updated with a relaxed
+load and store, no read-modify-write; readers use relaxed loads and get fields that may be a sample
+apart, which is fine for counters and documented. Suspension is timed with `mach_absolute_time` (a
+commpage read, safe in the suspended window) just before `thread_suspend` and just after
+`thread_resume`, converted with the timebase `start` caches. Every counter update happens outside
+the suspended window: the attempt count just before the pre-suspend `thread_info`, the rest after
+`thread_resume`. The reset runs in `start` after the worker is created suspended and before it is
+resumed, so no worker writes concurrently. The cost is two clock reads and about a dozen relaxed stores
+per sample.
+
+**Status.** In effect. The cost is not yet measured (section 8).
 
 ## 4. Swift engine
 
@@ -1328,6 +1360,9 @@ Agreed but not done:
   [#579 r3189094123](https://github.com/embrace-io/embrace-apple-sdk/pull/579#discussion_r3189094123),
   [#538 r3158740021](https://github.com/embrace-io/embrace-apple-sdk/pull/538#discussion_r3158740021),
   [#538 r3162012424](https://github.com/embrace-io/embrace-apple-sdk/pull/538#discussion_r3162012424).
+- **Measure the statistics' cost.** The sampler's counters (SA-16) add two clock reads and about a
+  dozen relaxed stores per sample. Run the existing benchmarks before and after to confirm that is lost
+  in the noise against the walk.
 - **Sleep-free tests.** Resolved in the December 2026 review: the profiling tests poll for a condition,
   and the fixed waits left (pause "no growth" windows, the reset's settle) carry a `// timed-wait:`
   marker. See TS-2.

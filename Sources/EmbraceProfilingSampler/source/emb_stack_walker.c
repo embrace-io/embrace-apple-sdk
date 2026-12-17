@@ -30,8 +30,14 @@ bool emb_stack_walk(thread_t thread,
                     uintptr_t *frames_out,
                     size_t max_frames,
                     size_t *count_out,
-                    bool *is_truncated)
+                    bool *is_truncated,
+                    emb_stack_walk_info_t *info_out)
 {
+    emb_stack_walk_info_t unused_info;
+    emb_stack_walk_info_t *info = info_out != NULL ? info_out : &unused_info;
+    info->end_reason = EMB_WALK_END_INVALID_ARGS;
+    info->async_frames = 0;
+
     if (frames_out == NULL || count_out == NULL || max_frames == 0
         || stack_bottom == NULL || stack_top == NULL
         || stack_bottom >= stack_top) {
@@ -49,6 +55,7 @@ bool emb_stack_walk(thread_t thread,
                                         (thread_state_t)&state,
                                         &state_count);
     if (kr != KERN_SUCCESS) {
+        info->end_reason = EMB_WALK_END_GET_STATE_FAILED;
         return false;
     }
 
@@ -70,39 +77,68 @@ bool emb_stack_walk(thread_t thread,
     const size_t record_bytes = sizeof(void *) * 2;
     const uintptr_t swift_async_frame_tag = (uintptr_t)1 << 60;  // same bit on arm64 and x86_64
     const uintptr_t fp_align_mask = record_bytes - 1;
-    while (fp >= stack_bottom
-           && (uintptr_t)fp <= (uintptr_t)stack_top - record_bytes
-           && ((uintptr_t)fp & fp_align_mask) == 0) {
+    emb_stack_walk_end_t end_reason;
+    for (;;) {
+        if (fp == NULL) {
+            end_reason = EMB_WALK_END_NULL_FP;
+            break;
+        }
+        if (fp < stack_bottom || (uintptr_t)fp > (uintptr_t)stack_top - record_bytes) {
+            end_reason = EMB_WALK_END_OUT_OF_BOUNDS;
+            break;
+        }
+        if (((uintptr_t)fp & fp_align_mask) != 0) {
+            end_reason = EMB_WALK_END_MISALIGNED;
+            break;
+        }
+
         void **record = (void **)fp;
         void *ret_addr = ptrauth_strip(record[1], ptrauth_key_return_address);
 
         // Buffer full: if the chain still holds a real frame, we are truncating.
         if (count == max_frames) {
-            if (ret_addr != NULL && is_truncated != NULL) {
-                *is_truncated = true;
+            if (ret_addr != NULL) {
+                if (is_truncated != NULL) {
+                    *is_truncated = true;
+                }
+                end_reason = EMB_WALK_END_MAX_FRAMES;
+            } else {
+                end_reason = EMB_WALK_END_NULL_RETURN;
             }
             break;
         }
 
-        // A Swift async function saves its caller's frame pointer with bit 60 set (an "extended
-        // frame"; its async context sits in the slot just below the record). The caller's frame
-        // pointer is the value with the tag cleared, which is how libunwind and lldb read it.
-        // Without this the bounds check below would end the walk at the first async frame. The walk
-        // continues through the machine stack (executor, run loop, main); the logical chain of
-        // awaiting callers lives in heap-allocated async contexts and is not followed.
-        void *next_fp = (void *)((uintptr_t)record[0] & ~swift_async_frame_tag);
         if (ret_addr == NULL) {
+            end_reason = EMB_WALK_END_NULL_RETURN;
             break;
         }
 
         frames_out[count++] = (uintptr_t)ret_addr;
 
-        if (next_fp == NULL || (uintptr_t)next_fp <= (uintptr_t)fp) {
+        // A Swift async function saves its caller's frame pointer with bit 60 set (an "extended
+        // frame"; its async context sits in the slot just below the record). The caller's frame
+        // pointer is the value with the tag cleared, which is how libunwind and lldb read it.
+        // Without this the bounds check above would end the walk at the first async frame. The walk
+        // continues through the machine stack (executor, run loop, main); the logical chain of
+        // awaiting callers lives in heap-allocated async contexts and is not followed.
+        const uintptr_t saved_fp = (uintptr_t)record[0];
+        if ((saved_fp & swift_async_frame_tag) != 0) {
+            info->async_frames++;
+        }
+        void *next_fp = (void *)(saved_fp & ~swift_async_frame_tag);
+
+        if (next_fp == NULL) {
+            end_reason = EMB_WALK_END_NULL_FP;
+            break;
+        }
+        if ((uintptr_t)next_fp <= (uintptr_t)fp) {
+            end_reason = EMB_WALK_END_NON_INCREASING_FP;
             break;
         }
         fp = next_fp;
     }
 
+    info->end_reason = end_reason;
     *count_out = count;
     return true;
 }

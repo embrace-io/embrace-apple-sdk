@@ -94,17 +94,23 @@
             // Provide dummy stack bounds. The call should fail on thread_get_state.
             let dummy = UnsafeRawPointer(bitPattern: 1)!
             let dummyTop = UnsafeRawPointer(bitPattern: UInt.max)!
-            let result = stackWalk(0, dummy, dummyTop, &frames, maxFrames, &count)
+            var info = emb_stack_walk_info_t(end_reason: EMB_WALK_END_NULL_FP, async_frames: 7)
+            let result = stackWalk(0, dummy, dummyTop, &frames, maxFrames, &count, nil, &info)
             XCTAssertFalse(result, "Should fail with invalid thread")
             XCTAssertEqual(count, 0)
+            XCTAssertEqual(info.end_reason, EMB_WALK_END_GET_STATE_FAILED)
+            XCTAssertEqual(info.async_frames, 0, "info is written on failure too")
         }
 
         func test_stackWalk_failsWithNullOutputs() {
             var count = 0
             let dummy = UnsafeRawPointer(bitPattern: 1)!
             let dummyTop = UnsafeRawPointer(bitPattern: UInt.max)!
-            let result = stackWalk(mach_thread_self(), dummy, dummyTop, nil, 64, &count)
+            var info = emb_stack_walk_info_t(end_reason: EMB_WALK_END_NULL_FP, async_frames: 7)
+            let result = stackWalk(mach_thread_self(), dummy, dummyTop, nil, 64, &count, nil, &info)
             XCTAssertFalse(result, "Should fail with null frames_out")
+            XCTAssertEqual(info.end_reason, EMB_WALK_END_INVALID_ARGS)
+            XCTAssertEqual(info.async_frames, 0)
         }
 
         func test_stackWalk_failsWithZeroMaxFrames() {
@@ -410,21 +416,23 @@
             }
 
             /// Walks `port`'s thread with its frame pointer at `base + fpOffset` and the stack bounds
-            /// `base ..< base + topOffset`. Returns the frames after the PC, and the truncation flag.
+            /// `base ..< base + topOffset`. Returns the frames after the PC, the truncation flag, and the
+            /// walk's info (why it stopped, async frames followed).
             private func walkCrafted(
                 _ port: thread_t, base: UnsafeMutableRawPointer, fpOffset: Int, topOffset: Int, maxFrames: Int
-            ) throws -> (restored: Bool, frames: [UInt], truncated: Bool) {
+            ) throws -> (restored: Bool, frames: [UInt], truncated: Bool, info: emb_stack_walk_info_t) {
                 var frames = [UInt](repeating: 0, count: maxFrames)
                 var count = 0
                 var truncated = false
+                var info = emb_stack_walk_info_t()
                 var walked = false
                 let restored = try withFramePointer(base + fpOffset, on: port) {
                     walked = stackWalk(port, UnsafeRawPointer(base), UnsafeRawPointer(base + topOffset),
-                                       &frames, maxFrames, &count, &truncated)
+                                       &frames, maxFrames, &count, &truncated, &info)
                 }
                 XCTAssertTrue(walked)
                 XCTAssertGreaterThan(count, 0, "frame 0 is the PC")
-                return (restored, Array(frames.prefix(count).dropFirst()), truncated)
+                return (restored, Array(frames.prefix(count).dropFirst()), truncated, info)
             }
 
             /// A chain that points back to an earlier record stops at the first backwards link instead of
@@ -441,6 +449,7 @@
                 restored = walk.restored
                 XCTAssertEqual(walk.frames, [0xA0, 0xB0])
                 XCTAssertFalse(walk.truncated)
+                XCTAssertEqual(walk.info.end_reason, EMB_WALK_END_NON_INCREASING_FP)
             }
 
             /// The walker reads both words of a record, so the whole record must lie below stack_top. A
@@ -457,10 +466,12 @@
                 restored = inside.restored
                 guard restored else { return }
                 XCTAssertEqual(inside.frames, [0xC0], "a record ending exactly at stack_top is read")
+                XCTAssertEqual(inside.info.end_reason, EMB_WALK_END_NULL_FP)
 
                 let crossing = try walkCrafted(port, base: base, fpOffset: 32, topOffset: 40, maxFrames: 16)
                 restored = crossing.restored
                 XCTAssertEqual(crossing.frames, [], "a record whose return address is past stack_top is not read")
+                XCTAssertEqual(crossing.info.end_reason, EMB_WALK_END_OUT_OF_BOUNDS)
             }
 
             /// A Swift async function saves its caller's frame pointer with bit 60 set. The walker clears
@@ -482,11 +493,15 @@
                 restored = tagged.restored
                 guard restored else { return }
                 XCTAssertEqual(tagged.frames, [0xA0, 0xB0, 0xC0], "the async tag is cleared and the walk goes on")
+                XCTAssertEqual(tagged.info.async_frames, 1, "one record saved a tagged frame pointer")
+                XCTAssertEqual(tagged.info.end_reason, EMB_WALK_END_NULL_FP)
 
                 base.storeBytes(of: next | (UInt(1) << 59), toByteOffset: 0, as: UInt.self)
                 let other = try walkCrafted(port, base: base, fpOffset: 0, topOffset: 256, maxFrames: 16)
                 restored = other.restored
                 XCTAssertEqual(other.frames, [0xA0], "only bit 60 is a tag; another high bit is out of bounds")
+                XCTAssertEqual(other.info.async_frames, 0)
+                XCTAssertEqual(other.info.end_reason, EMB_WALK_END_OUT_OF_BOUNDS)
             }
 
             /// is_truncated says the buffer filled while the chain still had a frame; a chain that ends
@@ -508,12 +523,45 @@
                 guard restored else { return }
                 XCTAssertEqual(short.frames, [0x10, 0x20])
                 XCTAssertTrue(short.truncated)
+                XCTAssertEqual(short.info.end_reason, EMB_WALK_END_MAX_FRAMES)
 
                 // PC plus all four return addresses fill 5 slots exactly, and the chain ends there.
                 let exact = try walkCrafted(port, base: base, fpOffset: 0, topOffset: 256, maxFrames: 5)
                 restored = exact.restored
                 XCTAssertEqual(exact.frames, [0x10, 0x20, 0x30, 0x40])
                 XCTAssertFalse(exact.truncated)
+                XCTAssertEqual(exact.info.end_reason, EMB_WALK_END_NULL_FP, "the chain ended, it was not cut off")
+            }
+
+            /// The end reasons the other crafted tests do not reach: a NULL return address (also when the
+            /// buffer is full, which is not a truncation), and a misaligned saved frame pointer.
+            func test_stackWalk_reportsNullReturnAndMisalignedEnds() throws {
+                let thread = try XCTUnwrap(emb_test_thread_create(5))
+                var restored = true
+                defer { if restored { emb_test_thread_destroy(thread) } }
+                let port = emb_test_thread_get_port(thread)
+
+                let nullReturn = craftedStack([(at: 0, next: 32, ret: 0xA0), (at: 32, next: 64, ret: 0)])
+                defer { nullReturn.deallocate() }
+                let walk = try walkCrafted(port, base: nullReturn, fpOffset: 0, topOffset: 256, maxFrames: 16)
+                restored = walk.restored
+                guard restored else { return }
+                XCTAssertEqual(walk.frames, [0xA0])
+                XCTAssertEqual(walk.info.end_reason, EMB_WALK_END_NULL_RETURN)
+
+                // PC plus 0xA0 fill both slots; the next record's NULL return address means nothing was cut.
+                let full = try walkCrafted(port, base: nullReturn, fpOffset: 0, topOffset: 256, maxFrames: 2)
+                restored = full.restored
+                guard restored else { return }
+                XCTAssertFalse(full.truncated)
+                XCTAssertEqual(full.info.end_reason, EMB_WALK_END_NULL_RETURN)
+
+                let misaligned = craftedStack([(at: 0, next: 40, ret: 0xA0)])
+                defer { misaligned.deallocate() }
+                let skewed = try walkCrafted(port, base: misaligned, fpOffset: 0, topOffset: 256, maxFrames: 16)
+                restored = skewed.restored
+                XCTAssertEqual(skewed.frames, [0xA0])
+                XCTAssertEqual(skewed.info.end_reason, EMB_WALK_END_MISALIGNED)
             }
         #endif
 
