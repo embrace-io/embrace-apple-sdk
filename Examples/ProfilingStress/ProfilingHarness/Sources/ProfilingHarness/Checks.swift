@@ -209,6 +209,41 @@
         }
     }
 
+    /// Times the runner's incremental retrieves (``RetrievalReport``).
+    public struct RetrievalTally: Sendable {
+        public private(set) var retrieves = 0
+        public private(set) var skipped = 0
+        public private(set) var samples = 0
+        public private(set) var maxSamples = 0
+        public private(set) var engineTotalNs: UInt64 = 0
+        public private(set) var engineMaxNs: UInt64 = 0
+        public private(set) var harnessTotalNs: UInt64 = 0
+        public private(set) var harnessMaxNs: UInt64 = 0
+
+        public init() {}
+
+        /// One retrieve that returned `samples` samples: `engineNs` in `retrieveSamples`, `harnessNs` in the harness's
+        /// checks of them.
+        public mutating func add(samples count: Int, engineNs: UInt64, harnessNs: UInt64) {
+            retrieves += 1
+            samples += count
+            maxSamples = max(maxSamples, count)
+            engineTotalNs &+= engineNs
+            engineMaxNs = max(engineMaxNs, engineNs)
+            harnessTotalNs &+= harnessNs
+            harnessMaxNs = max(harnessMaxNs, harnessNs)
+        }
+
+        /// A retrieve that returned busy or notStarted.
+        public mutating func skip() { skipped += 1 }
+
+        public var report: RetrievalReport {
+            RetrievalReport(
+                retrieves: retrieves, skipped: skipped, samples: samples, maxSamples: maxSamples, engineTotalMs: Double(engineTotalNs) / 1e6,
+                engineMaxMs: Double(engineMaxNs) / 1e6, harnessTotalMs: Double(harnessTotalNs) / 1e6, harnessMaxMs: Double(harnessMaxNs) / 1e6)
+        }
+    }
+
     // MARK: - Stack quality
 
     /// The image and symbol an address falls in.

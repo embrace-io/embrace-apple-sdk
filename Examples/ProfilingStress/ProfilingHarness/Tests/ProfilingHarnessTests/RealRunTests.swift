@@ -26,7 +26,8 @@
         }
 
         private func run(
-            _ scenario: String, seconds: Double = 3, storage: StorageKind = .memory, scenarios: [Scenario] = [], hooks: RunnerHooks = RunnerHooks()
+            _ scenario: String, seconds: Double = 3, storage: StorageKind = .memory, scenarios: [Scenario] = [], hooks: RunnerHooks = RunnerHooks(),
+            slack: TimeInterval = 30
         ) throws -> RunOutcome {
             let options = HarnessOptions(
                 scenario: scenario, durationSeconds: seconds, samplingIntervalMs: 10, storage: storage, reportDirectory: root.path, seed: 1)
@@ -39,7 +40,7 @@
                 outcome = result
                 finished.fulfill()
             }
-            wait(for: [finished], timeout: seconds + 30)
+            wait(for: [finished], timeout: seconds + slack)
             let result = try XCTUnwrap(outcome)
             Self.printSummary(result.report)
             return result
@@ -77,6 +78,11 @@
             XCTAssertLessThan(report.watchdog.maxReplyLatencyMs, 250, file: file, line: line)
             XCTAssertGreaterThan(report.footprint.peakBytes, 0, file: file, line: line)
             XCTAssertEqual(report.stackQuality.samplesAnalyzed, Int(statistics.samplesWritten), file: file, line: line)
+            let retrieval = try XCTUnwrap(report.retrieval, file: file, line: line)
+            XCTAssertGreaterThan(retrieval.retrieves, 0, file: file, line: line)
+            XCTAssertEqual(UInt64(retrieval.samples), statistics.samplesWritten, file: file, line: line)
+            XCTAssertLessThanOrEqual(retrieval.engineMaxMs, retrieval.engineTotalMs, file: file, line: line)
+            XCTAssertLessThanOrEqual(retrieval.harnessMaxMs, retrieval.harnessTotalMs, file: file, line: line)
             let expected = try XCTUnwrap(report.invariants.expectedSampleCount, file: file, line: line)
             XCTAssertEqual(expected.actual, Int(statistics.samplesWritten), file: file, line: line)
             XCTAssertEqual(expected.minimum, Int((expected.nominal * 0.5).rounded(.down)), "the 50% floor", file: file, line: line)
@@ -555,6 +561,80 @@
             XCTAssertEqual(report.outcome, .harnessError)
             assertFailed(report, error: "the run was accepted but could not start")
             wait(for: [swiftRun], timeout: 30)
+        }
+
+        // MARK: Long runs (opt-in)
+
+        /// Whether the long runs are on: `PROFHARNESS_LONG_RUN=1` in the environment (`swift test`), or a build with
+        /// `-DPROFHARNESS_LONG_RUN` (`xcodebuild test` on a simulator, whose test runner gets no environment from the
+        /// command line: pass `OTHER_SWIFT_FLAGS='$(inherited) -DPROFHARNESS_LONG_RUN'`).
+        static var longRunsEnabled: Bool {
+            #if PROFHARNESS_LONG_RUN
+                return true
+            #else
+                return ProcessInfo.processInfo.environment["PROFHARNESS_LONG_RUN"] == "1"
+            #endif
+        }
+
+        /// 1,000 s, about 100,000 samples at 10 ms, unless `PROFHARNESS_LONG_RUN_SECONDS` says otherwise.
+        static var longRunSeconds: Double {
+            ProcessInfo.processInfo.environment["PROFHARNESS_LONG_RUN_SECONDS"].flatMap(Double.init) ?? 1000
+        }
+
+        func test_longRun_idle() throws {
+            try longRun("idle")
+        }
+
+        func test_longRun_marker() throws {
+            let report = try longRun("marker")
+            XCTAssertEqual(criterion(5, report)?.status, .pass, criterion(5, report)?.detail ?? "")
+        }
+
+        /// A run as long as a long device run, at 10 ms: what must hold at that scale (no cap reached, no sample skipped
+        /// or retrieved twice, a bounded footprint and report), and one line with the numbers to compare.
+        @discardableResult
+        private func longRun(_ scenario: String) throws -> HarnessReport {
+            try XCTSkipUnless(Self.longRunsEnabled, "long runs run only with PROFHARNESS_LONG_RUN=1 or a build with -DPROFHARNESS_LONG_RUN")
+            let seconds = Self.longRunSeconds
+            let outcome = try run(scenario, seconds: seconds, slack: 120)
+            let report = outcome.report
+            let statistics = try XCTUnwrap(report.statistics)
+            let retrieval = try XCTUnwrap(report.retrieval)
+            let expected = try XCTUnwrap(report.invariants.expectedSampleCount)
+            let footprint = report.footprint
+            let reportBytes = outcome.json.utf8.count
+            let tailSeconds = report.run.durationSeconds - report.run.requestedDurationSeconds
+            print(
+                String(
+                    format:
+                        "PROFHARNESS_LONG_RUN %@ seconds=%.0f samples=%llu expected=%d...%d nominal=%.0f overruns=%llu p99.9<=%.1fus max=%.1fus "
+                        + "footprintMB start=%.1f peak=%.1f end=%.1f retrieves=%d skipped=%d maxSamples=%d engineMs total=%.1f max=%.2f "
+                        + "harnessMs total=%.1f max=%.2f reportBytes=%d subWindows=%d stalls=%d eventsDropped=%d maxReply=%.1fms tail=%.2fs",
+                    scenario, seconds, statistics.samplesWritten, expected.minimum, expected.maximum, expected.nominal, statistics.intervalOverruns,
+                    Double(statistics.suspension.p999Nanoseconds ?? 0) / 1000, Double(statistics.suspension.maxNanoseconds) / 1000,
+                    Double(footprint.startBytes) / 1_048_576, Double(footprint.peakBytes) / 1_048_576, Double(footprint.endBytes) / 1_048_576,
+                    retrieval.retrieves, retrieval.skipped, retrieval.maxSamples, retrieval.engineTotalMs, retrieval.engineMaxMs,
+                    retrieval.harnessTotalMs, retrieval.harnessMaxMs, reportBytes, statistics.externallySuspendedSubWindows.count,
+                    report.watchdog.stallCount, report.watchdog.eventsDropped, report.watchdog.maxReplyLatencyMs, tailSeconds))
+
+            try assertSane(report)
+            XCTAssertEqual(report.failureReasons, [])
+            // Every sample was retrieved exactly once (assertSane: no incrementalSkip or incrementalOverlap), once a
+            // second.
+            XCTAssertEqual(report.invariants.samplesChecked, Int(statistics.samplesWritten))
+            XCTAssertGreaterThanOrEqual(retrieval.retrieves, Int(seconds * 0.9))
+            XCTAssertEqual(report.watchdog.eventsDropped, 0, "the watchdog's event cap (\(Watchdog.eventCapacity))")
+            XCTAssertLessThan(report.invariants.violations.count, InvariantLog.limit)
+            XCTAssertEqual(
+                Double(statistics.externallySuspendedSubWindows.count), (report.run.samplingDurationSeconds ?? 0) / SubWindowAccumulator.defaultSeconds,
+                accuracy: 1.5, "one sub-window per 3 s")
+            // Nothing the runner keeps grows with the run: the footprint stays within 64 MiB of the start, and the
+            // report (one sub-window per 3 s) under 1 MiB.
+            XCTAssertLessThan(footprint.peakBytes, footprint.startBytes + 64 * 1_048_576)
+            XCTAssertLessThan(reportBytes, 1_048_576)
+            // The report follows the duration by the teardown's seconds, not by an amount that grows with the run.
+            XCTAssertLessThan(tailSeconds, 30)
+            return report
         }
 
         func test_cABI_rejectsBadRequests() throws {

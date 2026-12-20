@@ -236,5 +236,24 @@
             XCTAssertNil(report[2].share)
             XCTAssertEqual(report[3].startSeconds, 9)
         }
+
+        // MARK: Retrieval timing
+
+        func test_retrievalTally_sumsAndKeepsTheWorst() {
+            var tally = RetrievalTally()
+            tally.add(samples: 100, engineNs: 400_000, harnessNs: 1_200_000)
+            tally.skip()
+            tally.add(samples: 0, engineNs: 50_000, harnessNs: 10_000)
+            tally.add(samples: 180, engineNs: 900_000, harnessNs: 2_000_000)
+            let report = tally.report
+            XCTAssertEqual(report.retrieves, 3)
+            XCTAssertEqual(report.skipped, 1)
+            XCTAssertEqual(report.samples, 280)
+            XCTAssertEqual(report.maxSamples, 180)
+            XCTAssertEqual(report.engineTotalMs, 1.35, accuracy: 1e-9)
+            XCTAssertEqual(report.engineMaxMs, 0.9, accuracy: 1e-9)
+            XCTAssertEqual(report.harnessTotalMs, 3.21, accuracy: 1e-9)
+            XCTAssertEqual(report.harnessMaxMs, 2.0, accuracy: 1e-9)
+        }
     }
 #endif
