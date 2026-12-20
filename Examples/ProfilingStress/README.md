@@ -202,7 +202,12 @@ How the harness judges them, where it differs from a plain reading of the plan:
   measures the host, not the engine on a device.
 - **Reaching main**: the walk's deepest frame is `main` or in dyld, or resolves to no image with such a
   frame just above it. On the iOS 27 simulator a complete walk ends in a dyld frame (`dladdr` names it
-  `dyld-internal`) and then one address `dladdr` can't place.
+  `dyld-internal`) and then one address `dladdr` can't place. On CI's iOS 26.2 simulator every walk ends
+  in two addresses `dladdr` can't place, at a null return address, so the share there reads 0%. On iOS 27
+  that dyld frame is in the image `dladdr` calls `dyld`, the host's, so the likely cause is that iOS 26.2's
+  `dladdr` doesn't place the host's dyld at all. The report keeps only the two deepest frames, though, and no
+  iOS 26 runtime was at hand to see the frame above them, so the rule doesn't count those walks, and the
+  share on an iOS 26 simulator says nothing about the walker.
 - **marker and runtimeMarker** pass when the hit rate is at least 95% of the duty cycle, less three standard errors
   of the sampled share. Below 30 expected hits (duty cycle × samples) that allowance swallows the whole
   threshold, so the run fails as too little marker time to judge. `marker` is judged this way too, not
