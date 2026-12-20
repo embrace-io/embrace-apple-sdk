@@ -745,7 +745,10 @@ A short list. [DECISIONS.md](DECISIONS.md) has the reasoning, the alternatives a
   `emb_sampler_set_main_thread_for_testing` (in `emb_sampler.c`), accessors into the opaque ring buffer
   (`emb_ring_buffer_data_for_testing`, `emb_ring_buffer_next_seq_for_testing`,
   `emb_ring_buffer_set_write_pos_for_testing`, in `emb_ring_buffer.c`) and `emb_profile_store_reset`
-  (in `emb_profile_store.c`). It also provides a helper thread the walker tests sample in place of the real main
+  (in `emb_profile_store.c`). On the README Q3 experiment branch it also declares
+  `emb_sampler_set_worker_policy_for_testing` and its two readers, which choose the worker's scheduling before a
+  start (`USER_INITIATED`, the default; `USER_INTERACTIVE`; or a time-constraint policy) and report what the worker
+  applied; the stress harness declares them too, in `ProfilingHarnessC`. It also provides a helper thread the walker tests sample in place of the real main
   thread. The `NoFP` variant builds the helper with `-fomit-frame-pointer`, which is effective on
   x86_64 and suppressed by the ABI on arm64; it is for comparing frame-pointer and fallback walks.
   `ProfilingEngine+Testing.swift` adds hermetic helpers (`allocateBufferForTesting`,

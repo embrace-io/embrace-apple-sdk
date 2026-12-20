@@ -71,6 +71,7 @@ Every app does the same, so one driver can run all of them.
    | `-ProfCrashKind sigkill\|abort` | `PROF_CRASH_KIND` | `ProfCrashKind` | `crashKind` | How crashMidSession dies. |
    | `-ProfSeed <n>` | `PROF_SEED` | `ProfSeed` | `seed` | Repeats a run's random choices; the report records the seed. |
    | `-ProfReportDir <path>` | `PROF_REPORT_DIR` | `ProfReportDir` | `reportDir` | Overrides the writable root (tests, macOS tools, run.sh). A relative path is under the default root. |
+   | `-ProfWorkerPolicy initiated\|interactive\|realtime` | `PROF_WORKER_POLICY` | `ProfWorkerPolicy` | `workerPolicy` | How the engine's worker is scheduled, through its test-only switch (README Q3 experiment); default `initiated`. Also a `-ProfConfig` key, which this overrides. The report records what was asked for and what the worker applied. |
 
    A `-Prof` argument with no value, an unknown `-Prof` argument, an unknown `-ProfConfig` field and a
    value of the wrong type are errors, never ignored.
@@ -315,7 +316,10 @@ This builds and runs `profharness-summarize`, which reads every report, `run.jso
 the directory, counts each run once, and prints a Markdown table: one row per architecture and device, one
 column per scenario, each cell `pass`, `FAIL` (or another result), or `2/3 pass` for repeated runs. A details
 table follows with the sample count, the suspension p99 and max, the suspension p99.9, the marker hit rate against
-its duty cycle, the share of walks reaching `main`, F1 stalls and the failure reasons. `--json` prints the same as JSON. A run
+its duty cycle, the share of walks reaching `main`, F1 stalls and the failure reasons. `--json` prints the same as JSON.
+A run that asked for a worker policy other than `initiated` (`--worker-policy`), or didn't get the one it asked for,
+carries it in its architecture (`native-swiftui-sample (worker realtime)`, `... (worker realtime, applied initiated)`),
+so runs under different policies get cells of their own. A run
 is counted once: every report under a run's directory is that run's, and when the report its `run.json` names
 doesn't decode, the newest decodable report of its scenario there stands in for it.
 

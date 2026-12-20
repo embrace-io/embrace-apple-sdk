@@ -12,6 +12,7 @@
 #include <mach/mach_types.h>
 #include <pthread.h>
 #include <stdbool.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -47,6 +48,30 @@ void emb_sampler_set_start_hook_for_testing(void (*hook)(void));
 /// hook that blocks holds the session in STARTING. NULL (the default) calls nothing. A blocked worker
 /// must be released before the test ends, or every later stop waits on it.
 void emb_sampler_set_worker_starting_hook_for_testing(void (*hook)(void));
+
+// TEST-ONLY worker scheduling, an experiment for README Q3 (the worker's priority). The values match
+// emb_profiling_internal.h's.
+#define EMB_SAMPLER_WORKER_POLICY_NONE (-1)      // No worker has applied a policy yet.
+#define EMB_SAMPLER_WORKER_POLICY_INITIATED 0    // QOS_CLASS_USER_INITIATED: the default, and the fallback.
+#define EMB_SAMPLER_WORKER_POLICY_INTERACTIVE 1  // QOS_CLASS_USER_INTERACTIVE.
+#define EMB_SAMPLER_WORKER_POLICY_REALTIME 2     // THREAD_TIME_CONSTRAINT_POLICY on the worker's Mach thread.
+
+/// TEST-ONLY: how the worker of the next start is scheduled (a session already running keeps its own).
+/// False for a value that is not a policy. emb_sampler_reset_for_testing sets it back to INITIATED.
+bool emb_sampler_set_worker_policy_for_testing(int32_t policy);
+
+/// TEST-ONLY: the current or most recent session's worker scheduling. `requested` is what the session asked
+/// for (NONE before any start); `applied` what its worker applied (the request, or INITIATED when the request
+/// failed; NONE until the worker has applied one); `realtime_kr` thread_policy_set's kern_return_t for a
+/// realtime request; `realtime_at_exit` 1 when an applied realtime policy was still in force as the worker
+/// exited, 0 when the kernel had taken it away, -1 when not known. Any pointer may be NULL.
+void emb_sampler_get_worker_policy_for_testing(int32_t *requested, int32_t *applied, int32_t *realtime_kr,
+                                               int32_t *realtime_at_exit);
+
+/// TEST-ONLY: the realtime policy's period, computation and constraint (ns) the current or most recent
+/// session's worker asked for; zeros unless it asked for REALTIME. Any pointer may be NULL.
+void emb_sampler_get_worker_realtime_parameters_for_testing(uint64_t *period_ns, uint64_t *computation_ns,
+                                                            uint64_t *constraint_ns);
 
 #ifdef __cplusplus
 }

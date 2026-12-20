@@ -7,7 +7,8 @@
 # cross-platform apps; and turns a directory of reports into one table.
 #
 #   run.sh <app> <scenario|all> [--sim <udid> | --device <udid>] [--repeat n] [--duration s] [--interval-ms n]
-#          [--storage memory|file] [--config <json>] [--crash-kind sigkill|abort] [--seed n] [--timeout s] [--out <dir>]
+#          [--storage memory|file] [--config <json>] [--crash-kind sigkill|abort] [--seed n]
+#          [--worker-policy initiated|interactive|realtime] [--timeout s] [--out <dir>]
 #   run.sh build-xcframework [--out <dir>] [--platforms ios,ios-simulator,tvos,tvos-simulator,macos]
 #   run.sh summarize <dir> [--json] [--known-finding <scenario>]...
 #   run.sh scenarios
@@ -67,6 +68,8 @@ Run options:
   --config <json>       -ProfConfig, any ProfilingConfiguration field
   --crash-kind <kind>   -ProfCrashKind sigkill|abort, for crashMidSession
   --seed <n>            -ProfSeed
+  --worker-policy <p>   -ProfWorkerPolicy initiated|interactive|realtime: how the engine's worker is scheduled
+                        (README Q3 experiment; the engine's default is initiated)
   --timeout <s>         stop a run after this many seconds (default: the duration plus 120, for the launch and the
                         teardown, which don't grow with the duration)
   --out <dir>           where runs go (default: Examples/ProfilingStress/out/<UTC time>); one directory per run
@@ -407,6 +410,10 @@ build_contract() { # scenario
     if [[ -n $OPT_CONFIG ]]; then CONTRACT_ARGS+=(-ProfConfig "$OPT_CONFIG"); CONTRACT_ENV+=("PROF_CONFIG=$OPT_CONFIG"); fi
     if [[ -n $OPT_CRASH_KIND ]]; then CONTRACT_ARGS+=(-ProfCrashKind "$OPT_CRASH_KIND"); CONTRACT_ENV+=("PROF_CRASH_KIND=$OPT_CRASH_KIND"); fi
     if [[ -n $OPT_SEED ]]; then CONTRACT_ARGS+=(-ProfSeed "$OPT_SEED"); CONTRACT_ENV+=("PROF_SEED=$OPT_SEED"); fi
+    if [[ -n $OPT_WORKER_POLICY ]]; then
+        CONTRACT_ARGS+=(-ProfWorkerPolicy "$OPT_WORKER_POLICY")
+        CONTRACT_ENV+=("PROF_WORKER_POLICY=$OPT_WORKER_POLICY")
+    fi
 }
 
 # Runs a command with its output in a log, stopping it after a timeout: SIGTERM, then SIGKILL if it is still there
@@ -730,6 +737,7 @@ OPT_STORAGE=""
 OPT_CONFIG=""
 OPT_CRASH_KIND=""
 OPT_SEED=""
+OPT_WORKER_POLICY=""
 OPT_TIMEOUT=""
 OPT_TIMEOUT_USED=""
 
@@ -768,6 +776,7 @@ run_app() {
             --config) check_value "$1" $# "${2:-}" any; OPT_CONFIG=$2; shift 2 ;;
             --crash-kind) check_value "$1" $# "${2:-}" "sigkill|abort"; OPT_CRASH_KIND=$2; shift 2 ;;
             --seed) check_value "$1" $# "${2:-}" uint; OPT_SEED=$(decimal "$2"); shift 2 ;;
+            --worker-policy) check_value "$1" $# "${2:-}" "initiated|interactive|realtime"; OPT_WORKER_POLICY=$2; shift 2 ;;
             --timeout) check_value "$1" $# "${2:-}" positive; OPT_TIMEOUT=$(decimal "$2"); shift 2 ;;
             --out) check_value "$1" $# "${2:-}" any; out=$2; shift 2 ;;
             -h | --help) usage; exit 0 ;;

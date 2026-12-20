@@ -27,10 +27,11 @@
 
         private func run(
             _ scenario: String, seconds: Double = 3, storage: StorageKind = .memory, scenarios: [Scenario] = [], hooks: RunnerHooks = RunnerHooks(),
-            slack: TimeInterval = 30
+            slack: TimeInterval = 30, workerPolicy: WorkerPolicy? = nil
         ) throws -> RunOutcome {
             let options = HarnessOptions(
-                scenario: scenario, durationSeconds: seconds, samplingIntervalMs: 10, storage: storage, reportDirectory: root.path, seed: 1)
+                scenario: scenario, durationSeconds: seconds, samplingIntervalMs: 10, storage: storage, reportDirectory: root.path, seed: 1,
+                workerPolicy: workerPolicy)
             let runner = ScenarioRunner(
                 options: options, app: AppInfo(name: "ProfilingHarnessTests", architecture: "xctest"), scenarios: scenarios, appGroup: nil,
                 policy: WatchdogPolicy(), symbolResolver: DladdrResolver(), hooks: hooks)
@@ -167,6 +168,7 @@
             XCTAssertEqual(report.scenarioChecks.map(\.name), ["idleMainThread"])
             XCTAssertEqual(report.failureReasons, [])
             XCTAssertTrue(report.passed)
+            XCTAssertEqual(report.run.workerPolicy, WorkerPolicyReport(requested: .initiated, applied: .initiated))
             // 3 s at 10 ms: the invariants already hold the count to 150...332.
             XCTAssertGreaterThanOrEqual(report.statistics?.samplesWritten ?? 0, 150)
             XCTAssertFalse(report.statistics?.externallySuspendedSubWindows.isEmpty ?? true)
@@ -175,6 +177,28 @@
             XCTAssertTrue(url.path.hasPrefix(root.path))
             XCTAssertTrue(url.lastPathComponent.hasSuffix("-idle.json"))
             XCTAssertEqual(try JSONDecoder().decode(HarnessReport.self, from: Data(contentsOf: url)), report)
+        }
+
+        /// README Q3 experiment: each worker policy reaches the engine before it starts, and the report says what the
+        /// worker applied. Realtime may be refused (then the worker runs USER_INITIATED and the report says why).
+        func test_workerPolicy_isAppliedAndReported() throws {
+            let interactive = try run("idle", seconds: 2, workerPolicy: .interactive).report
+            try assertSane(interactive)
+            XCTAssertEqual(interactive.run.workerPolicy, WorkerPolicyReport(requested: .interactive, applied: .interactive))
+
+            let realtime = try run("idle", seconds: 2, workerPolicy: .realtime).report
+            try assertSane(realtime)
+            let policy = try XCTUnwrap(realtime.run.workerPolicy)
+            print("PROFHARNESS_TEST_WORKER_POLICY \(policy)")
+            XCTAssertEqual(policy.requested, .realtime)
+            XCTAssertEqual(policy.applied, policy.realtimeKernReturn == 0 ? .realtime : .initiated)
+            XCTAssertEqual(policy.realtimePeriodNanoseconds, 10_000_000)
+            XCTAssertEqual(policy.realtimeComputationNanoseconds, 500_000)
+            XCTAssertEqual(policy.realtimeConstraintNanoseconds, 1_000_000)
+            if policy.applied == .realtime { XCTAssertNotNil(policy.realtimeAtExit) }
+
+            // The next run without a policy is back to the default.
+            XCTAssertEqual(try run("idle", seconds: 1).report.run.workerPolicy?.applied, .initiated)
         }
 
         func test_marker_hitRateMeetsTheBudget() throws {
@@ -635,6 +659,72 @@
             // The report follows the duration by the teardown's seconds, not by an amount that grows with the run.
             XCTAssertLessThan(tailSeconds, 30)
             return report
+        }
+
+        // MARK: README Q3 experiment (opt-in)
+
+        /// Whether the worker-policy comparison runs: `PROFHARNESS_Q3=1`, or a build with `-DPROFHARNESS_Q3`.
+        static var q3Enabled: Bool {
+            #if PROFHARNESS_Q3
+                return true
+            #else
+                return ProcessInfo.processInfo.environment["PROFHARNESS_Q3"] == "1"
+            #endif
+        }
+
+        /// One line per run for the comparison: the policy asked for and applied, the sample count against the
+        /// nominal, the suspension's mean, p99, p99.9 and max, the histogram's counts over 1 ms (buckets from
+        /// 1.024 ms) and over 16 ms (the last bucket, from 16.4 ms), interval overruns and the watchdog's worst reply.
+        static func printQ3(_ report: HarnessReport) {
+            let statistics = report.statistics
+            let suspension = statistics?.suspension
+            let histogram = suspension?.histogram ?? []
+            let over1ms = histogram.count == 16 ? histogram[11...].reduce(0, +) : 0
+            let over16ms = histogram.last ?? 0
+            let policy = report.run.workerPolicy
+            print(
+                String(
+                    format:
+                        "PROFHARNESS_Q3 %@ requested=%@ applied=%@ kr=%@ atExit=%@ samples=%llu nominal=%.0f meanUs=%.1f p99Us=%.0f p999Us=%.0f "
+                        + "maxUs=%.1f over1ms=%llu over16ms=%llu suspensions=%llu overruns=%llu maxReplyMs=%.1f stalls=%d f1=%d passed=%@",
+                    report.run.scenario, policy?.requested.rawValue ?? "-", policy?.applied?.rawValue ?? "-",
+                    policy?.realtimeKernReturn.map { "\($0)" } ?? "-", policy?.realtimeAtExit.map { "\($0)" } ?? "-",
+                    statistics?.samplesWritten ?? 0, report.invariants.expectedSampleCount?.nominal ?? 0,
+                    Double(suspension?.meanNanoseconds ?? 0) / 1000, Double(suspension?.p99Nanoseconds ?? 0) / 1000,
+                    Double(suspension?.p999Nanoseconds ?? 0) / 1000, Double(suspension?.maxNanoseconds ?? 0) / 1000, over1ms, over16ms,
+                    suspension?.count ?? 0, statistics?.intervalOverruns ?? 0, report.watchdog.maxReplyLatencyMs, report.watchdog.stallCount,
+                    report.watchdog.suspendedStallCount, report.passed ? "yes" : "no"))
+        }
+
+        /// cpuContention for 10 s at 10 ms under each worker policy, `PROFHARNESS_Q3_REPEATS` times (default 2). Only what
+        /// must hold whatever the policy is asserted; the numbers are the result.
+        func test_q3_cpuContention_underEachPolicy() throws {
+            try XCTSkipUnless(Self.q3Enabled, "the Q3 comparison runs only with PROFHARNESS_Q3=1 or a build with -DPROFHARNESS_Q3")
+            let repeats = ProcessInfo.processInfo.environment["PROFHARNESS_Q3_REPEATS"].flatMap(Int.init) ?? 2
+            for policy in WorkerPolicy.allCases {
+                for _ in 0..<repeats {
+                    let report = try run("cpuContention", seconds: 10, workerPolicy: policy).report
+                    Self.printQ3(report)
+                    XCTAssertEqual(report.outcome, .completed)
+                    XCTAssertEqual(report.errors, [])
+                    XCTAssertEqual(criterion(1, report)?.status, .pass)
+                    XCTAssertEqual(report.run.workerPolicy?.requested, policy)
+                    XCTAssertNotNil(report.run.workerPolicy?.applied)
+                }
+            }
+        }
+
+        /// idle and lockStorm under realtime, beside the default: no fault, no deadlock, every invariant.
+        func test_q3_realtime_idleAndLockStorm() throws {
+            try XCTSkipUnless(Self.q3Enabled, "the Q3 comparison runs only with PROFHARNESS_Q3=1 or a build with -DPROFHARNESS_Q3")
+            for scenario in ["idle", "lockStorm"] {
+                for policy in [WorkerPolicy.initiated, .realtime] {
+                    let report = try run(scenario, seconds: 10, workerPolicy: policy).report
+                    Self.printQ3(report)
+                    try assertSane(report)
+                    XCTAssertEqual(report.run.workerPolicy?.requested, policy)
+                }
+            }
         }
 
         func test_cABI_rejectsBadRequests() throws {

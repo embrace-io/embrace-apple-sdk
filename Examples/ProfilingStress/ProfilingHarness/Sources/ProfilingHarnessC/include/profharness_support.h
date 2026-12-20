@@ -201,6 +201,30 @@ uint32_t profharness_burners_count(const profharness_burners_t *burners);
 /// Stops and joins the threads, then frees `burners`.
 void profharness_burners_stop(profharness_burners_t *burners);
 
+// MARK: - The engine's worker scheduling (README Q3 experiment)
+
+// The engine's TEST-ONLY switch for how its worker thread is scheduled, defined in EmbraceProfilingSampler's
+// emb_sampler.c. Its prototypes are in emb_profiling_internal.h, which isn't a public header, so the harness
+// declares them here, as the engine's tests do in emb_sampler_testing.h; the values match.
+#define PROFHARNESS_WORKER_POLICY_NONE (-1)
+#define PROFHARNESS_WORKER_POLICY_INITIATED 0
+#define PROFHARNESS_WORKER_POLICY_INTERACTIVE 1
+#define PROFHARNESS_WORKER_POLICY_REALTIME 2
+
+/// How the worker of the engine's next start is scheduled. False for a value that is not a policy.
+bool emb_sampler_set_worker_policy_for_testing(int32_t policy);
+
+/// The current or most recent session's worker scheduling: what it asked for and applied (NONE until then),
+/// thread_policy_set's kern_return_t for a realtime request, and whether an applied realtime policy was still
+/// in force as the worker exited (1, 0, or -1 when not known). Any pointer may be NULL.
+void emb_sampler_get_worker_policy_for_testing(int32_t *requested, int32_t *applied, int32_t *realtime_kr,
+                                               int32_t *realtime_at_exit);
+
+/// The realtime period, computation and constraint (ns) the most recent session's worker asked for; zeros
+/// unless it asked for realtime. Any pointer may be NULL.
+void emb_sampler_get_worker_realtime_parameters_for_testing(uint64_t *period_ns, uint64_t *computation_ns,
+                                                            uint64_t *constraint_ns);
+
 #ifdef __cplusplus
 }
 #endif

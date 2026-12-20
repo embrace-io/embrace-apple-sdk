@@ -184,6 +184,39 @@
         public var seed: UInt64
         /// Where the scenario name came from: `arguments`, `environment`, `appGroup`, `json` or `api`.
         public var optionsSource: String
+        /// The engine worker's scheduling (README Q3 experiment). Absent in reports from before the option.
+        public var workerPolicy: WorkerPolicyReport?
+    }
+
+    /// The engine worker's scheduling for the run, through the engine's test-only switch (README Q3 experiment):
+    /// what the run asked for, and what the worker applied.
+    public struct WorkerPolicyReport: Codable, Equatable, Sendable {
+        public var requested: WorkerPolicy
+        /// The request, or `initiated` when the engine could not apply it. Absent when no worker of this run applied
+        /// one (the engine never started).
+        public var applied: WorkerPolicy?
+        /// `thread_policy_set`'s `kern_return_t` for a realtime request (0 is `KERN_SUCCESS`).
+        public var realtimeKernReturn: Int?
+        /// For an applied realtime policy, whether it was still in force when the worker exited; false means the
+        /// kernel took it away. Absent when not known.
+        public var realtimeAtExit: Bool?
+        /// The time-constraint parameters the worker asked for, for a realtime request.
+        public var realtimePeriodNanoseconds: UInt64?
+        public var realtimeComputationNanoseconds: UInt64?
+        public var realtimeConstraintNanoseconds: UInt64?
+
+        public init(
+            requested: WorkerPolicy, applied: WorkerPolicy? = nil, realtimeKernReturn: Int? = nil, realtimeAtExit: Bool? = nil,
+            realtimePeriodNanoseconds: UInt64? = nil, realtimeComputationNanoseconds: UInt64? = nil, realtimeConstraintNanoseconds: UInt64? = nil
+        ) {
+            self.requested = requested
+            self.applied = applied
+            self.realtimeKernReturn = realtimeKernReturn
+            self.realtimeAtExit = realtimeAtExit
+            self.realtimePeriodNanoseconds = realtimePeriodNanoseconds
+            self.realtimeComputationNanoseconds = realtimeComputationNanoseconds
+            self.realtimeConstraintNanoseconds = realtimeConstraintNanoseconds
+        }
     }
 
     // MARK: - Engine statistics
@@ -495,7 +528,10 @@
                 configuration: ConfigurationReport(samplingIntervalMs: 10, minSamplingIntervalMs: 1, maxFramesPerSample: 500, bufferCapacityBytes: 1_048_576),
                 requestedDurationSeconds: 10, durationSeconds: 10.4, samplingDurationSeconds: 10.0,
                 startedAt: "2026-12-17T11:59:49.600Z", endedAt: "2026-12-17T12:00:00.000Z", exitWhenDone: true,
-                crashKind: .sigkill, seed: 42, optionsSource: "arguments"),
+                crashKind: .sigkill, seed: 42, optionsSource: "arguments",
+                workerPolicy: WorkerPolicyReport(
+                    requested: .realtime, applied: .realtime, realtimeKernReturn: 0, realtimeAtExit: true, realtimePeriodNanoseconds: 10_000_000,
+                    realtimeComputationNanoseconds: 500_000, realtimeConstraintNanoseconds: 1_000_000)),
             statistics: EngineStatisticsReport(
                 samplesAttempted: 1000, samplesWritten: 1000, samplesDroppedEmpty: 0, walksTruncated: 0,
                 walkEndReasons: ["nullFramePointer": 1000],

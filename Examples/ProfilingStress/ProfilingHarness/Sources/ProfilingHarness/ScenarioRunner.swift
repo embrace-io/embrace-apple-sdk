@@ -170,6 +170,10 @@
             footprintPeak = footprintStart
             profharness_marker_totals(&markerBaseline)
             seed = options.seed ?? UInt64.random(in: 0...UInt64.max)
+            // Before anything can start the engine, so its worker is scheduled as the run asks (README Q3 experiment).
+            if !WorkerPolicyControl.request(options.resolvedWorkerPolicy) {
+                recordError("the engine refused worker policy \(options.resolvedWorkerPolicy.rawValue)")
+            }
             storageKind = scenario.requiresFileStorage ? .file : options.storage
             let sessionsDirectory = HarnessEnvironment.sessionsDirectory(root: reportRoot)
 
@@ -543,7 +547,10 @@
                     exitWhenDone: options.exitWhenDone,
                     crashKind: scenario?.requiresFileStorage == true ? options.crashKind : nil,
                     seed: seed,
-                    optionsSource: options.source),
+                    optionsSource: options.source,
+                    workerPolicy: WorkerPolicyControl.report(
+                        requested: options.resolvedWorkerPolicy,
+                        engineRan: scenario?.engineUse == .scenario || (scenario?.engineUse == .runner && sessionStartNs != nil))),
                 statistics: statisticsReport,
                 retrieval: incremental != nil && retrieval.retrieves + retrieval.skipped > 0 ? retrieval.report : nil,
                 watchdog: watchdogReport,
