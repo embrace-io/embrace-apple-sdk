@@ -31,6 +31,9 @@
         public var run: RunInfo
         /// The engine's statistics for the run. Absent when the scenario does not sample (recoverCheck).
         public var statistics: EngineStatisticsReport?
+        /// How long the runner's incremental retrieves took. Absent when the runner did not retrieve its session's
+        /// samples (recoverCheck, lifecycle, and reports from before the field).
+        public var retrieval: RetrievalReport?
         public var watchdog: WatchdogReport
         public var invariants: InvariantsReport
         public var stackQuality: StackQualityReport
@@ -229,6 +232,25 @@
         public var subWindowSeconds: Double
         /// From the retrieved samples' flags; empty when the runner did not retrieve the session's samples.
         public var externallySuspendedSubWindows: [SubWindowReport]
+    }
+
+    /// The runner's incremental retrieves, once a second and once after the engine stops, timed: in a long run,
+    /// whether retrieving keeps up and what it costs.
+    public struct RetrievalReport: Codable, Equatable, Sendable {
+        /// Retrieves that returned samples (or none). `skipped` counts those that returned busy or notStarted and
+        /// were left to the next tick.
+        public var retrieves: Int
+        public var skipped: Int
+        public var samples: Int
+        /// The most samples one retrieve returned.
+        public var maxSamples: Int
+        /// `retrieveSamples` itself.
+        public var engineTotalMs: Double
+        public var engineMaxMs: Double
+        /// The harness's work on each retrieve's samples: converting them, the invariant checks, stack quality and
+        /// the sub-windows.
+        public var harnessTotalMs: Double
+        public var harnessMaxMs: Double
     }
 
     // MARK: - Watchdog
@@ -483,6 +505,9 @@
                 intervalOverruns: 0, samplesExternallySuspended: 0, asyncFramesWalked: 0, externallySuspendedShare: 0,
                 subWindowSeconds: 3,
                 externallySuspendedSubWindows: [SubWindowReport(index: 0, startSeconds: 0, samples: 300, externallySuspended: 0, share: 0)]),
+            retrieval: RetrievalReport(
+                retrieves: 11, skipped: 0, samples: 1000, maxSamples: 101, engineTotalMs: 5.5, engineMaxMs: 0.9, harnessTotalMs: 12.1,
+                harnessMaxMs: 1.6),
             watchdog: WatchdogReport(
                 pingIntervalMs: 10, stallThresholdMs: 250, deadlockThresholdMs: 2000, suspendedReadsThreshold: 5,
                 pingsSent: 900, pingsAnswered: 900, pingSendFailures: 0, maxReplyLatencyMs: 7.5,

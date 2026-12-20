@@ -300,6 +300,46 @@
     "passed" : {
       "type" : "boolean"
     },
+    "retrieval" : {
+      "additionalProperties" : false,
+      "properties" : {
+        "engineMaxMs" : {
+          "type" : "number"
+        },
+        "engineTotalMs" : {
+          "type" : "number"
+        },
+        "harnessMaxMs" : {
+          "type" : "number"
+        },
+        "harnessTotalMs" : {
+          "type" : "number"
+        },
+        "maxSamples" : {
+          "type" : "integer"
+        },
+        "retrieves" : {
+          "type" : "integer"
+        },
+        "samples" : {
+          "type" : "integer"
+        },
+        "skipped" : {
+          "type" : "integer"
+        }
+      },
+      "required" : [
+        "engineMaxMs",
+        "engineTotalMs",
+        "harnessMaxMs",
+        "harnessTotalMs",
+        "maxSamples",
+        "retrieves",
+        "samples",
+        "skipped"
+      ],
+      "type" : "object"
+    },
     "run" : {
       "additionalProperties" : false,
       "properties" : {

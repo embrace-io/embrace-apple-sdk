@@ -95,6 +95,7 @@
         private var sessionStartNs: UInt64?
         private var sessionEndNs: UInt64?
         private var incremental: IncrementalRetrieveChecker?
+        private var retrieval = RetrievalTally()
         private var quality = StackQualityAccumulator(markerRange: nil, countsMarker: false)
         private var subWindows = SubWindowAccumulator(sessionStart: 0)
         private var log = InvariantLog()
@@ -277,6 +278,7 @@
             guard var checker = withAnalysis({ $0.incremental }) else { return }
             let readAt = profharness_now_ns()
             let result = engine.retrieveSamples(from: checker.nextFrom, through: readAt)
+            let returnedAt = profharness_now_ns()
             analysisLock.lock()
             defer { analysisLock.unlock() }
             switch result {
@@ -288,8 +290,9 @@
                     subWindows.add(sample)
                 }
                 incremental = checker
+                retrieval.add(samples: samples.count, engineNs: returnedAt - readAt, harnessNs: profharness_now_ns() - returnedAt)
             case .busy, .notStarted:
-                break  // retried on the next tick
+                retrieval.skip()  // retried on the next tick
             case let .faulted(reason):
                 engineFault = reason
                 log.record(.resultAllowed, source: "\(source) retrieve", "retrieveSamples returned faulted(\(reason))")
@@ -477,6 +480,7 @@
             let footprintPeak = self.footprintPeak
             let memoryWarnings = self.memoryWarnings
             let incremental = self.incremental
+            let retrieval = self.retrieval
             analysisLock.unlock()
 
             let statisticsReport = statistics.map { Self.report($0, subWindows: subWindows.report) }
@@ -541,6 +545,7 @@
                     seed: seed,
                     optionsSource: options.source),
                 statistics: statisticsReport,
+                retrieval: incremental != nil && retrieval.retrieves + retrieval.skipped > 0 ? retrieval.report : nil,
                 watchdog: watchdogReport,
                 invariants: invariantsReport,
                 stackQuality: stackQuality,

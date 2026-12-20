@@ -37,6 +37,17 @@ xcodebuild test -workspace Examples/ProfilingStress/ProfilingHarness/.swiftpm/xc
 swift test --package-path Examples/ProfilingStress/ProfilingHarness   # macOS
 ```
 
+`RealRunTests` also has two long runs, `test_longRun_idle` and `test_longRun_marker`: 1,000 s each at 10 ms (about
+100,000 samples), checking that no cap is reached, every sample is retrieved once, and the footprint and report stay
+bounded. They skip unless `PROFHARNESS_LONG_RUN=1` is set (`PROFHARNESS_LONG_RUN_SECONDS` changes the length), or the
+tests are built with `-DPROFHARNESS_LONG_RUN`, which `xcodebuild` needs because a simulator's test runner gets no
+environment from its command line:
+
+```bash
+xcodebuild test ... -only-testing:ProfilingHarnessTests/RealRunTests/test_longRun_idle \
+  'OTHER_SWIFT_FLAGS=$(inherited) -DPROFHARNESS_LONG_RUN'
+```
+
 ## The app contract
 
 Every app does the same, so one driver can run all of them.
@@ -161,7 +172,7 @@ swift run --package-path Examples/ProfilingStress/ProfilingHarness profharness-s
 
 It holds the app, device (model, chip, OS, low-power and thermal state at start and end), the run's
 scenario and configuration, the engine's statistics with the externally-suspended share per 3 s
-sub-window, the watchdog's pings and stall or deadlock events, invariant violations, stack quality
+sub-window, how long the runner's once-a-second retrieves took, the watchdog's pings and stall or deadlock events, invariant violations, stack quality
 (marker hit rate and duty cycle, the share of walks reaching `main`, the terminal image of the walks that
 don't, walk end reasons), footprint, scenario checks, and a pass/fail for each README criterion.
 
