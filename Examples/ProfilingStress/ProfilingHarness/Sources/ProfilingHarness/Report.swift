@@ -194,6 +194,9 @@
         /// Estimated from the histogram: an upper bound within a factor of two, capped at the max.
         public var p50Nanoseconds: UInt64?
         public var p99Nanoseconds: UInt64?
+        /// The 99.9th percentile, estimated the same way. Reported for long runs' tail, never judged. Under 1,000
+        /// suspensions it is the largest one.
+        public var p999Nanoseconds: UInt64?
         /// 16 log2 buckets of microseconds: [0] < 1 µs, [k] 2^(k-1)-2^k µs, [15] ≥ 16.4 ms.
         public var histogram: [UInt64]
     }
@@ -476,7 +479,7 @@
                 walkEndReasons: ["nullFramePointer": 1000],
                 suspension: SuspensionReport(
                     count: 1000, totalNanoseconds: 9_000_000, maxNanoseconds: 40000, meanNanoseconds: 9000,
-                    p50Nanoseconds: 16000, p99Nanoseconds: 32000, histogram: [0, 0, 0, 0, 100, 800, 99, 1, 0, 0, 0, 0, 0, 0, 0, 0]),
+                    p50Nanoseconds: 16000, p99Nanoseconds: 32000, p999Nanoseconds: 40000, histogram: [0, 0, 0, 0, 100, 800, 99, 1, 0, 0, 0, 0, 0, 0, 0, 0]),
                 intervalOverruns: 0, samplesExternallySuspended: 0, asyncFramesWalked: 0, externallySuspendedShare: 0,
                 subWindowSeconds: 3,
                 externallySuspendedSubWindows: [SubWindowReport(index: 0, startSeconds: 0, samples: 300, externallySuspended: 0, share: 0)]),

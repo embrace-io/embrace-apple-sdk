@@ -27,6 +27,20 @@
             XCTAssertEqual(SchemaValidator.validate(object, against: try SchemaValidator.committedSchema()), [])
         }
 
+        func test_suspensionP999_isOptional_soEarlierReportsStillDecode() throws {
+            var object = try XCTUnwrap(JSONSerialization.jsonObject(with: try ReportOutput.encode(HarnessReport.example, pretty: false)) as? [String: Any])
+            var statistics = try XCTUnwrap(object["statistics"] as? [String: Any])
+            var suspension = try XCTUnwrap(statistics["suspension"] as? [String: Any])
+            XCTAssertEqual(suspension["p999Nanoseconds"] as? Int, 40000)
+            suspension.removeValue(forKey: "p999Nanoseconds")
+            statistics["suspension"] = suspension
+            object["statistics"] = statistics
+            let decoded = try JSONDecoder().decode(HarnessReport.self, from: JSONSerialization.data(withJSONObject: object))
+            XCTAssertNil(decoded.statistics?.suspension.p999Nanoseconds)
+            XCTAssertEqual(decoded.statistics?.suspension.p99Nanoseconds, 32000)
+            XCTAssertEqual(SchemaValidator.validate(object, against: try SchemaValidator.committedSchema()), [], "the schema doesn't require it")
+        }
+
         func test_schema_isStrict() throws {
             let schema = try SchemaValidator.committedSchema()
             var object = try XCTUnwrap(JSONSerialization.jsonObject(with: try ReportOutput.encode(HarnessReport.example, pretty: false)) as? [String: Any])

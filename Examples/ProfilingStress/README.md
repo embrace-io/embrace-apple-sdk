@@ -183,6 +183,8 @@ How the harness judges them, where it differs from a plain reading of the plan:
   anywhere in 128–250 µs reads as 256 µs, so the p99 budget is checked against 256 µs.
   Under 100 suspensions only the max is judged: the p99 of fewer than 100 values is the largest one, so one
   rare spike (about 1 in 1,000 suspensions takes 0.5–1 ms on an iPhone) would fail a short run by itself.
+  The report also has the p99.9 (`p999Nanoseconds`), estimated the same way, for the tail of a long run; it is
+  never judged, and under 1,000 suspensions it is the largest one.
 - **Reaching main**: the walk's deepest frame is `main` or in dyld, or resolves to no image with such a
   frame just above it. On the iOS 27 simulator a complete walk ends in a dyld frame (`dladdr` names it
   `dyld-internal`) and then one address `dladdr` can't place.

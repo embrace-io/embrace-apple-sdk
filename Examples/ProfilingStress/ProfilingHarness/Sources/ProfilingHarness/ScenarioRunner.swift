@@ -565,7 +565,7 @@
                 suspension: SuspensionReport(
                     count: suspension.count, totalNanoseconds: suspension.totalNanoseconds, maxNanoseconds: suspension.maxNanoseconds,
                     meanNanoseconds: suspension.meanNanoseconds, p50Nanoseconds: suspension.p50Nanoseconds, p99Nanoseconds: suspension.p99Nanoseconds,
-                    histogram: suspension.histogram),
+                    p999Nanoseconds: suspension.estimatedPercentileNanoseconds(0.999), histogram: suspension.histogram),
                 intervalOverruns: statistics.intervalOverruns,
                 samplesExternallySuspended: statistics.samplesExternallySuspended,
                 asyncFramesWalked: statistics.asyncFramesWalked,

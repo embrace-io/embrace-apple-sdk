@@ -64,6 +64,7 @@
             XCTAssertGreaterThan(statistics.samplesWritten, 0, file: file, line: line)
             XCTAssertGreaterThan(statistics.suspension.count, 0, file: file, line: line)
             XCTAssertGreaterThan(statistics.suspension.maxNanoseconds, 0, file: file, line: line)
+            try assertPercentiles(statistics.suspension, file: file, line: line)
             XCTAssertEqual(report.invariants.violationCount, 0, "\(report.invariants.violations)", file: file, line: line)
             XCTAssertEqual(criterion(1, report)?.status, .pass, file: file, line: line)
             XCTAssertEqual(criterion(3, report)?.status, .pass, file: file, line: line)
@@ -85,14 +86,61 @@
             XCTAssertEqual(problems, [], file: file, line: line)
         }
 
+        /// The percentiles are the histogram's nearest-rank estimates (the holding bucket's upper bound, capped at
+        /// the max), and ordered.
+        private func assertPercentiles(_ suspension: SuspensionReport, file: StaticString = #filePath, line: UInt = #line) throws {
+            let p50 = try XCTUnwrap(suspension.p50Nanoseconds, file: file, line: line)
+            let p99 = try XCTUnwrap(suspension.p99Nanoseconds, file: file, line: line)
+            let p999 = try XCTUnwrap(suspension.p999Nanoseconds, file: file, line: line)
+            XCTAssertLessThanOrEqual(p50, p99, file: file, line: line)
+            XCTAssertLessThanOrEqual(p99, p999, file: file, line: line)
+            XCTAssertLessThanOrEqual(p999, suspension.maxNanoseconds, file: file, line: line)
+            for (percentile, value) in [(0.5, p50), (0.99, p99), (0.999, p999)] {
+                XCTAssertEqual(
+                    value, Self.histogramPercentile(suspension.histogram, max: suspension.maxNanoseconds, percentile), "p\(percentile * 100)",
+                    file: file, line: line)
+            }
+        }
+
+        /// The engine's estimate, written out again: the upper bound of the log2 bucket holding the nearest-rank
+        /// suspension, capped at the max (the last bucket is open-ended, so it is the max).
+        static func histogramPercentile(_ histogram: [UInt64], max: UInt64, _ percentile: Double) -> UInt64? {
+            let count = histogram.reduce(0, +)
+            guard count > 0 else { return nil }
+            let rank = Swift.max(1, UInt64((percentile * Double(count) - 1e-9).rounded(.up)))
+            var seen: UInt64 = 0
+            for (index, inBucket) in histogram.enumerated() {
+                seen += inBucket
+                if seen >= rank {
+                    return index == histogram.count - 1 ? max : Swift.min((UInt64(1) << UInt64(index)) * 1_000, max)
+                }
+            }
+            return max
+        }
+
+        func test_histogramPercentile_oracle() {
+            // 1,000 suspensions: 990 under 1 us, 9 in 16-32 us, 1 in 256-512 us (max 300 us).
+            var histogram = [UInt64](repeating: 0, count: 16)
+            histogram[0] = 990
+            histogram[5] = 9
+            histogram[9] = 1
+            XCTAssertEqual(Self.histogramPercentile(histogram, max: 300_000, 0.99), 1_000)
+            XCTAssertEqual(Self.histogramPercentile(histogram, max: 300_000, 0.999), 32_000, "rank 999 is the last of the 16-32 us bucket")
+            XCTAssertEqual(Self.histogramPercentile(histogram, max: 300_000, 1), 300_000, "capped at the max")
+            histogram[15] = 1
+            XCTAssertEqual(Self.histogramPercentile(histogram, max: 40_000_000, 1), 40_000_000, "the open-ended bucket is the max")
+            XCTAssertNil(Self.histogramPercentile([UInt64](repeating: 0, count: 16), max: 0, 0.999))
+        }
+
         static func printSummary(_ report: HarnessReport) {
             let suspension = report.statistics?.suspension
             let quality = report.stackQuality
             print(
                 String(
-                    format: "PROFHARNESS_TEST_SUMMARY %@ samples=%llu p50<=%.1fus p99<=%.1fus max=%.1fus markerHit=%@ duty=%@ reachesMain=%@ pings=%llu maxReply=%.2fms passed=%@",
+                    format: "PROFHARNESS_TEST_SUMMARY %@ samples=%llu p50<=%.1fus p99<=%.1fus p99.9<=%.1fus max=%.1fus markerHit=%@ duty=%@ reachesMain=%@ pings=%llu maxReply=%.2fms passed=%@",
                     report.run.scenario, report.statistics?.samplesWritten ?? 0, Double(suspension?.p50Nanoseconds ?? 0) / 1000,
-                    Double(suspension?.p99Nanoseconds ?? 0) / 1000, Double(suspension?.maxNanoseconds ?? 0) / 1000,
+                    Double(suspension?.p99Nanoseconds ?? 0) / 1000, Double(suspension?.p999Nanoseconds ?? 0) / 1000,
+                    Double(suspension?.maxNanoseconds ?? 0) / 1000,
                     quality.markerHitRate.map { String(format: "%.4f", $0) } ?? "-", quality.markerDutyCycle.map { String(format: "%.4f", $0) } ?? "-",
                     quality.reachesMainShare.map { String(format: "%.4f", $0) } ?? "-", report.watchdog.pingsAnswered, report.watchdog.maxReplyLatencyMs,
                     report.passed ? "yes" : "no"))
