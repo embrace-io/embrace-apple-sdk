@@ -68,6 +68,14 @@
             XCTAssertEqual(status(2, inputs(sampled: false)), .notApplicable)
         }
 
+        func test_criterion2_underOneHundredSuspensions_judgesOnlyTheMax() {
+            // The device's crashMidSession at 100 ms: 55 suspensions, one 537 us spike, so the p99 is that spike.
+            XCTAssertEqual(status(2, inputs(p99: 537_000, max: 537_000, count: 55)), .pass)
+            XCTAssertEqual(status(2, inputs(p99: 2_500_000, max: 2_500_000, count: 55)), .fail)
+            XCTAssertEqual(status(2, inputs(p99: 537_000, max: 537_000, count: 99)), .pass)
+            XCTAssertEqual(status(2, inputs(p99: 537_000, max: 537_000, count: 100)), .fail)
+        }
+
         func test_criterion3_onlySuspendedStallsFail() {
             XCTAssertEqual(status(3, inputs(suspendedStalls: 1)), .fail)
             XCTAssertEqual(status(3, inputs(suspendedStalls: 0)), .pass)
