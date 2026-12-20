@@ -24,7 +24,7 @@
 
         private func report(
             scenario: String, passed: Bool = true, outcome: RunOutcomeKind = .completed, architecture: String = "native-swiftui-sample",
-            samples: UInt64 = 300, p99: UInt64 = 32_000, max: UInt64 = 61_000, hitRate: Double? = nil, duty: Double? = nil,
+            samples: UInt64 = 300, p99: UInt64 = 32_000, p999: UInt64? = 61_000, max: UInt64 = 61_000, hitRate: Double? = nil, duty: Double? = nil,
             startedAt: String = "2026-12-17T12:00:00.000Z", reasons: [String] = []
         ) -> HarnessReport {
             var report = HarnessReport.example
@@ -41,6 +41,7 @@
             report.device.osVersion = "27.3"
             report.statistics?.samplesWritten = samples
             report.statistics?.suspension.p99Nanoseconds = p99
+            report.statistics?.suspension.p999Nanoseconds = p999
             report.statistics?.suspension.maxNanoseconds = max
             report.stackQuality.markerSamples = hitRate == nil ? 0 : Int(samples)
             report.stackQuality.markerHitRate = hitRate
@@ -171,10 +172,32 @@
             XCTAssertTrue(lines.contains("| Architecture | Device | idle | marker | runtimeMarker | scrollStorm |"), markdown)
             XCTAssertTrue(lines.contains("| native-swiftui-sample | iPhone18,1 simulator iOS 27.3 | pass | - | pass | FAIL |"), markdown)
             XCTAssertTrue(lines.contains("| uikit-objc | iPhone18,1 simulator iOS 27.3 | - | pass | - | - |"), markdown)
-            XCTAssertTrue(markdown.contains("| runtimeMarker | pass | 300 | 32 / 61 µs | 78.0% / 80.0% | 100.0% | 0 |"), markdown)
+            XCTAssertTrue(
+                lines.contains("| Architecture | Device | Scenario | Result | Samples | Suspension p99 / max | Suspension p99.9 | Marker hit / duty | Reaches main | F1 stalls | Failure reasons |"),
+                markdown)
+            XCTAssertTrue(markdown.contains("| runtimeMarker | pass | 300 | 32 / 61 µs | 61 µs | 78.0% / 80.0% | 100.0% | 0 |"), markdown)
             XCTAssertTrue(markdown.contains("criterion 3: 1 stall \\| suspended"), "a | in a reason is escaped: \(markdown)")
             XCTAssertTrue(markdown.contains("- notes.json: not a harness report"), markdown)
             XCTAssertEqual(summary.warnings, ["notes.json: not a harness report"])
+        }
+
+        func test_p999_isTheWorstOverTheRuns_andAbsentFromEarlierReports() throws {
+            try write(report(scenario: "cpuContention", p999: 1_024_000, max: 4_000_000, startedAt: "2026-12-17T12:00:00.000Z"), to: "a.json")
+            try write(report(scenario: "cpuContention", p999: 16_384_000, max: 40_000_000, startedAt: "2026-12-17T12:01:00.000Z"), to: "b.json")
+            try write(report(scenario: "cpuContention", p999: nil, max: 50_000_000, startedAt: "2026-12-17T12:02:00.000Z"), to: "c.json")
+            try write(report(scenario: "idle", p999: nil), to: "i.json")
+
+            let summary = try ReportSummary.load(directory: root)
+            XCTAssertEqual(try group(summary, "cpuContention").suspensionP999Microseconds, 16_384)
+            XCTAssertNil(try group(summary, "idle").suspensionP999Microseconds, "a report from before the field has none")
+            let markdown = summary.markdown()
+            XCTAssertTrue(markdown.contains("| cpuContention | 3/3 pass | 300 | 32 / 50000 µs | 16384 µs |"), markdown)
+            XCTAssertTrue(markdown.contains("| idle | pass | 300 | 32 / 61 µs | - |"), markdown)
+
+            let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(summary.json().utf8)) as? [String: Any])
+            let groups = try XCTUnwrap(object["groups"] as? [[String: Any]])
+            XCTAssertEqual(groups.first { $0["scenario"] as? String == "cpuContention" }?["suspensionP999Microseconds"] as? Double, 16_384)
+            XCTAssertNil(groups.first { $0["scenario"] as? String == "idle" }?["suspensionP999Microseconds"])
         }
 
         func test_json_carriesTheGroups() throws {
