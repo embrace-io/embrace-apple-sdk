@@ -108,6 +108,8 @@
         /// The worst suspension p99 (the histogram's estimate) and max over the runs, in microseconds.
         public var suspensionP99Microseconds: Double?
         public var suspensionMaxMicroseconds: Double?
+        /// The worst suspension p99.9 (the histogram's estimate) over the runs that report one, in microseconds.
+        public var suspensionP999Microseconds: Double?
         /// The lowest marker hit rate over the runs with marker samples, and that run's duty cycle.
         public var markerHitRate: Double?
         public var markerDutyCycle: Double?
@@ -227,6 +229,7 @@
             var reasons: [String] = []
             var samples: [UInt64] = []
             var p99: Double?
+            var p999: Double?
             var maxSuspension: Double?
             var marker: (hit: Double, duty: Double?)?
             var reachesMain: Double?
@@ -239,6 +242,7 @@
                 if let statistics = report.statistics {
                     samples.append(statistics.samplesWritten)
                     if let value = statistics.suspension.p99Nanoseconds.map({ Double($0) / 1000 }) { p99 = max(p99 ?? value, value) }
+                    if let value = statistics.suspension.p999Nanoseconds.map({ Double($0) / 1000 }) { p999 = max(p999 ?? value, value) }
                     let value = Double(statistics.suspension.maxNanoseconds) / 1000
                     maxSuspension = max(maxSuspension ?? value, value)
                 }
@@ -262,6 +266,7 @@
             return SummaryGroup(
                 architecture: architecture, device: device, scenario: scenario, runs: runs.count, passed: passed, statuses: statuses, cell: cell,
                 samplesMin: samples.min(), samplesMax: samples.max(), suspensionP99Microseconds: p99, suspensionMaxMicroseconds: maxSuspension,
+                suspensionP999Microseconds: p999,
                 markerHitRate: marker?.hit, markerDutyCycle: marker?.duty, reachesMainShare: reachesMain, stalls: stalls, suspendedStalls: suspendedStalls,
                 failureReasons: reasons, knownFindingRuns: known)
         }
@@ -294,12 +299,16 @@
 
             lines += ["", "### Details", ""]
             lines.append(
-                Self.row(["Architecture", "Device", "Scenario", "Result", "Samples", "Suspension p99 / max", "Marker hit / duty", "Reaches main", "F1 stalls", "Failure reasons"]))
-            lines.append(Self.row(Array(repeating: "---", count: 10)))
+                Self.row([
+                    "Architecture", "Device", "Scenario", "Result", "Samples", "Suspension p99 / max", "Suspension p99.9", "Marker hit / duty", "Reaches main",
+                    "F1 stalls", "Failure reasons"
+                ]))
+            lines.append(Self.row(Array(repeating: "---", count: 11)))
             for group in groups {
                 lines.append(
                     Self.row([
-                        group.architecture, group.device, group.scenario, group.cell, Self.samples(group), Self.suspension(group), Self.marker(group),
+                        group.architecture, group.device, group.scenario, group.cell, Self.samples(group), Self.suspension(group),
+                        group.suspensionP999Microseconds.map { String(format: "%.0f µs", $0) } ?? "-", Self.marker(group),
                         group.reachesMainShare.map(Self.percent) ?? "-", group.stalls == 0 ? "0" : "\(group.suspendedStalls) of \(group.stalls) stalls",
                         group.failureReasons.isEmpty ? "" : group.failureReasons.map { Self.truncate($0, to: 160) }.joined(separator: "; ")
                     ]))

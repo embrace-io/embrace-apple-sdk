@@ -249,7 +249,13 @@ Examples/ProfilingStress/run.sh SampleApp marker                  # the booted s
 Examples/ProfilingStress/run.sh SampleApp crashMidSession --repeat 20
 Examples/ProfilingStress/run.sh path/to/Other.app lockStorm --device <udid>
 Examples/ProfilingStress/run.sh path/to/MacApp.app idle          # macOS: runs the executable
+Examples/ProfilingStress/run.sh SampleApp idle --device <udid> --duration 1000 --interval-ms 10   # a long run
 ```
+
+A **long run** (`--duration 1000 --interval-ms 10`, about 100,000 samples) is for the suspension tail: the report's
+p99.9, and the histogram's counts over 1 ms and 16 ms. The default timeout, the duration plus 120 s, covers it: the
+launch and the teardown take seconds whatever the duration, and the runner's memory and its report stay bounded
+(the harness's own long runs, `RealRunTests.test_longRun_*`, check both).
 
 - **The app** is `SampleApp`, which run.sh finds in `DerivedData/Build/Products` at the repository root (or in
   `$PROFHARNESS_DERIVED_DATA`), or a path: an iOS or tvOS `.app` for `--sim` and `--device`, a macOS `.app`,
@@ -308,8 +314,8 @@ Examples/ProfilingStress/run.sh summarize Examples/ProfilingStress/out/<run> [--
 This builds and runs `profharness-summarize`, which reads every report, `run.json` and `.deadlock` marker under
 the directory, counts each run once, and prints a Markdown table: one row per architecture and device, one
 column per scenario, each cell `pass`, `FAIL` (or another result), or `2/3 pass` for repeated runs. A details
-table follows with the sample count, the suspension p99 and max, the marker hit rate against its duty cycle,
-the share of walks reaching `main`, F1 stalls and the failure reasons. `--json` prints the same as JSON. A run
+table follows with the sample count, the suspension p99 and max, the suspension p99.9, the marker hit rate against
+its duty cycle, the share of walks reaching `main`, F1 stalls and the failure reasons. `--json` prints the same as JSON. A run
 is counted once: every report under a run's directory is that run's, and when the report its `run.json` names
 doesn't decode, the newest decodable report of its scenario there stands in for it.
 

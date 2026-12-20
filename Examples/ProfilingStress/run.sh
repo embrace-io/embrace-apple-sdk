@@ -67,12 +67,20 @@ Run options:
   --config <json>       -ProfConfig, any ProfilingConfiguration field
   --crash-kind <kind>   -ProfCrashKind sigkill|abort, for crashMidSession
   --seed <n>            -ProfSeed
-  --timeout <s>         stop a run after this many seconds (default: the duration plus 120)
+  --timeout <s>         stop a run after this many seconds (default: the duration plus 120, for the launch and the
+                        teardown, which don't grow with the duration)
   --out <dir>           where runs go (default: Examples/ProfilingStress/out/<UTC time>); one directory per run
 
 build-xcframework options:
   --out <dir>           where the archives and the framework go (default: Examples/ProfilingStress/out/xcframework)
   --platforms <list>    comma-separated: ios, ios-simulator, tvos, tvos-simulator, macos (default: ios,ios-simulator)
+
+Examples:
+  run.sh SampleApp all --sim <udid> --duration 10 --interval-ms 10
+  run.sh SampleApp idle --device <udid> --duration 1000 --interval-ms 10
+                        a long run: about 100,000 samples, for the suspension tail (the report's p99.9); stopped
+                        if still going after 1,121 s
+  run.sh summarize Examples/ProfilingStress/out/<run>
 
 Exit status: 0 when every run passed (crashMidSession killing itself on purpose counts as a pass), 1 when one
 did not, 2 for a usage or setup error.
