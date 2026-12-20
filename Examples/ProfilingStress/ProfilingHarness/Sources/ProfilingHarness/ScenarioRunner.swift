@@ -517,7 +517,8 @@
                 Criteria.Inputs(
                     outcome: kind, engineFault: engineFault, errors: allErrors, statistics: statisticsReport, watchdog: watchdogReport,
                     invariants: invariantsReport, stackQuality: stackQuality, marker: scenario?.marker ?? .none,
-                    sampled: scenario?.engineUse != Scenario.EngineUse.none, budgetApplies: device.suspensionBudgetApplies))
+                    sampled: scenario?.engineUse != Scenario.EngineUse.none, budgetApplies: device.suspensionBudgetApplies,
+                    isSimulator: device.isSimulator))
             let verdict = Criteria.verdict(outcome: kind, criteria: criteria, checks: checks, errors: allErrors)
 
             let report = HarnessReport(

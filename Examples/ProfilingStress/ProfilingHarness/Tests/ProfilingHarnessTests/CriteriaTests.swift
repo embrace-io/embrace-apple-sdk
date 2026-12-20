@@ -20,7 +20,7 @@
             outcome: RunOutcomeKind = .completed, fault: String? = nil, p99: UInt64 = 32_000, max: UInt64 = 40_000, count: UInt64 = 100,
             suspendedStalls: Int = 0, pingsSent: UInt64 = 900, watchdogStopped: Bool = true, violations: Int = 0, results: Int = 3,
             marker: Scenario.MarkerExpectation = .none, hitRate: Double? = nil, duty: Double? = nil, markerSamples: Int = 1000, budgetApplies: Bool = true,
-            sampled: Bool = true
+            isSimulator: Bool = false, sampled: Bool = true
         ) -> Criteria.Inputs {
             var statistics = HarnessReport.example.statistics!
             statistics.suspension.p99Nanoseconds = p99
@@ -37,7 +37,7 @@
             quality.markerSamples = markerSamples
             return Criteria.Inputs(
                 outcome: outcome, engineFault: fault, errors: [], statistics: statistics, watchdog: watchdog, invariants: invariants, stackQuality: quality,
-                marker: marker, sampled: sampled, budgetApplies: budgetApplies)
+                marker: marker, sampled: sampled, budgetApplies: budgetApplies, isSimulator: isSimulator)
         }
 
         private func status(_ number: Int, _ inputs: Criteria.Inputs) -> CheckStatus {
@@ -66,6 +66,16 @@
             XCTAssertEqual(status(2, inputs(p99: 512_000, budgetApplies: false)), .informational)
             XCTAssertEqual(status(2, inputs(count: 0)), .notApplicable)
             XCTAssertEqual(status(2, inputs(sampled: false)), .notApplicable)
+        }
+
+        func test_criterion2_onASimulator_isInformationalAndSaysWhy() {
+            // CI's iOS 26.2 simulator on a 3-core virtual M1: p99 0.5-2 ms, max 3-14 ms in every scenario.
+            let result = Criteria.evaluate(inputs(p99: 2_048_000, max: 14_000_000, count: 989, budgetApplies: false, isSimulator: true))
+                .first { $0.number == 2 }!
+            XCTAssertEqual(result.status, .informational)
+            XCTAssertTrue(result.detail.contains("simulator runs on the host's CPU"), result.detail)
+            let older = Criteria.evaluate(inputs(p99: 512_000, budgetApplies: false)).first { $0.number == 2 }!
+            XCTAssertTrue(older.detail.contains("the budget is for A12 and newer"), older.detail)
         }
 
         func test_criterion2_underOneHundredSuspensions_judgesOnlyTheMax() {

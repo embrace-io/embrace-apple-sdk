@@ -38,8 +38,10 @@
             public var marker: Scenario.MarkerExpectation
             /// The scenario samples (not recoverCheck).
             public var sampled: Bool
-            /// The device is A12 class or newer (``DeviceInfo/suspensionBudgetApplies``).
+            /// The device is A12 class or newer, and not a simulator (``DeviceInfo/suspensionBudgetApplies``).
             public var budgetApplies: Bool
+            /// The run is on a simulator, which is why the budget doesn't apply when it doesn't.
+            public var isSimulator: Bool
         }
 
         public static func evaluate(_ inputs: Inputs) -> [CriterionResult] {
@@ -70,7 +72,11 @@
             let judgesP99 = suspension.count >= minimumSuspensionsForP99
             let within = (!judgesP99 || p99 <= suspensionP99ResolvableNs) && suspension.maxNanoseconds <= suspensionMaxBudgetNs
             if !inputs.budgetApplies {
-                return CriterionResult(number: 2, name: name, status: .informational, detail: detail + "; the budget is for A12 and newer, so not gated here")
+                let why =
+                    inputs.isSimulator
+                    ? "; a simulator runs on the host's CPU, often a shared virtual machine, so the budget, set for A12-and-newer devices, is not gated here"
+                    : "; the budget is for A12 and newer, so not gated here"
+                return CriterionResult(number: 2, name: name, status: .informational, detail: detail + why)
             }
             let note = judgesP99 ? "" : "; under \(minimumSuspensionsForP99) suspensions the p99 is the largest one, so only the max is judged"
             return CriterionResult(number: 2, name: name, status: within ? .pass : .fail, detail: detail + note)

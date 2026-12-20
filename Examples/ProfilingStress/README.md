@@ -196,6 +196,10 @@ How the harness judges them, where it differs from a plain reading of the plan:
   rare spike (about 1 in 1,000 suspensions takes 0.5–1 ms on an iPhone) would fail a short run by itself.
   The report also has the p99.9 (`p999Nanoseconds`), estimated the same way, for the tail of a long run; it is
   never judged, and under 1,000 suspensions it is the largest one.
+- **Criterion 2 is judged only on A12-and-newer devices and on Macs** (`device.suspensionBudgetApplies`). On an
+  older device, and on any simulator, it is informational. A simulator runs on the host's CPU, often a shared
+  virtual machine: on CI's 3-core virtual M1 the p99 was 0.5–2 ms and the max 3–14 ms in every scenario, which
+  measures the host, not the engine on a device.
 - **Reaching main**: the walk's deepest frame is `main` or in dyld, or resolves to no image with such a
   frame just above it. On the iOS 27 simulator a complete walk ends in a dyld frame (`dladdr` names it
   `dyld-internal`) and then one address `dladdr` can't place.

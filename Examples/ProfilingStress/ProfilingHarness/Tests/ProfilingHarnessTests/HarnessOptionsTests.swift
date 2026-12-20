@@ -213,6 +213,16 @@
             XCTAssertFalse(device.model.isEmpty)
             XCTAssertGreaterThan(device.processorCount, 0)
             XCTAssertGreaterThan(device.physicalMemoryBytes, 0)
+            if device.isSimulator { XCTAssertFalse(device.suspensionBudgetApplies) }
+        }
+
+        func test_suspensionBudget_neverAppliesOnASimulator() {
+            XCTAssertFalse(HarnessEnvironment.suspensionBudgetApplies(model: "iPhone18,3", isSimulator: true))
+            XCTAssertFalse(HarnessEnvironment.suspensionBudgetApplies(model: "iPad16,3", isSimulator: true))
+            #if !os(macOS)
+                XCTAssertTrue(HarnessEnvironment.suspensionBudgetApplies(model: "iPhone18,3", isSimulator: false))
+                XCTAssertFalse(HarnessEnvironment.suspensionBudgetApplies(model: "iPhone10,3", isSimulator: false))
+            #endif
         }
     }
 #endif

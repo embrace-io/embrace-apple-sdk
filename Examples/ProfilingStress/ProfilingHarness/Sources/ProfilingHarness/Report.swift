@@ -133,8 +133,8 @@
         public var hardwareModel: String?
         /// The chip, where the harness can tell (`A18 Pro`, `Apple M3 Pro`).
         public var chip: String?
-        /// Whether README criterion 2's suspension budget applies: A12 or newer, any Mac, and simulators
-        /// (which run on a Mac).
+        /// Whether README criterion 2's suspension budget applies: A12 or newer, and any Mac. Never on a
+        /// simulator, which runs on the host's CPU.
         public var suspensionBudgetApplies: Bool
         public var isSimulator: Bool
         /// `iOS`, `tvOS`, `macOS`.

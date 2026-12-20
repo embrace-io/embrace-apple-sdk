@@ -146,11 +146,12 @@
             return chips[major] ?? (major > 17 ? "A19 or newer" : nil)
         }
 
-        /// README criterion 2's budget is for A12 and newer. True for iPhones from iPhone11 (XS, XR) on,
-        /// iPads and Apple TVs with an A12 or newer, any Mac, and simulators; false for the older devices it
-        /// knows, and for an identifier it can't place.
-        static func suspensionBudgetApplies(model: String) -> Bool {
-            if isSimulator { return true }
+        /// README criterion 2's budget is for A12-and-newer devices. True for iPhones from iPhone11 (XS, XR) on,
+        /// iPads and Apple TVs with an A12 or newer, and any Mac; false for the older devices it knows, for an
+        /// identifier it can't place, and on a simulator, which runs on the host's CPU (in CI, a shared virtual
+        /// Mac), so its suspensions measure the host rather than a device.
+        static func suspensionBudgetApplies(model: String, isSimulator: Bool = HarnessEnvironment.isSimulator) -> Bool {
+            if isSimulator { return false }
             #if os(macOS)
                 return true
             #else
