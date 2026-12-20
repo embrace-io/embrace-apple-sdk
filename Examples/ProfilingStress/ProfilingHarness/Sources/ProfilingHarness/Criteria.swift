@@ -16,6 +16,10 @@
         /// Comparing that estimate with 250 µs would fail every such run; comparing with 256 µs passes them,
         /// at the cost of also passing a true p99 in 250-256 µs.
         public static let suspensionP99ResolvableNs: UInt64 = 256_000
+        /// Below this many suspensions the p99 is not judged, only the max: the nearest-rank p99 of fewer than 100
+        /// values is the largest one, so a single rare spike (about 1 in 1,000 suspensions takes 0.5-1 ms on an
+        /// iPhone) would fail a short run on its own.
+        public static let minimumSuspensionsForP99: UInt64 = 100
         /// README criterion 5: the share of the duty cycle (time in the marker) the marker hit rate must reach,
         /// before the sampling-noise allowance.
         public static let markerHitRateBudget = 0.95
@@ -63,11 +67,13 @@
             }
             let p99 = suspension.p99Nanoseconds ?? 0
             let detail = String(format: "p99 <= %.0f us (histogram estimate), max %.1f us, %llu suspensions", Double(p99) / 1000, Double(suspension.maxNanoseconds) / 1000, suspension.count)
-            let within = p99 <= suspensionP99ResolvableNs && suspension.maxNanoseconds <= suspensionMaxBudgetNs
+            let judgesP99 = suspension.count >= minimumSuspensionsForP99
+            let within = (!judgesP99 || p99 <= suspensionP99ResolvableNs) && suspension.maxNanoseconds <= suspensionMaxBudgetNs
             if !inputs.budgetApplies {
                 return CriterionResult(number: 2, name: name, status: .informational, detail: detail + "; the budget is for A12 and newer, so not gated here")
             }
-            return CriterionResult(number: 2, name: name, status: within ? .pass : .fail, detail: detail)
+            let note = judgesP99 ? "" : "; under \(minimumSuspensionsForP99) suspensions the p99 is the largest one, so only the max is judged"
+            return CriterionResult(number: 2, name: name, status: within ? .pass : .fail, detail: detail + note)
         }
 
         static func noSuspendedStall(_ inputs: Inputs) -> CriterionResult {
