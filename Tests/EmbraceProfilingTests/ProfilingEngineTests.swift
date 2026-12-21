@@ -8,6 +8,7 @@
     import Darwin
     import EmbraceProfilingSampler
     import EmbraceProfilingTestSupport
+    import EmbraceProfilingTestSupportSwift
     import XCTest
 
     final class ProfilingEngineTests: XCTestCase {

@@ -7,6 +7,7 @@
     @testable import EmbraceProfiling
     import EmbraceProfilingSampler
     import EmbraceProfilingTestSupport
+    import EmbraceProfilingTestSupportSwift
     import XCTest
 
     final class ProfilingEnginePauseTests: XCTestCase {

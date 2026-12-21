@@ -1247,7 +1247,8 @@ recursion and entered the spin loop.
 `emb_sampler_inject_fault_for_testing` and `emb_sampler_set_main_thread_for_testing`, and, since the
 ring buffer became opaque (RB-10), accessors into it (`emb_ring_buffer_*_for_testing`) and
 `emb_profile_store_reset`, which the engine never calls.
-`ProfilingEngine+Testing.swift` exposes buffer and reset helpers. The injected fault reason is copied
+`ProfilingEngine+Testing.swift` (target `EmbraceProfilingTestSupportSwift`, shared by the unit and
+stress test targets) exposes buffer and reset helpers. The injected fault reason is copied
 into a static buffer, so Swift can pass a temporary string. The declarations and the extension are
 kept out of the production modules' public headers; the C functions are defined in the sampler
 module (`emb_sampler.c`, `emb_ring_buffer.c`, `emb_profile_store.c`).

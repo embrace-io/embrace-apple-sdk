@@ -354,6 +354,7 @@ let package = Package(
                 "EmbraceProfilingSampler",
                 "EmbraceProfilingTestSupport",
                 "EmbraceProfilingTestSupportNoFP",
+                "EmbraceProfilingTestSupportSwift",
                 .product(name: "Recording", package: "KSCrash")
             ]
         ),
@@ -361,6 +362,13 @@ let package = Package(
             name: "EmbraceProfilingTestSupport",
             dependencies: ["EmbraceProfilingSampler"],
             path: "Tests/EmbraceProfilingTestSupport"
+        ),
+        // The engine's Swift test helpers (resetForTesting and friends), shared by the profiling test
+        // targets. It reaches the engine's internals through `@testable import`, as TestSupport does.
+        .target(
+            name: "EmbraceProfilingTestSupportSwift",
+            dependencies: ["EmbraceProfiling", "EmbraceProfilingSampler", "EmbraceProfilingTestSupport"],
+            path: "Tests/EmbraceProfilingTestSupportSwift"
         ),
         .target(
             name: "EmbraceProfilingTestSupportNoFP",
