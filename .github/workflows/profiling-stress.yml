@@ -1,8 +1,9 @@
 name: Profiling Stress Tests
 
-# Long-running stress suites for EmbraceProfiling (S1 kill-and-recover fuzz, and later S2-S4). They
-# skip in the PR test matrix, which pays only for compiling them. Here they run nightly, on demand,
-# and on a pull request labeled `ci:stress` (only users with write or triage access can add labels).
+# Long-running stress suites for EmbraceProfiling (S1 kill-and-recover fuzz, S2 API model fuzz, and
+# later S3-S4). They skip in the PR test matrix, which pays only for compiling them. Here they run
+# nightly, on demand, and on a pull request labeled `ci:stress` (only users with write or triage access
+# can add labels). Each suite is its own job, so they run side by side.
 on:
   workflow_dispatch: {}
   schedule:
@@ -19,15 +20,30 @@ concurrency:
 
 jobs:
   profiling-stress:
-    name: Profiling stress (macOS, Xcode ${{ matrix.xcode }})
+    name: Profiling stress ${{ matrix.suite }} (macOS, Xcode ${{ matrix.xcode }}, sanitizer ${{ matrix.sanitizer }})
     if: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:stress') }}
-    # The S1 shards stop starting iterations at 90 s each (about 9 minutes of tests for 8 shards),
-    # and `swift test` has no per-test allowance, so this cap is the backstop for a hang.
+    # The S1 shards and the S2 methods stop starting iterations or sequences at 90 s each (at most about
+    # 9 and 13 minutes of tests; S2 takes about 6 on a fast runner), and `swift test` has no per-test
+    # allowance, so this cap is the backstop for a hang.
     timeout-minutes: 30
     runs-on: macos-26
+    # The TSan row may fail for now. The sampler creates its worker with pthread_create_suspended_np,
+    # which TSan does not intercept, so a TSan build crashes in TSan's runtime at the first sampler start
+    # (the unit tests too). Once the fix for that is on this workflow's base branch, make the row required
+    # by dropping this line. The README also warns that TSan may hang on a thread suspended while it holds
+    # TSan's runtime lock; the log names the test that hung.
+    continue-on-error: ${{ matrix.sanitizer == 'thread' }}
     strategy:
+      fail-fast: false
       matrix:
         xcode: ["26.6"]
+        suite: [KillRecoverFuzzTests, ModelFuzzTests]
+        sanitizer: [none]
+        include:
+          # S2 once under ThreadSanitizer, with 3 sequences per method instead of the nightly budget.
+          - xcode: "26.6"
+            suite: ModelFuzzTests
+            sanitizer: thread
 
     steps:
       - name: Select Xcode
@@ -46,17 +62,25 @@ jobs:
       - name: Run profiling stress tests
         env:
           EMBRACE_RUN_STRESS: "1"
-          # A failing iteration saves its session files, the helper's log and events here.
+          # A failing S1 iteration saves its session files, the helper's log and events here; a failing S2
+          # sequence saves its op log.
           EMBRACE_STRESS_ARTIFACTS: ${{ runner.temp }}/embrace-stress
+          SUITE: ${{ matrix.suite }}
+          SANITIZER: ${{ matrix.sanitizer }}
         run: |
           set -o pipefail
-          swift test --filter EmbraceProfilingStressTests 2>&1 | tee stress.log
+          args=(--filter "EmbraceProfilingStressTests.${SUITE}")
+          if [[ "${SANITIZER}" == "thread" ]]; then
+            args+=(--sanitize=thread)
+            export EMBRACE_S2_SEQUENCES=3
+          fi
+          swift test "${args[@]}" 2>&1 | tee stress.log
 
       - name: Upload failing iterations
         if: failure() || cancelled()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: profiling-stress-xcode${{ matrix.xcode }}
+          name: profiling-stress-${{ matrix.suite }}-${{ matrix.sanitizer }}-xcode${{ matrix.xcode }}
           path: |
             ${{ runner.temp }}/embrace-stress
             stress.log

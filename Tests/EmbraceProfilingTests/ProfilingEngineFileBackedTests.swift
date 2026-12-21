@@ -6,6 +6,7 @@
 
     import EmbraceProfilingSampler
     import EmbraceProfilingTestSupport
+    import EmbraceProfilingTestSupportSwift
     import Foundation
     import XCTest
 

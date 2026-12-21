@@ -8,13 +8,17 @@
     import EmbraceProfilingTestSupport
     import Foundation
 
+    /// Test-only helpers shared by the profiling test targets (`EmbraceProfilingTests` and
+    /// `EmbraceProfilingStressTests`). A regular target, so it can be imported by both; it reaches the
+    /// engine's internals through `@testable import`, which needs a build with testability enabled, as
+    /// every test build has.
     extension ProfilingEngine {
 
         /// TEST-ONLY: Allocate the ring buffer without starting the sampler.
         /// Allows writing synthetic data via ``writeSampleForTesting(timestamp:frames:)``
         /// then reading via ``retrieveSamples(from:through:)``.
         /// Acquires the backing gate. Returns false on allocation failure or gate contention.
-        func allocateBufferForTesting(
+        public func allocateBufferForTesting(
             configuration: ProfilingConfiguration = .default
         ) -> Bool {
             guard acquireBackingGate() else { return false }
@@ -37,7 +41,7 @@
         }
 
         /// TEST-ONLY: Whether ``state`` is `.faulted`, whatever the reason.
-        var isFaultedForTesting: Bool {
+        public var isFaultedForTesting: Bool {
             if case .faulted = state { return true }
             return false
         }
@@ -45,15 +49,19 @@
         /// TEST-ONLY: Write a synthetic sample directly to the ring buffer.
         /// Buffer must have been allocated (via ``allocateBufferForTesting(configuration:)`` or ``start(configuration:storage:paused:)``).
         /// Does NOT acquire the gate. Caller must ensure no concurrent access.
-        func writeSampleForTesting(timestamp: UInt64, frames: [UInt],
-                                   threadState: UInt8 = 0, flags: UInt8 = 0) -> Bool {
+        public func writeSampleForTesting(
+            timestamp: UInt64,
+            frames: [UInt],
+            threadState: UInt8 = 0,
+            flags: UInt8 = 0
+        ) -> Bool {
             guard let ringBuffer else { return false }
 
             return frames.withUnsafeBufferPointer { buf in
                 guard let baseAddress = buf.baseAddress else { return false }
                 return baseAddress.withMemoryRebound(to: uintptr_t.self, capacity: frames.count) { ptr in
-                    emb_ring_buffer_write(ringBuffer, timestamp, ptr, frames.count,
-                                          threadState, flags) == EMB_RING_WRITE_OK
+                    emb_ring_buffer_write(ringBuffer, timestamp, ptr, frames.count, threadState, flags)
+                        == EMB_RING_WRITE_OK
                 }
             }
         }
@@ -64,7 +72,7 @@
         /// as the sampler's target (a test may have cleared it or pointed it at a test thread).
         /// Acquires the backing gate. Also clears the sampler's race hooks; a worker a hook is holding
         /// must be released by its test first.
-        func resetForTesting() {
+        public func resetForTesting() {
             emb_sampler_set_start_hook_for_testing(nil)
             emb_sampler_set_worker_starting_hook_for_testing(nil)
             emb_sampler_stop()
@@ -96,7 +104,7 @@
 
         /// TEST-ONLY: Point the sampler's cached main-thread port back at the real main thread,
         /// resolving it on the main thread. Call only while the sampler is inactive.
-        static func recacheMainThreadForTesting() {
+        public static func recacheMainThreadForTesting() {
             let recache = {
                 let main = pthread_self()
                 emb_sampler_set_main_thread_for_testing(pthread_mach_thread_np(main), main)

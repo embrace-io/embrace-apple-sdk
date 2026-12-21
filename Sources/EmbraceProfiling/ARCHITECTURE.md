@@ -733,8 +733,9 @@ A short list. [DECISIONS.md](DECISIONS.md) has the reasoning, the alternatives a
   (in `emb_profile_store.c`). It also provides a helper thread the walker tests sample in place of the real main
   thread. The `NoFP` variant builds the helper with `-fomit-frame-pointer`, which is effective on
   x86_64 and suppressed by the ABI on arm64; it is for comparing frame-pointer and fallback walks.
-  `ProfilingEngine+Testing.swift` adds hermetic helpers (`allocateBufferForTesting`,
-  `writeSampleForTesting`, `resetForTesting`).
+  `ProfilingEngine+Testing.swift`, in the Swift target `EmbraceProfilingTestSupportSwift` that
+  `EmbraceProfilingTests` and `EmbraceProfilingStressTests` share, adds hermetic helpers
+  (`allocateBufferForTesting`, `writeSampleForTesting`, `resetForTesting`).
 - Benchmarks (`StackWalkerBenchmarks`, `FallbackBenchmarks`) are `XCTestCase.measure` based and run
   under the normal test commands. The fallback benchmarks use KSCrash's `Recording` product, which
   no production profiling target links, only `EmbraceProfilingTests`.
