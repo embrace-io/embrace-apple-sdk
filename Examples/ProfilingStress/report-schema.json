@@ -410,6 +410,46 @@
             "file"
           ],
           "type" : "string"
+        },
+        "workerPolicy" : {
+          "additionalProperties" : false,
+          "properties" : {
+            "applied" : {
+              "enum" : [
+                "initiated",
+                "interactive",
+                "realtime"
+              ],
+              "type" : "string"
+            },
+            "realtimeAtExit" : {
+              "type" : "boolean"
+            },
+            "realtimeComputationNanoseconds" : {
+              "type" : "integer"
+            },
+            "realtimeConstraintNanoseconds" : {
+              "type" : "integer"
+            },
+            "realtimeKernReturn" : {
+              "type" : "integer"
+            },
+            "realtimePeriodNanoseconds" : {
+              "type" : "integer"
+            },
+            "requested" : {
+              "enum" : [
+                "initiated",
+                "interactive",
+                "realtime"
+              ],
+              "type" : "string"
+            }
+          },
+          "required" : [
+
+          ],
+          "type" : "object"
         }
       },
       "required" : [

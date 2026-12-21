@@ -18,21 +18,39 @@
         case abort
     }
 
-    /// The fields of `-ProfConfig <json>`: any `ProfilingConfiguration` field, by its Swift name.
+    /// How the engine's worker thread is scheduled: the `-ProfWorkerPolicy` launch argument, through the engine's
+    /// test-only switch, to compare policies. Without one, a run leaves the engine at its own default, `interactive`
+    /// (the engine's DECISIONS.md SA-17).
+    public enum WorkerPolicy: String, Codable, CaseIterable, Sendable, SchemaEnum {
+        /// `QOS_CLASS_USER_INITIATED`, one tier below the main thread.
+        case initiated
+        /// `QOS_CLASS_USER_INTERACTIVE`, the main thread's QoS and the engine's default.
+        case interactive
+        /// A time-constraint (realtime) policy on the worker's Mach thread.
+        case realtime
+    }
+
+    /// The fields of `-ProfConfig <json>`: any `ProfilingConfiguration` field, by its Swift name, and `workerPolicy`.
     public struct ConfigurationOverrides: Codable, Equatable, Sendable {
         /// The keys `-ProfConfig` accepts; any other is an error, not silently ignored.
-        public static let keys: Set<String> = ["samplingIntervalMs", "minSamplingIntervalMs", "maxFramesPerSample", "bufferCapacityBytes"]
+        public static let keys: Set<String> = ["samplingIntervalMs", "minSamplingIntervalMs", "maxFramesPerSample", "bufferCapacityBytes", "workerPolicy"]
 
         public var samplingIntervalMs: UInt32?
         public var minSamplingIntervalMs: UInt32?
         public var maxFramesPerSample: UInt32?
         public var bufferCapacityBytes: UInt32?
+        /// Not a `ProfilingConfiguration` field: the engine's test-only worker scheduling (``WorkerPolicy``).
+        public var workerPolicy: WorkerPolicy?
 
-        public init(samplingIntervalMs: UInt32? = nil, minSamplingIntervalMs: UInt32? = nil, maxFramesPerSample: UInt32? = nil, bufferCapacityBytes: UInt32? = nil) {
+        public init(
+            samplingIntervalMs: UInt32? = nil, minSamplingIntervalMs: UInt32? = nil, maxFramesPerSample: UInt32? = nil, bufferCapacityBytes: UInt32? = nil,
+            workerPolicy: WorkerPolicy? = nil
+        ) {
             self.samplingIntervalMs = samplingIntervalMs
             self.minSamplingIntervalMs = minSamplingIntervalMs
             self.maxFramesPerSample = maxFramesPerSample
             self.bufferCapacityBytes = bufferCapacityBytes
+            self.workerPolicy = workerPolicy
         }
     }
 
@@ -47,6 +65,7 @@
         case crashKind = "CrashKind"
         case reportDirectory = "ReportDir"
         case seed = "Seed"
+        case workerPolicy = "WorkerPolicy"
 
         /// The launch argument: `-ProfIntervalMs`.
         public var argument: String { "-Prof" + rawValue }
@@ -112,13 +131,19 @@
         public var seed: UInt64?
         /// Where the scenario name came from: `arguments`, `environment`, `appGroup`, `json` or `api`.
         public var source: String
+        /// `-ProfWorkerPolicy`: the engine worker's scheduling, overriding `-ProfConfig`'s `workerPolicy`.
+        public var workerPolicy: WorkerPolicy?
 
         public static let defaultDurationSeconds: Double = 10
+
+        /// The worker policy the run asks for: `-ProfWorkerPolicy`, then `-ProfConfig`'s. Nil asks for none, so the
+        /// engine runs its own default.
+        public var resolvedWorkerPolicy: WorkerPolicy? { workerPolicy ?? configOverrides.workerPolicy }
 
         public init(
             scenario: String? = nil, durationSeconds: Double = HarnessOptions.defaultDurationSeconds, samplingIntervalMs: UInt32? = nil,
             storage: StorageKind = .memory, configOverrides: ConfigurationOverrides = ConfigurationOverrides(), exitWhenDone: Bool = false,
-            crashKind: CrashKind = .sigkill, reportDirectory: String? = nil, seed: UInt64? = nil, source: String = "api"
+            crashKind: CrashKind = .sigkill, reportDirectory: String? = nil, seed: UInt64? = nil, source: String = "api", workerPolicy: WorkerPolicy? = nil
         ) {
             self.scenario = scenario
             self.durationSeconds = durationSeconds
@@ -130,6 +155,7 @@
             self.reportDirectory = reportDirectory
             self.seed = seed
             self.source = source
+            self.workerPolicy = workerPolicy
         }
 
         /// The engine configuration: the engine's defaults, then `-ProfConfig`, then `-ProfIntervalMs`.
@@ -198,6 +224,7 @@
             if let found = lookup(.crashKind) { options.crashKind = try parseEnum(found.value, key: HarnessOptionKey.crashKind.argument) }
             if let found = lookup(.reportDirectory) { options.reportDirectory = found.value.isEmpty ? nil : found.value }
             if let found = lookup(.seed) { options.seed = try parseUInt64(found.value, key: HarnessOptionKey.seed.argument) }
+            if let found = lookup(.workerPolicy) { options.workerPolicy = try parseEnum(found.value, key: HarnessOptionKey.workerPolicy.argument) }
             return options
         }
 
@@ -283,6 +310,9 @@
             if let value = try string(HarnessOptionKey.crashKind.jsonKey) { options.crashKind = try parseEnum(value, key: HarnessOptionKey.crashKind.jsonKey) }
             options.reportDirectory = try string("reportDir")
             if let value = try string(HarnessOptionKey.seed.jsonKey) { options.seed = try parseUInt64(value, key: HarnessOptionKey.seed.jsonKey) }
+            if let value = try string(HarnessOptionKey.workerPolicy.jsonKey) {
+                options.workerPolicy = try parseEnum(value, key: HarnessOptionKey.workerPolicy.jsonKey)
+            }
 
             var app = AppFields()
             app.appName = try string("appName")
