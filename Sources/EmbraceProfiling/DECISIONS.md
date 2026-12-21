@@ -898,7 +898,7 @@ not ours, so `.finalized` means `finalizeStorage()` ran.
 ### PS-4. Class B file protection and write-once metadata
 
 **Decision.** On data-protection platforms the file gets protection class B
-(`NSFileProtectionCompleteUnlessOpen`); not applied on macOS. The metadata page is `mprotect`ed
+(`NSFileProtectionCompleteUnlessOpen`); not applied on macOS or the simulator. The metadata page is `mprotect`ed
 read-only after create, with a `PROT_NONE` guard page between the data region and the footer.
 
 **Why.** Class B lets the open file keep accepting writes after the screen locks. The guard page and
@@ -913,7 +913,10 @@ file's lifetime. A file that stays in class A (for example under a `NSFileProtec
 default) would fault the sampler's writes once the device locks, so on a device the create checks
 the class it set and fails rather than run with it: a failed `F_SETPROTECTIONCLASS` is an error (except
 where the platform has no data protection), and the create reads the class back and fails, removing the
-file, if it is class A. The failure is reported as the `protection` stage (PS-17).
+file, if it is class A. The failure is reported as the `protection` stage (PS-17). The simulator used to
+set the class best-effort; it now sets none, because it runs on the Mac's own volume, where class B is real:
+once the Mac locked, a closed session file could not be reopened (`EPERM`), so recovery tests failed
+whenever the build Mac was locked.
 
 **Status.** In effect; the class check is from commit "Check the session file's data-protection class".
 Source: [#652 body](https://github.com/embrace-io/embrace-apple-sdk/pull/652),

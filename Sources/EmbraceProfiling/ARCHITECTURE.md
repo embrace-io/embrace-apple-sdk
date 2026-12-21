@@ -335,12 +335,13 @@ section covers only how the engine and the store drive it.
 - The file is `<directory>/<sessionId.hexString>.embprof` (32 lowercase hex digits), opened `O_CREAT | O_TRUNC |
   O_NOFOLLOW`, mode 0600, and pre-sized once with `ftruncate` to `data_capacity + footer_bytes`. It is
   never appended to.
-- On data-protection platforms (everything but macOS) the file is put in protection class B
+- On data-protection devices (everything but macOS and the simulator) the file is put in protection class B
   (`F_SETPROTECTIONCLASS`), so an open file keeps accepting writes while the device is locked. On a
   device the create fails with stage `protection` if the class cannot be set (other than `ENOTSUP` or
   `EINVAL`, which mean the volume has no data protection), or if the file then reads back as class A,
-  since a write into a class A mapping would fault the sampler once the device locks. On the simulator
-  the set stays best-effort.
+  since a write into a class A mapping would fault the sampler once the device locks. The simulator
+  sets no class: it runs on the Mac's volume, where class B is real and follows the Mac's lock state, so
+  a locked Mac made closed session files unopenable (`EPERM`) and recovery tests fail.
 - One anonymous `PROT_NONE` reservation of `2 x data_capacity + guard + footer` bytes is carved up with
   `MAP_FIXED` file mappings, in this order: the data region (file offset 0), a second mapping of the same
   file range (the alias that gives the ring its double-mapped layout over a single region of the file), a

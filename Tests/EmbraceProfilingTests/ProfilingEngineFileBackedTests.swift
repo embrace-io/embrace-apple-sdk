@@ -71,7 +71,7 @@
 
             let sessions = try ProfilingEngine.shared.recoverableSessions(in: dir)
             XCTAssertEqual(sessions.count, 1)
-            let handle = try! XCTUnwrap(sessions.first)
+            let handle = try XCTUnwrap(sessions.first)
             XCTAssertEqual(handle.sessionId, id)
             XCTAssertEqual(handle.status, .recoverable)
             XCTAssertGreaterThan(handle.byteSize, 0)
@@ -106,9 +106,9 @@
             return (path, base)
         }
 
-        func test_recover_cleanFile_isComplete() {
+        func test_recover_cleanFile_isComplete() throws {
             _ = makeTwoRecordCrashedSessionFile(id: sessionID(0xC1))
-            let handle = try! XCTUnwrap(ProfilingEngine.shared.recoverableSessions(in: dir).first)
+            let handle = try XCTUnwrap(ProfilingEngine.shared.recoverableSessions(in: dir).first)
 
             guard case let .recovered(result, isComplete) = ProfilingEngine.shared.recover(handle) else {
                 return XCTFail("expected .recovered")
@@ -135,10 +135,10 @@
             XCTAssertFalse(isComplete, "the torn record was before write_pos")
         }
 
-        func test_recover_exposesRecordFlags() {
+        func test_recover_exposesRecordFlags() throws {
             makeCrashedSessionFile(id: sessionID(0xF1), frames: [0x11], ts: 100,
                                    flags: UInt8(EMB_RECORD_FLAG_TRUNCATED | EMB_RECORD_FLAG_IDLE))
-            let handle = try! XCTUnwrap(ProfilingEngine.shared.recoverableSessions(in: dir).first)
+            let handle = try XCTUnwrap(ProfilingEngine.shared.recoverableSessions(in: dir).first)
 
             guard case let .recovered(result, _) = ProfilingEngine.shared.recover(handle) else {
                 return XCTFail("expected .recovered")
@@ -167,18 +167,18 @@
             XCTAssertNotEqual(errno, 0)
         }
 
-        func test_recoverableSessions_listsFinalizedFileAsFinalized() {
+        func test_recoverableSessions_listsFinalizedFileAsFinalized() throws {
             // A finalized (cleanly-stopped) file: listed with .finalized status, recover → .finalized.
             let path = self.path(of: sessionID(0xCD))
             var err: Int32 = 0
-            let store = try! XCTUnwrap(emb_profile_store_create(path, 256 * 1024, storeSessionId, &err, nil))
+            let store = try XCTUnwrap(emb_profile_store_create(path, 256 * 1024, storeSessionId, &err, nil))
             [0x11 as UInt].withUnsafeBufferPointer {
                 _ = emb_ring_buffer_write(emb_profile_store_buffer(store), 100, $0.baseAddress, 1, 1, 0)
             }
             emb_profile_store_finalize(store)  // version-0 tombstone
             emb_profile_store_destroy(store)
 
-            let handle = try! XCTUnwrap(ProfilingEngine.shared.recoverableSessions(in: dir).first)
+            let handle = try XCTUnwrap(ProfilingEngine.shared.recoverableSessions(in: dir).first)
             XCTAssertEqual(handle.status, .finalized)
             guard case .finalized = ProfilingEngine.shared.recover(handle) else {
                 return XCTFail("finalized file should recover as .finalized")
@@ -235,9 +235,9 @@
             XCTAssertTrue(try ProfilingEngine.shared.recoverableSessions(in: dir).isEmpty)
         }
 
-        func test_delete_removesSessionFile() {
+        func test_delete_removesSessionFile() throws {
             makeCrashedSessionFile(id: sessionID(0xDE), frames: [0x1], ts: 1)
-            let handle = try! XCTUnwrap(ProfilingEngine.shared.recoverableSessions(in: dir).first)
+            let handle = try XCTUnwrap(ProfilingEngine.shared.recoverableSessions(in: dir).first)
 
             XCTAssertEqual(ProfilingEngine.shared.delete(handle), .deleted)
             XCTAssertFalse(FileManager.default.fileExists(atPath: handle.url.path))
@@ -277,7 +277,7 @@
         /// file-backed (paused, so still active) session with a sample, call finalizeStorage() while
         /// active, then tear down without finalizing and confirm the session is STILL recoverable —
         /// proving the call was a no-op. (Without the guard, recovery would return FINALIZED instead.)
-        func test_finalizeStorage_whileActive_isNoOp_sessionStaysRecoverable() {
+        func test_finalizeStorage_whileActive_isNoOp_sessionStaysRecoverable() throws {
             let engine = ProfilingEngine.shared
             let sid = sessionID(0x5A)
 
@@ -293,7 +293,7 @@
 
             // Still recoverable (version 1) → finalize while active was a no-op. Were it not, the file
             // would be tombstoned (.finalized) and recover would return nothing.
-            let handle = try! XCTUnwrap(engine.recoverableSessions(in: dir).first)
+            let handle = try XCTUnwrap(engine.recoverableSessions(in: dir).first)
             XCTAssertEqual(handle.status, .recoverable)
             guard case let .recovered(result, _) = engine.recover(handle) else {
                 return XCTFail("session should still be recoverable; finalize while active must be a no-op")
@@ -308,7 +308,7 @@
         /// The session is stopped and its worker reaped before the fault is injected. Injecting it into a
         /// live worker would leak that worker past resetForTesting(), where it would wake into the next
         /// test's state machine; what finalizeStorage() sees (FAULTED, no worker, store mapped) is the same.
-        func test_finalizeStorage_afterFault_isNoOp_sessionStaysRecoverable() {
+        func test_finalizeStorage_afterFault_isNoOp_sessionStaysRecoverable() throws {
             let engine = ProfilingEngine.shared
             let sid = sessionID(0xFA)
 
@@ -327,7 +327,7 @@
             XCTAssertEqual(engine.finalizeStorage(), .faulted)  // faulted → must leave the session recoverable
             engine.resetForTesting()  // tears down the store (file persists), clears the fault and active name
 
-            let handle = try! XCTUnwrap(engine.recoverableSessions(in: dir).first)
+            let handle = try XCTUnwrap(engine.recoverableSessions(in: dir).first)
             XCTAssertEqual(handle.status, .recoverable)
             guard case let .recovered(result, _) = engine.recover(handle) else {
                 return XCTFail("session should still be recoverable; finalize after a fault must be a no-op")
