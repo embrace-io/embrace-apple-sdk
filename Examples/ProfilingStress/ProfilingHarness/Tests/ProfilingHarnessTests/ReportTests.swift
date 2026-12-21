@@ -11,13 +11,23 @@
 
         /// report-schema.json is generated from Report.swift. When this fails, regenerate it:
         /// `swift run --package-path Examples/ProfilingStress/ProfilingHarness profharness-schema > Examples/ProfilingStress/report-schema.json`
+        ///
+        /// The text is compared only on macOS, where the file is generated. On the iOS 17.5 simulator `JSONEncoder`'s
+        /// `.sortedKeys` orders keys case-insensitively and numerically (`p99Nanoseconds` before `p999Nanoseconds`,
+        /// `pingsAnswered` before `pingSendFailures`), unlike macOS and iOS 18.6 and later, so the same schema comes out
+        /// with some keys in another order. Everywhere the parsed schemas must match.
         func test_committedSchema_matchesReportSwift() throws {
             let generated = try ReportSchema.json()
             let committed = try SchemaValidator.committedSchemaText()
-            if generated != committed {
+            let generatedObject = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(generated.utf8)) as? NSDictionary)
+            let committedObject = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(committed.utf8)) as? NSDictionary)
+            if generatedObject != committedObject {
                 print("report-schema.json is out of date; the generated schema is:\n\(generated)")
             }
-            XCTAssertEqual(generated, committed, "report-schema.json drifted from Report.swift; regenerate it with `swift run profharness-schema`")
+            XCTAssertEqual(generatedObject, committedObject, "report-schema.json drifted from Report.swift; regenerate it with `swift run profharness-schema`")
+            #if os(macOS)
+                XCTAssertEqual(generated, committed, "report-schema.json is not the generator's exact text; regenerate it with `swift run profharness-schema`")
+            #endif
         }
 
         func test_example_roundTripsAndMatchesTheSchema() throws {
