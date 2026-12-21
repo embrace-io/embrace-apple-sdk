@@ -30,6 +30,17 @@
 extern "C" {
 #endif
 
+// MARK: - Code that runs while the target thread is suspended
+
+/// Marks a function that runs while the sampler holds the target thread suspended (the stack walk and
+/// the sampler's capture step) as uninstrumented by ThreadSanitizer and AddressSanitizer. That code
+/// reads another thread's stack while it is suspended. TSan cannot see the ordering thread_suspend
+/// gives, so it reports races on that stack, and its reporting or tracing may need a runtime lock the
+/// suspended thread holds, which deadlocks. ASan may trip on the redzones of that stack. Kept off
+/// everything else, so the sanitizers still check the state machine, start and stop, and the ring
+/// buffer. No effect on builds without a sanitizer. See DECISIONS.md SA-16.
+#define EMB_SUSPENDED_THREAD_NO_SANITIZE __attribute__((no_sanitize("thread", "address")))
+
 // MARK: - Ring buffer
 
 /// Control block holding the writer/reader positions. Relocated out of

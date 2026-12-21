@@ -536,7 +536,26 @@ worker. A suspended worker cannot reach `ZOMBIE` before the store, and the `thre
 the store before the worker's first instruction. A "handle published" flag the worker waits on was the
 alternative; creating the thread suspended needs no wait in the worker.
 
-**Status.** In effect. Source: commit "Store the worker handle before the worker can run".
+ThreadSanitizer and AddressSanitizer builds are the exception. Both runtimes intercept
+`pthread_create` but not `pthread_create_suspended_np`, so neither registers a worker created
+suspended. TSan's Darwin thread-creation hook registers only threads it finds running their own
+creation event (GCD workers), so the worker has no TSan thread state and crashes in the runtime on its
+first instrumented access. ASan's `pthread_join` interceptor only knows threads its `pthread_create`
+interceptor made, so the reaper's join aborts with "Joining already joined thread". Under
+`__has_feature(thread_sanitizer)` or `__has_feature(address_sanitizer)` (`EMB_SAMPLER_GATED_CREATE`),
+`emb_sampler_start` therefore creates the worker with plain `pthread_create` while holding a mutex, the
+start gate, and unlocks it where it would otherwise call `thread_resume`, after storing `g_worker`. The
+worker locks and unlocks the gate as its first act, so it still cannot run before the store. Unlocking
+cannot fail, so these builds have no resume-failure fault, and `err_out` is never 0 there. Production
+builds keep the suspended create. The check is at compile time, so it covers the engine built from source
+in a sanitized app (SwiftPM compiles packages with the app's sanitizer). A prebuilt, unsanitized binary of
+the engine loaded into a sanitized app would still take the suspended create and hit the crash or abort;
+the profiling modules aren't in the SDK's prebuilt XCFrameworks today, and if they are added, the engine
+should detect the sanitizer runtime at start (for example `dlsym(RTLD_DEFAULT, "__tsan_init")`) instead.
+
+**Status.** In effect. Source: commits "Store the worker handle before the worker can run", "Gate
+the sampler worker on a mutex under ThreadSanitizer" and "Gate the sampler worker under
+AddressSanitizer too".
 
 ### SA-13. Each start failure has its own result, and one validator holds the config rules
 
@@ -589,6 +608,30 @@ costs nothing.
 **Status.** In effect. Approximate: read before the sampler's own suspend, so a suspension that starts
 in between is missed. Source: commit "Walk through Swift async frames and flag externally suspended
 samples".
+
+### SA-16. Code that runs while the main thread is suspended is not instrumented by TSan or ASan
+
+**Decision.** `emb_stack_walk` and the sampler's capture step (`sampler_capture_suspended`: the
+timestamp, the walk and the fallback call) carry `__attribute__((no_sanitize("thread", "address")))` through `EMB_SUSPENDED_THREAD_NO_SANITIZE`.
+Nothing else does: the state machine, start and stop, the pre-suspend `thread_info` read and the ring
+write, which runs after the resume, stay instrumented. The capture step's outputs are initialised
+before `thread_suspend`, so no instrumented store runs in the window on the success path. The
+resume-failure branch still runs instrumented with the main thread suspended (its fault-recording
+atomics go through TSan's hooks); that path is terminal for the session. The fallback walker is the
+caller's code and keeps whatever instrumentation it was built with.
+
+**Why.** That code reads another thread's stack while it is suspended. TSan cannot see the ordering
+`thread_suspend` gives, so it reported a race on nearly every sample (the walker's reads against
+whatever main-thread code last wrote that stack slot), and printing a report, or other runtime work,
+may need a lock the suspended thread holds: TSan test runs hung intermittently in tests that run the
+real sampler. ASan may trip on the redzones of the suspended thread's stack. Instrumenting it therefore
+only gives false reports and can deadlock.
+
+**Status.** In effect, for sanitizer builds only; production code is unchanged. With it, the walker's
+reports are gone and two TSan runs each on macOS and the iOS simulator finished without a hang. Clang
+still emits TSan's function entry and exit hooks in a `no_sanitize("thread")` function that makes
+calls, and those can take the runtime's trace locks, so a hang stays possible (section 8). Source:
+commit "Leave the suspended-thread capture uninstrumented under TSan and ASan".
 
 ## 4. Swift engine
 
@@ -1346,6 +1389,12 @@ Agreed but not done:
 
 Unanswered design questions:
 
+- **TSan hooks left in the suspended window.** `no_sanitize("thread")` (SA-16) removes TSan's memory
+  checks but not its function entry and exit hooks, which can switch trace parts and take a runtime
+  lock the suspended main thread may hold. No hang was seen with it in place; if one appears,
+  `__attribute__((disable_sanitizer_instrumentation))` on the same functions removes the hooks too, at
+  the cost of every sanitizer's checks there. The caller's fallback walker keeps its own
+  instrumentation either way.
 - **Retention and cleanup.** `recoverableSessions` silently skips unknown and indeterminate files, so
   a corrupt or foreign file is never surfaced for deletion, and retention of every session file is
   the caller's. A file-backed `start` that fails removes the file it created, whether the failure

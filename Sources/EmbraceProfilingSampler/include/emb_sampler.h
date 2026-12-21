@@ -235,8 +235,10 @@ typedef enum {
 /// its permanent faulted state.
 ///
 /// @param err_out On THREAD_CREATE_FAILED, receives the error number pthread_create_suspended_np
-///                returned, or 0 if the thread was created but could not be resumed. 0 for every
-///                other result. May be NULL.
+///                returned, or 0 if the thread was created but could not be resumed. ThreadSanitizer
+///                and AddressSanitizer builds create the worker with pthread_create instead, so there
+///                it receives pthread_create's error number and is never 0. 0 for every other
+///                result. May be NULL.
 emb_sampler_start_result_t emb_sampler_start(emb_ring_buffer_t *buffer, emb_sampler_config_t config, int *err_out);
 
 /// Request the sampler to stop.

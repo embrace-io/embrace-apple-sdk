@@ -499,7 +499,8 @@ caller wins a `start` and exactly one wins the reap.
 
    FAULTED (terminal): entered from RUNNING or STOPPING when the worker hits thread_suspend or
    thread_resume failure or a ring-buffer write failure, from STARTING or STOPPING when start cannot
-   resume the worker it created suspended, and from any state on a state-machine violation. The
+   resume the worker it created suspended (sanitizer builds create it gated instead, SA-12, and have no
+   resume failure), and from any state on a state-machine violation. The
    worker thread and the frame buffer are leaked on purpose.
 ```
 
@@ -516,9 +517,11 @@ caller wins a `start` and exactly one wins the reap.
   `NO_MAIN_THREAD`, `NO_MEMORY` or `THREAD_CREATE_FAILED` (with the error number in `err_out`). The
   worker is created suspended and resumed only after its handle is stored, so a `stop()` and a reap
   that both run before `pthread_create` returns still join the right thread; if that resume fails,
-  the sampler faults instead, since the thread can then never be joined. The Swift engine maps every
-  such failure to `.samplerStartFailed` (or `.faulted`), tears down a backing it created for
-  this call (removing the session file of a file-backed one), and returns.
+  the sampler faults instead, since the thread can then never be joined. ThreadSanitizer and
+  AddressSanitizer builds, whose runtimes do not intercept the suspended create, use a gated
+  `pthread_create` instead (see DECISIONS.md SA-12). The Swift engine maps every such failure to
+  `.samplerStartFailed` (or `.faulted`), tears down a backing it created for this call (removing the
+  session file of a file-backed one), and returns.
 - **Stop.** `stop()` CASes `RUNNING` or `STARTING` to `STOPPING` and returns at once (it retries if the
   worker's own `STARTING -> RUNNING` step lands between its two attempts). The worker sees
   the new state at the top of its loop (within one interval), and moves `STOPPING -> ZOMBIE`.
@@ -629,13 +632,15 @@ other. Do not replace the gate with a kernel-ownership-tracking lock.
 **Async-safe invariants.** Inside the suspend/resume window the sampler must not allocate, take locks,
 log, call libc that can block, or call into Swift or Objective-C. Stack bounds and `thread_info` are
 resolved beforehand, the frame buffer is pre-allocated, and the ring write runs after the resume (and
-is itself async-safe).
+is itself async-safe). TSan and ASan builds leave the stack walk and the sampler's capture step
+uninstrumented, since they read the suspended thread's stack (DECISIONS.md SA-16).
 
 **State-machine ordering.** Every successful state CAS is `acq_rel`, and a failed one is `acquire`. Each
 transition hands the sampler's plain globals (the worker handle, the frame buffer, the buffer pointer
 and config) from one owner to the next, so a start that wins `STOPPED -> STARTING` must see the reaper's
 writes, and the reaper must see the worker's and starter's. The worker is created suspended and resumed
-only after its handle is stored, so no thread can reap it before the handle is visible.
+only after its handle is stored (or, in TSan and ASan builds, created behind a gate released at the same
+point, SA-12), so no thread can reap it before the handle is visible.
 
 **ARM64 ordering.** In `emb_ring_buffer_write`, a `seq_cst` fence sits between the `oldest_pos`
 release-store (eviction) and the data copy. Without it, ARM64's weak ordering could make the new data

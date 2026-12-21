@@ -9,6 +9,8 @@
 #include <mach/mach.h>
 #include <ptrauth.h>
 
+#include "emb_profiling_internal.h"
+
 // Architecture-specific thread state access.
 #if defined(__arm64__) || defined(__aarch64__)
   #define EMB_THREAD_STATE_FLAVOR  ARM_THREAD_STATE64
@@ -24,6 +26,9 @@
   #define EMB_GET_FP(s) ((void *)(s).__rbp)
 #endif
 
+// Uninstrumented under TSan and ASan: it reads the suspended thread's stack (see
+// EMB_SUSPENDED_THREAD_NO_SANITIZE).
+EMB_SUSPENDED_THREAD_NO_SANITIZE
 bool emb_stack_walk(thread_t thread,
                     const void *stack_bottom,
                     const void *stack_top,
