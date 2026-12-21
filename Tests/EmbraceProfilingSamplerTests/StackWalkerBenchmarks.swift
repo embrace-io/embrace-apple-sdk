@@ -47,7 +47,7 @@
             let port = emb_test_thread_get_port(thread)
 
             // Resolve stack bounds before suspending.
-            let pth = pthread_from_mach_thread_np(port)!
+            let pth: pthread_t = emb_test_thread_get_pthread(thread)
             let top = pthread_get_stackaddr_np(pth)
             let size = pthread_get_stacksize_np(pth)
             let stackBottom = UnsafeRawPointer(top - size)

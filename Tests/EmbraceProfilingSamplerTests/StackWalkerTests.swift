@@ -20,29 +20,88 @@
             return (UnsafeRawPointer(top - size), UnsafeRawPointer(top))
         }
 
-        /// Walk the stack of a test thread (suspends, walks, resumes).
+        /// Walk the stack of a test thread (suspends, walks, resumes). `context` describes the thread as
+        /// the walk saw it, for a failed depth assertion's message.
         private func walkTestThread(
             _ testThread: emb_test_thread_t,
             maxFrames: Int = 512
-        ) -> (success: Bool, count: Int, frames: [UInt]) {
+        ) -> (success: Bool, count: Int, frames: [UInt], context: WalkContext?) {
             let port = emb_test_thread_get_port(testThread)
-            guard let pth = pthread_from_mach_thread_np(port) else {
-                return (false, 0, [])
-            }
-            let bounds = stackBounds(for: pth)
+            let bounds = stackBounds(for: emb_test_thread_get_pthread(testThread))
 
             let suspendResult = thread_suspend(port)
             guard suspendResult == KERN_SUCCESS else {
-                return (false, 0, [])
+                return (false, 0, [], nil)
             }
 
             var frames = [UInt](repeating: 0, count: maxFrames)
             var count = 0
             let walkResult = stackWalk(port, bounds.bottom, bounds.top,
                                             &frames, maxFrames, &count)
+            let context = WalkContext(suspendedPort: port, bounds: bounds)
 
             thread_resume(port)
-            return (walkResult, count, Array(frames.prefix(count)))
+            return (walkResult, count, Array(frames.prefix(count)), context)
+        }
+
+        /// A suspended thread's registers and run state and the stack bounds a walk used, read while the
+        /// thread is still suspended. Formatting, which symbolizes the PC, happens only when a failure
+        /// message is built.
+        private struct WalkContext: CustomStringConvertible {
+            let bounds: (bottom: UnsafeRawPointer, top: UnsafeRawPointer)
+            var pc: UInt = 0, fp: UInt = 0, sp: UInt = 0, lr: UInt = 0
+            var stateResult: kern_return_t = KERN_FAILURE
+            var info = thread_basic_info_data_t()
+            var infoResult: kern_return_t = KERN_FAILURE
+
+            init(suspendedPort port: thread_t, bounds: (bottom: UnsafeRawPointer, top: UnsafeRawPointer)) {
+                self.bounds = bounds
+                #if arch(arm64)
+                    var state = arm_thread_state64_t()
+                    let flavor = thread_state_flavor_t(ARM_THREAD_STATE64)
+                #elseif arch(x86_64)
+                    var state = x86_thread_state64_t()
+                    let flavor = thread_state_flavor_t(x86_THREAD_STATE64)
+                #endif
+                #if arch(arm64) || arch(x86_64)
+                    var stateCount = mach_msg_type_number_t(
+                        MemoryLayout.size(ofValue: state) / MemoryLayout<natural_t>.size)
+                    stateResult = withUnsafeMutablePointer(to: &state) {
+                        $0.withMemoryRebound(to: natural_t.self, capacity: Int(stateCount)) {
+                            thread_get_state(port, flavor, $0, &stateCount)
+                        }
+                    }
+                #endif
+                #if arch(arm64)
+                    (pc, fp, sp, lr) = (UInt(state.__pc), UInt(state.__fp), UInt(state.__sp), UInt(state.__lr))
+                #elseif arch(x86_64)
+                    (pc, fp, sp) = (UInt(state.__rip), UInt(state.__rbp), UInt(state.__rsp))  // no link register
+                #endif
+
+                var infoCount = mach_msg_type_number_t(
+                    MemoryLayout<thread_basic_info_data_t>.size / MemoryLayout<integer_t>.size)
+                infoResult = withUnsafeMutablePointer(to: &info) {
+                    $0.withMemoryRebound(to: integer_t.self, capacity: Int(infoCount)) {
+                        thread_info(port, thread_flavor_t(THREAD_BASIC_INFO), $0, &infoCount)
+                    }
+                }
+            }
+
+            var description: String {
+                func hex(_ v: UInt) -> String { "0x" + String(v, radix: 16) }
+                var symbol = "?"
+                var dl = Dl_info()
+                if pc != 0, dladdr(UnsafeRawPointer(bitPattern: pc), &dl) != 0 {
+                    let name = dl.dli_sname.map { String(cString: $0) } ?? "?"
+                    let image = dl.dli_fname.map { String(cString: $0).split(separator: "/").last.map(String.init) ?? "?" }
+                    symbol = "\(name) in \(image ?? "?")"
+                }
+                let bottom = UInt(bitPattern: bounds.bottom), top = UInt(bitPattern: bounds.top)
+                return "thread_get_state \(stateResult): pc \(hex(pc)) (\(symbol)), fp \(hex(fp)), sp \(hex(sp)), "
+                    + "lr \(hex(lr)); stack [\(hex(bottom)), \(hex(top))), sp inside: \(sp >= bottom && sp < top), "
+                    + "fp inside: \(fp >= bottom && fp < top); thread_info \(infoResult): "
+                    + "run_state \(info.run_state), suspend_count \(info.suspend_count)"
+            }
         }
 
         // MARK: - Existing tests
@@ -57,8 +116,7 @@
             defer { emb_test_thread_destroy(testThread) }
 
             let machThread = emb_test_thread_get_port(testThread)
-            let targetPthread = try XCTUnwrap(pthread_from_mach_thread_np(machThread))
-            let bounds = stackBounds(for: targetPthread)
+            let bounds = stackBounds(for: emb_test_thread_get_pthread(testThread))
 
             // Suspend the target thread so we can safely walk its stack.
             let suspendResult = thread_suspend(machThread)
@@ -128,7 +186,7 @@
             let result = walkTestThread(t)
             XCTAssertTrue(result.success, "Walk should succeed")
             XCTAssertGreaterThanOrEqual(result.count, 10,
-                "Should capture at least 10 frames for depth-10 stack, got \(result.count)")
+                "Should capture at least 10 frames for depth-10 stack, got \(result.count); \(result.context.map(String.init(describing:)) ?? "no context")")
         }
 
         func test_stackWalk_deepStack_capturesAtLeastDepth() {
@@ -141,7 +199,7 @@
             let result = walkTestThread(t)
             XCTAssertTrue(result.success, "Walk should succeed")
             XCTAssertGreaterThanOrEqual(result.count, 100,
-                "Should capture at least 100 frames for depth-100 stack, got \(result.count)")
+                "Should capture at least 100 frames for depth-100 stack, got \(result.count); \(result.context.map(String.init(describing:)) ?? "no context")")
         }
 
         func test_stackWalk_depthIncreases_withStackDepth() {
@@ -162,7 +220,8 @@
 
             XCTAssertTrue(shallowResult.success && deepResult.success)
             XCTAssertGreaterThan(deepResult.count, shallowResult.count,
-                "Deeper stack (\(deepResult.count)) should yield more frames than shallow (\(shallowResult.count))")
+                "Deeper stack (\(deepResult.count)) should yield more frames than shallow (\(shallowResult.count)); "
+                    + "deep: \(deepResult.context.map(String.init(describing:)) ?? "no context"); shallow: \(shallowResult.context.map(String.init(describing:)) ?? "no context")")
         }
 
         func test_stackWalk_multipleWalks_consistent() {
@@ -173,11 +232,7 @@
             defer { emb_test_thread_destroy(t) }
 
             let port = emb_test_thread_get_port(t)
-            guard let pth = pthread_from_mach_thread_np(port) else {
-                XCTFail("Failed to get pthread from mach thread")
-                return
-            }
-            let bounds = stackBounds(for: pth)
+            let bounds = stackBounds(for: emb_test_thread_get_pthread(t))
 
             // Suspend once, walk multiple times.
             let suspendResult = thread_suspend(port)
@@ -220,7 +275,7 @@
             let result = walkTestThread(t, maxFrames: 5)
             XCTAssertTrue(result.success, "Walk should succeed")
             XCTAssertEqual(result.count, 5,
-                "Should capture exactly max_frames (5) frames, got \(result.count)")
+                "Should capture exactly max_frames (5) frames, got \(result.count); \(result.context.map(String.init(describing:)) ?? "no context")")
         }
 
         // MARK: - Boundary / null parameter tests
@@ -254,11 +309,7 @@
             defer { emb_test_thread_destroy(t) }
 
             let port = emb_test_thread_get_port(t)
-            guard let pth = pthread_from_mach_thread_np(port) else {
-                XCTFail("Failed to get pthread")
-                return
-            }
-            let bounds = stackBounds(for: pth)
+            let bounds = stackBounds(for: emb_test_thread_get_pthread(t))
 
             let suspendResult = thread_suspend(port)
             XCTAssertEqual(suspendResult, KERN_SUCCESS)
@@ -281,11 +332,7 @@
             defer { emb_test_thread_destroy(t) }
 
             let port = emb_test_thread_get_port(t)
-            guard let pth = pthread_from_mach_thread_np(port) else {
-                XCTFail("Failed to get pthread")
-                return
-            }
-            let bounds = stackBounds(for: pth)
+            let bounds = stackBounds(for: emb_test_thread_get_pthread(t))
 
             let suspendResult = thread_suspend(port)
             XCTAssertEqual(suspendResult, KERN_SUCCESS)
@@ -306,12 +353,7 @@
                 return
             }
             let port = emb_test_thread_get_port(t)
-            guard let pth = pthread_from_mach_thread_np(port) else {
-                XCTFail("Failed to get pthread")
-                emb_test_thread_destroy(t)
-                return
-            }
-            let bounds = stackBounds(for: pth)
+            let bounds = stackBounds(for: emb_test_thread_get_pthread(t))
 
             // Hold a send right of our own on the port across the join. The name the thread's port had
             // would otherwise be free for the kernel to hand to a new port once the thread is gone, and
@@ -324,6 +366,29 @@
                 }
             }
             emb_test_thread_destroy(t)
+            guard heldRight == KERN_SUCCESS else {
+                XCTFail("mach_port_mod_refs returned \(heldRight); without our right the name could be reused")
+                return
+            }
+
+            // pthread_join returns before the kernel has finished terminating the thread, so for a short
+            // while the port still names a live, exiting thread: thread_get_state would succeed, and the
+            // walk would read a stack that is about to be unmapped. Wait until thread_info, which reads
+            // only kernel state and never the stack, reports the thread gone, and only then walk.
+            let terminated = waitUntil(timeout: 2) {
+                var info = thread_basic_info_data_t()
+                var infoCount = mach_msg_type_number_t(
+                    MemoryLayout<thread_basic_info_data_t>.size / MemoryLayout<integer_t>.size)
+                return withUnsafeMutablePointer(to: &info) {
+                    $0.withMemoryRebound(to: integer_t.self, capacity: Int(infoCount)) {
+                        thread_info(port, thread_flavor_t(THREAD_BASIC_INFO), $0, &infoCount)
+                    }
+                } != KERN_SUCCESS
+            }
+            guard terminated else {
+                XCTFail("the joined thread's port still named a live thread 2 s after pthread_join; not walking it")
+                return
+            }
 
             var frames = [UInt](repeating: 0, count: 64)
             var count = 0
@@ -523,7 +588,7 @@
                 return
             }
             defer { emb_test_thread_destroy(t) }
-            let (success, count, frames) = walkTestThread(t)
+            let (success, count, frames, _) = walkTestThread(t)
             XCTAssertTrue(success)
             XCTAssertGreaterThan(count, 0)
             let minPlausibleAddress: UInt = 0x1_0000

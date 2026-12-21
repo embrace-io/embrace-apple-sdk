@@ -64,6 +64,10 @@ thread_t emb_test_thread_nofp_get_port(emb_test_thread_nofp_t t) {
     return t->mach_port;
 }
 
+pthread_t emb_test_thread_nofp_get_pthread(emb_test_thread_nofp_t t) {
+    return t->pthread;
+}
+
 void emb_test_thread_nofp_destroy(emb_test_thread_nofp_t t) {
     t->running = 0;
     pthread_join(t->pthread, NULL);

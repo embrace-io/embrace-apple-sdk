@@ -56,8 +56,8 @@ final class FallbackBenchmarks: XCTestCase {
                           "benchmarks run only with EMBRACE_RUN_BENCHMARKS=1")
     }
 
-    private func resolveStackBounds(port: thread_t) -> (bottom: UnsafeRawPointer, top: UnsafeRawPointer)? {
-        guard let pth = pthread_from_mach_thread_np(port) else { return nil }
+    private func resolveStackBounds(_ pth: pthread_t?) -> (bottom: UnsafeRawPointer, top: UnsafeRawPointer)? {
+        guard let pth else { return nil }
         let top = pthread_get_stackaddr_np(pth)
         let size = pthread_get_stacksize_np(pth)
         return (UnsafeRawPointer(top - size), UnsafeRawPointer(top))
@@ -70,8 +70,8 @@ final class FallbackBenchmarks: XCTestCase {
         return count
     }
 
-    private func walkWithKSCrash(port: thread_t) -> Int {
-        guard let pthread = pthread_from_mach_thread_np(port) else { return 0 }
+    private func walkWithKSCrash(_ pthread: pthread_t?) -> Int {
+        guard let pthread else { return 0 }
         var frames = [UInt](repeating: 0, count: Self.maxFrames)
         let count = captureBacktrace(thread: pthread, addresses: &frames, count: Int32(Self.maxFrames))
         return Int(count)
@@ -88,7 +88,7 @@ final class FallbackBenchmarks: XCTestCase {
         defer { emb_test_thread_destroy(thread) }
         let port = emb_test_thread_get_port(thread)
 
-        guard let bounds = resolveStackBounds(port: port) else {
+        guard let bounds = resolveStackBounds(emb_test_thread_get_pthread(thread)) else {
             XCTFail("Failed to resolve stack bounds")
             return
         }
@@ -122,14 +122,14 @@ final class FallbackBenchmarks: XCTestCase {
         XCTAssertEqual(kr, KERN_SUCCESS)
         defer { thread_resume(port) }
 
-        let frameCount = walkWithKSCrash(port: port)
+        let frameCount = walkWithKSCrash(emb_test_thread_get_pthread(thread))
         print("KSCrash walk (normal stack): \(frameCount) frames")
         XCTAssertGreaterThan(frameCount, 0,
             "KSCrash walker should capture at least 1 frame on a normal stack")
 
         measure {
             for _ in 0..<Self.kscrashWalksPerIteration {
-                _ = self.walkWithKSCrash(port: port)
+                _ = self.walkWithKSCrash(emb_test_thread_get_pthread(thread))
             }
         }
     }
@@ -147,7 +147,7 @@ final class FallbackBenchmarks: XCTestCase {
         let port = emb_test_thread_nofp_get_port(thread)
 
         XCTAssertEqual(thread_suspend(port), KERN_SUCCESS)
-        let frameCount = walkWithKSCrash(port: port)
+        let frameCount = walkWithKSCrash(emb_test_thread_nofp_get_pthread(thread))
         XCTAssertEqual(thread_resume(port), KERN_SUCCESS)
 
         XCTAssertGreaterThan(frameCount, 0, "the walker should return at least the thread's PC")
@@ -163,7 +163,7 @@ final class FallbackBenchmarks: XCTestCase {
         defer { emb_test_thread_nofp_destroy(thread) }
         let port = emb_test_thread_nofp_get_port(thread)
 
-        guard let bounds = resolveStackBounds(port: port) else {
+        guard let bounds = resolveStackBounds(emb_test_thread_nofp_get_pthread(thread)) else {
             XCTFail("Failed to resolve stack bounds")
             return
         }
@@ -204,12 +204,12 @@ final class FallbackBenchmarks: XCTestCase {
         XCTAssertEqual(kr, KERN_SUCCESS)
         defer { thread_resume(port) }
 
-        let frameCount = walkWithKSCrash(port: port)
+        let frameCount = walkWithKSCrash(emb_test_thread_nofp_get_pthread(thread))
         print("KSCrash walk (no-FP stack): \(frameCount) frames")
 
         measure {
             for _ in 0..<Self.kscrashWalksPerIteration {
-                _ = self.walkWithKSCrash(port: port)
+                _ = self.walkWithKSCrash(emb_test_thread_nofp_get_pthread(thread))
             }
         }
     }
