@@ -631,7 +631,8 @@ other. Do not replace the gate with a kernel-ownership-tracking lock.
 **Async-safe invariants.** Inside the suspend/resume window the sampler must not allocate, take locks,
 log, call libc that can block, or call into Swift or Objective-C. Stack bounds and `thread_info` are
 resolved beforehand, the frame buffer is pre-allocated, and the ring write runs after the resume (and
-is itself async-safe).
+is itself async-safe). TSan and ASan builds leave the stack walk and the sampler's capture step
+uninstrumented, since they read the suspended thread's stack (DECISIONS.md SA-16).
 
 **State-machine ordering.** Every successful state CAS is `acq_rel`, and a failed one is `acquire`. Each
 transition hands the sampler's plain globals (the worker handle, the frame buffer, the buffer pointer

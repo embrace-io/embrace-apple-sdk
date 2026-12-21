@@ -6,9 +6,6 @@
 
 #if !TARGET_OS_WATCH
 
-#include "emb_ring_buffer.h"
-#include "emb_stack_walker.h"
-
 #include <mach/mach_time.h>
 #include <mach/thread_act.h>
 #include <os/log.h>
@@ -16,6 +13,10 @@
 #include <pthread/qos.h>
 #include <stdatomic.h>
 #include <stdlib.h>
+
+#include "emb_profiling_internal.h"
+#include "emb_ring_buffer.h"
+#include "emb_stack_walker.h"
 
 static os_log_t g_profiling_log;
 
@@ -233,6 +234,51 @@ static inline bool sampler_configs_equal(const emb_sampler_config_t *a,
 _Static_assert(sizeof(emb_sampler_config_t) == 32,
     "emb_sampler_config_t size changed; update sampler_configs_equal.");
 
+/// The capture step, run while the worker holds the main thread suspended: the timestamp, the
+/// frame-pointer walk into g_stack_frames and, below min_frames, the fallback walker. Returns the
+/// number of frames to write (0 drops the sample). Async-signal-safe, like the whole suspended window.
+///
+/// A function of its own so it can be left uninstrumented by TSan and ASan, like emb_stack_walk (see
+/// EMB_SUSPENDED_THREAD_NO_SANITIZE). The fallback walker is the caller's code and keeps whatever
+/// instrumentation it was built with.
+EMB_SUSPENDED_THREAD_NO_SANITIZE
+static size_t sampler_capture_suspended(emb_fallback_stack_walker_fn fallback_walker, void *stack_bottom,
+                                        void *stack_top, uint64_t *timestamp_ns, bool *stack_truncated)
+{
+    *timestamp_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+
+    size_t frame_count = 0;
+    bool truncated = false;
+    // The return value is ignored on purpose. It is false only for bad arguments or a
+    // thread_get_state failure, which happens on process teardown or a broken runtime.
+    // Neither is worth faulting the sampler over, and nothing can be logged inside this
+    // section. frame_count reflects whatever was captured (0 on failure, and a
+    // zero-frame sample is not written); the fallback below gets a chance at it.
+    emb_stack_walk(g_main_thread, stack_bottom, stack_top, g_stack_frames, g_config.max_frames, &frame_count,
+                   &truncated);
+
+    if (frame_count < g_config.min_frames && fallback_walker != NULL) {
+        bool fb_truncated = false;
+        int result = fallback_walker(g_main_thread, g_stack_frames, (int)g_config.max_frames, &fb_truncated);
+        // A result <= 0 drops the sample: it replaces the primary walk's frames, even a few it
+        // had captured, with none, and a zero-frame sample is not written.
+        if (result < 0) {
+            frame_count = 0;
+        } else {
+            frame_count = (size_t)result;
+            // Defense-in-depth: a misbehaving fallback could over-report; clamp to the buffer
+            // capacity we handed it so the subsequent write never reads past g_stack_frames.
+            if (frame_count > g_config.max_frames) {
+                frame_count = g_config.max_frames;
+            }
+            truncated = fb_truncated;
+        }
+    }
+
+    *stack_truncated = truncated;
+    return frame_count;
+}
+
 static void *sampler_thread_func(void *arg) {
     (void)arg;
 
@@ -323,41 +369,10 @@ static void *sampler_thread_func(void *arg) {
             // - Do NOT allocate
             // - Do NOT lock
 
-            uint64_t timestamp_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-
-            size_t frame_count = 0;
+            uint64_t timestamp_ns = 0;
             bool stack_truncated = false;
-            // The return value is ignored on purpose. It is false only for bad arguments or a
-            // thread_get_state failure, which happens on process teardown or a broken runtime.
-            // Neither is worth faulting the sampler over, and nothing can be logged inside this
-            // section. frame_count reflects whatever was captured (0 on failure, and a
-            // zero-frame sample is not written); the fallback below gets a chance at it.
-            emb_stack_walk(g_main_thread,
-                           stack_bottom,
-                           stack_top,
-                           g_stack_frames,
-                           g_config.max_frames,
-                           &frame_count,
-                           &stack_truncated);
-
-            if (frame_count < g_config.min_frames && fallback_walker != NULL) {
-                bool fb_truncated = false;
-                int result = fallback_walker(g_main_thread,
-                                             g_stack_frames,
-                                             (int)g_config.max_frames,
-                                             &fb_truncated);
-                // A result <= 0 drops the sample: it replaces the primary walk's frames, even a few it
-                // had captured, with none, and a zero-frame sample is not written.
-                if (result < 0) {
-                    frame_count = 0;
-                } else {
-                    frame_count = (size_t)result;
-                    // Defense-in-depth: a misbehaving fallback could over-report; clamp to the buffer
-                    // capacity we handed it so the subsequent write never reads past g_stack_frames.
-                    if (frame_count > g_config.max_frames) { frame_count = g_config.max_frames; }
-                    stack_truncated = fb_truncated;
-                }
-            }
+            size_t frame_count =
+                sampler_capture_suspended(fallback_walker, stack_bottom, stack_top, &timestamp_ns, &stack_truncated);
 
             const kern_return_t resume_kr = thread_resume(g_main_thread);
             if (resume_kr != KERN_SUCCESS) {

@@ -605,6 +605,28 @@ costs nothing.
 in between is missed. Source: commit "Walk through Swift async frames and flag externally suspended
 samples".
 
+### SA-16. Code that runs while the main thread is suspended is not instrumented by TSan or ASan
+
+**Decision.** `emb_stack_walk` and the sampler's capture step (`sampler_capture_suspended`: the
+timestamp, the walk and the fallback call, everything between `thread_suspend` and `thread_resume`)
+carry `__attribute__((no_sanitize("thread", "address")))` through `EMB_SUSPENDED_THREAD_NO_SANITIZE`.
+Nothing else does: the state machine, start and stop, the pre-suspend `thread_info` read and the ring
+write, which runs after the resume, stay instrumented. The fallback walker is the caller's code and
+keeps whatever instrumentation it was built with.
+
+**Why.** That code reads another thread's stack while it is suspended. TSan cannot see the ordering
+`thread_suspend` gives, so it reported a race on nearly every sample (the walker's reads against
+whatever main-thread code last wrote that stack slot), and printing a report, or other runtime work,
+may need a lock the suspended thread holds: TSan test runs hung intermittently in tests that run the
+real sampler. ASan may trip on the redzones of the suspended thread's stack. Instrumenting it therefore
+only gives false reports and can deadlock.
+
+**Status.** In effect, for sanitizer builds only; production code is unchanged. With it, the walker's
+reports are gone and two TSan runs each on macOS and the iOS simulator finished without a hang. Clang
+still emits TSan's function entry and exit hooks in a `no_sanitize("thread")` function that makes
+calls, and those can take the runtime's trace locks, so a hang stays possible (section 8). Source:
+commit "Leave the suspended-thread capture uninstrumented under TSan and ASan".
+
 ## 4. Swift engine
 
 ### EN-1. A CAS gate guards engine state, never `os_unfair_lock`
@@ -1361,6 +1383,12 @@ Agreed but not done:
 
 Unanswered design questions:
 
+- **TSan hooks left in the suspended window.** `no_sanitize("thread")` (SA-16) removes TSan's memory
+  checks but not its function entry and exit hooks, which can switch trace parts and take a runtime
+  lock the suspended main thread may hold. No hang was seen with it in place; if one appears,
+  `__attribute__((disable_sanitizer_instrumentation))` on the same functions removes the hooks too, at
+  the cost of every sanitizer's checks there. The caller's fallback walker keeps its own
+  instrumentation either way.
 - **Retention and cleanup.** `recoverableSessions` silently skips unknown and indeterminate files, so
   a corrupt or foreign file is never surfaced for deletion, and retention of every session file is
   the caller's. A file-backed `start` that fails removes the file it created, whether the failure
