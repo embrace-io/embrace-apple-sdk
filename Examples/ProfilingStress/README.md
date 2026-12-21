@@ -377,9 +377,9 @@ it.
   on a pull request labeled `ci:stress`. It builds the sample app, boots an iOS simulator, runs
   `run.sh SampleApp all`, writes the `summarize` table to the job summary, and uploads every run's directory as
   the `profiling-harness-reports` artifact. Its verdict is summarize's, with the scenarios in the workflow's
-  `KNOWN_FINDINGS` passed as `--known-finding`: today cpuContention, whose failure under its `USER_INTERACTIVE`
-  burners comes down to the profiler worker's priority, until the plan's open question Q3 (that priority) is
-  decided. cpuContention's report still fails and the summary shows it.
+  `KNOWN_FINDINGS` passed as `--known-finding`. The list is empty today. cpuContention was on it while the
+  profiler's worker ran at `USER_INITIATED` and its `USER_INTERACTIVE` burners starved it; since the worker runs
+  at `USER_INTERACTIVE` (the engine's DECISIONS.md SA-17) it passes, and a failure of it fails the job.
   The job fails when run.sh exits 2 (a setup error), when summarize exits non-zero (a run failed other than as
   a known finding, or summarize itself failed), or when run.sh and summarize disagree other than over known
   findings: the runs run.sh didn't pass must be just the known-finding runs summarize counted, one run per

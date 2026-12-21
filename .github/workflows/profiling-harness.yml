@@ -41,10 +41,10 @@ jobs:
       DEVICE: iPhone 17
       DURATION: ${{ inputs.duration || '10' }}
       SAMPLE_APP_DIR: ./Examples/ProfilingStress/SampleApp
-      # Scenarios whose failing report is a known finding, not a nightly failure. Space-separated. cpuContention's
-      # failure under its USER_INTERACTIVE burners comes down to the profiler worker's priority, the plan's open
-      # question Q3; it stays here until Q3 is decided.
-      KNOWN_FINDINGS: cpuContention
+      # Scenarios whose failing report is a known finding, not a nightly failure. Space-separated; none today.
+      # cpuContention was one until the profiler's worker moved to USER_INTERACTIVE (the engine's DECISIONS.md
+      # SA-17), under which it passes.
+      KNOWN_FINDINGS: ""
       # tuist.zip from https://github.com/tuist/tuist/releases, checked against its SHASUMS256.txt.
       TUIST_VERSION: "4.220.0"
       TUIST_SHA256: 3a045932a93aaf4e328e0bc0a5f6a3b475d76bb5736f8e7f86a5983bef83bfa0
@@ -148,16 +148,17 @@ jobs:
           known=()
           for scenario in $KNOWN_FINDINGS; do known+=(--known-finding "$scenario"); done
           status=0
-          ./Examples/ProfilingStress/run.sh summarize "$reports" "${known[@]}" > "$RUNNER_TEMP/summary.md" || status=$?
+          # ${known[@]+...}: an empty list expands to nothing, even where bash treats an empty array as unset.
+          ./Examples/ProfilingStress/run.sh summarize "$reports" ${known[@]+"${known[@]}"} > "$RUNNER_TEMP/summary.md" || status=$?
           cat "$RUNNER_TEMP/summary.md"
           cat "$RUNNER_TEMP/summary.md" >> "$GITHUB_STEP_SUMMARY"
           cp "$RUNNER_TEMP/summary.md" "$reports/summary.md" || true
           if [[ $status -ne 0 ]]; then
-            echo "::error title=Profiling harness::summarize exited with status $status: a run failed other than as a known finding ($KNOWN_FINDINGS), or summarize failed; see the summary and the uploaded reports"
+            echo "::error title=Profiling harness::summarize exited with status $status: a run failed other than as a known finding (${KNOWN_FINDINGS:-none}), or summarize failed; see the summary and the uploaded reports"
             exit 1
           fi
 
-          ./Examples/ProfilingStress/run.sh summarize "$reports" --json "${known[@]}" > "$RUNNER_TEMP/summary.json"
+          ./Examples/ProfilingStress/run.sh summarize "$reports" --json ${known[@]+"${known[@]}"} > "$RUNNER_TEMP/summary.json"
           records=$(find "$reports" -name run.json | wc -l | tr -d ' ')
           passed=$(find "$reports" -name run.json -exec cat {} + | grep -c '"result": "pass"' || true)
           runs=$(jq .runs "$RUNNER_TEMP/summary.json")
