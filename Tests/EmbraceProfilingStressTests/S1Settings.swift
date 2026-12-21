@@ -112,28 +112,6 @@
         case anchored
     }
 
-    /// SplitMix64: the suite's own generator, so a seed means the same draws on every platform and build.
-    struct SplitMix64 {
-        private var state: UInt64
-
-        init(seed: UInt64) {
-            state = seed
-        }
-
-        mutating func next() -> UInt64 {
-            state = state &+ 0x9e37_79b9_7f4a_7c15
-            var z = state
-            z = (z ^ (z >> 30)) &* 0xbf58_476d_1ce4_e5b9
-            z = (z ^ (z >> 27)) &* 0x94d0_49bb_1331_11eb
-            return z ^ (z >> 31)
-        }
-
-        /// A value in `0..<bound`. The modulo bias is irrelevant at these bounds.
-        mutating func next(below bound: UInt64) -> UInt64 {
-            next() % bound
-        }
-    }
-
     /// Finds the helper executable, in order: `EMBRACE_STRESS_HELPER`; beside the test bundle, where
     /// `swift test` puts executables (`.build/<triple>/debug/`); then in each ancestor of that directory,
     /// one level each, for `xcodebuild`'s `DerivedData/.../Build/Products/<Config>/` and layouts that nest

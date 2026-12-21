@@ -380,10 +380,11 @@ let package = Package(
             dependencies: ["EmbraceProfilingSampler", "EmbraceProfilingTestSupport"]
         ),
 
-        // profiling stress (S1 kill-and-recover fuzz). macOS only: every source is under `#if os(macOS)`,
-        // so on the other platforms, which the EmbraceIO-Package scheme also builds, these build to
-        // nothing. The stress tests skip unless EMBRACE_RUN_STRESS=1 (see
-        // Tests/EmbraceProfilingStressTests/S1Settings.swift).
+        // profiling stress: S1 kill-and-recover fuzz (macOS only: its sources are under `#if os(macOS)`,
+        // so on the other platforms, which the EmbraceIO-Package scheme also builds, the helper and S1 build
+        // to nothing) and S2 API model fuzz (every platform but watchOS). The stress tests skip unless
+        // EMBRACE_RUN_STRESS=1 (see Tests/EmbraceProfilingStressTests/S1Settings.swift and
+        // ModelFuzz/S2Settings.swift).
         .target(
             name: "EmbraceProfilingStressMarker",
             path: "Tests/EmbraceProfilingStressMarker",
@@ -398,7 +399,13 @@ let package = Package(
             name: "EmbraceProfilingStressTests",
             // The helper is a dependency so that building the tests builds it; the tests run it as a
             // separate process and never call into it.
-            dependencies: ["EmbraceProfiling", "EmbraceProfilingStressHelper"]
+            dependencies: [
+                "EmbraceProfiling",
+                "EmbraceProfilingSampler",
+                "EmbraceProfilingTestSupport",
+                "EmbraceProfilingTestSupportSwift",
+                "EmbraceProfilingStressHelper"
+            ]
         ),
 
         // test support --------------------------------------------------------------
