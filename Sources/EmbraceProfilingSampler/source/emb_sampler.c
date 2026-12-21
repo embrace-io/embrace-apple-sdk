@@ -332,6 +332,11 @@ static void *sampler_thread_func(void *arg) {
             // suspend window. Held in locals consumed by the post-resume write below.
             uint8_t thread_state = EMB_THREAD_RUN_STATE_UNKNOWN;
             uint8_t record_flags = 0;
+            // Outputs of the capture step, initialised here rather than inside the suspend window: in a TSan
+            // test build (-O0) these stores are instrumented, and TSan's runtime must not run while main is
+            // suspended (DECISIONS.md SA-16).
+            uint64_t timestamp_ns = 0;
+            bool stack_truncated = false;
             {
                 thread_basic_info_data_t info;
                 mach_msg_type_number_t info_count = THREAD_BASIC_INFO_COUNT;
@@ -369,8 +374,6 @@ static void *sampler_thread_func(void *arg) {
             // - Do NOT allocate
             // - Do NOT lock
 
-            uint64_t timestamp_ns = 0;
-            bool stack_truncated = false;
             size_t frame_count =
                 sampler_capture_suspended(fallback_walker, stack_bottom, stack_top, &timestamp_ns, &stack_truncated);
 

@@ -547,7 +547,11 @@ interceptor made, so the reaper's join aborts with "Joining already joined threa
 start gate, and unlocks it where it would otherwise call `thread_resume`, after storing `g_worker`. The
 worker locks and unlocks the gate as its first act, so it still cannot run before the store. Unlocking
 cannot fail, so these builds have no resume-failure fault, and `err_out` is never 0 there. Production
-builds keep the suspended create.
+builds keep the suspended create. The check is at compile time, so it covers the engine built from source
+in a sanitized app (SwiftPM compiles packages with the app's sanitizer). A prebuilt, unsanitized binary of
+the engine loaded into a sanitized app would still take the suspended create and hit the crash or abort;
+the profiling modules aren't in the SDK's prebuilt XCFrameworks today, and if they are added, the engine
+should detect the sanitizer runtime at start (for example `dlsym(RTLD_DEFAULT, "__tsan_init")`) instead.
 
 **Status.** In effect. Source: commits "Store the worker handle before the worker can run", "Gate
 the sampler worker on a mutex under ThreadSanitizer" and "Gate the sampler worker under
@@ -608,11 +612,13 @@ samples".
 ### SA-16. Code that runs while the main thread is suspended is not instrumented by TSan or ASan
 
 **Decision.** `emb_stack_walk` and the sampler's capture step (`sampler_capture_suspended`: the
-timestamp, the walk and the fallback call, everything between `thread_suspend` and `thread_resume`)
-carry `__attribute__((no_sanitize("thread", "address")))` through `EMB_SUSPENDED_THREAD_NO_SANITIZE`.
+timestamp, the walk and the fallback call) carry `__attribute__((no_sanitize("thread", "address")))` through `EMB_SUSPENDED_THREAD_NO_SANITIZE`.
 Nothing else does: the state machine, start and stop, the pre-suspend `thread_info` read and the ring
-write, which runs after the resume, stay instrumented. The fallback walker is the caller's code and
-keeps whatever instrumentation it was built with.
+write, which runs after the resume, stay instrumented. The capture step's outputs are initialised
+before `thread_suspend`, so no instrumented store runs in the window on the success path. The
+resume-failure branch still runs instrumented with the main thread suspended (its fault-recording
+atomics go through TSan's hooks); that path is terminal for the session. The fallback walker is the
+caller's code and keeps whatever instrumentation it was built with.
 
 **Why.** That code reads another thread's stack while it is suspended. TSan cannot see the ordering
 `thread_suspend` gives, so it reported a race on nearly every sample (the walker's reads against

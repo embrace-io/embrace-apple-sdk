@@ -499,7 +499,8 @@ caller wins a `start` and exactly one wins the reap.
 
    FAULTED (terminal): entered from RUNNING or STOPPING when the worker hits thread_suspend or
    thread_resume failure or a ring-buffer write failure, from STARTING or STOPPING when start cannot
-   resume the worker it created suspended, and from any state on a state-machine violation. The
+   resume the worker it created suspended (sanitizer builds create it gated instead, SA-12, and have no
+   resume failure), and from any state on a state-machine violation. The
    worker thread and the frame buffer are leaked on purpose.
 ```
 
@@ -638,7 +639,8 @@ uninstrumented, since they read the suspended thread's stack (DECISIONS.md SA-16
 transition hands the sampler's plain globals (the worker handle, the frame buffer, the buffer pointer
 and config) from one owner to the next, so a start that wins `STOPPED -> STARTING` must see the reaper's
 writes, and the reaper must see the worker's and starter's. The worker is created suspended and resumed
-only after its handle is stored, so no thread can reap it before the handle is visible.
+only after its handle is stored (or, in TSan and ASan builds, created behind a gate released at the same
+point, SA-12), so no thread can reap it before the handle is visible.
 
 **ARM64 ordering.** In `emb_ring_buffer_write`, a `seq_cst` fence sits between the `oldest_pos`
 release-store (eviction) and the data copy. Without it, ARM64's weak ordering could make the new data
