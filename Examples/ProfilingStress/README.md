@@ -185,7 +185,8 @@ It holds the app, device (model, chip, OS, low-power and thermal state at start 
 scenario and configuration, the engine's statistics with the externally-suspended share per 3 s
 sub-window, how long the runner's once-a-second retrieves took, the watchdog's pings and stall or deadlock events, invariant violations, stack quality
 (marker hit rate and duty cycle, the share of walks reaching `main`, the terminal image of the walks that
-don't, walk end reasons), footprint, scenario checks, and a pass/fail for each README criterion.
+don't, walk end reasons, and for a scenario that collects its stacks the async-frame split below), footprint, scenario
+checks, and a pass/fail for each README criterion.
 
 How the harness judges them, where it differs from a plain reading of the plan:
 
@@ -230,6 +231,15 @@ How the harness judges them, where it differs from a plain reading of the plan:
 - **Frame counts** are checked against `1...maxFramesPerSample`: the engine writes any walk with a frame,
   and `minFramesPerSample` is only the threshold of a fallback walker it doesn't wire. Shorter walks are
   counted under stack quality.
+- **Async frames.** The engine counts the frame records it walked through a Swift async frame pointer
+  (`statistics.asyncFramesWalked`) for the whole run; no sample carries an async flag. A scenario created with
+  `collectsStacks: true` keeps every distinct stack (up to 50,000), and its report gets `stackQuality.asyncFrames`:
+  the samples with an async frame and how many of them, and of the rest, reach `main`. A frame is async when its
+  symbol is an async resume partial function (`TQn_`, `TYn_`) or demangles (`swift_demangle`) to a signature that is
+  itself `async`, not one that only takes an async closure (`View.task`); the deepest frame isn't counted, as the
+  engine doesn't check its record. `asyncFramesBySymbol` beside the engine's `asyncFramesWalked` says how well the
+  symbols found the frames the tag marked. `assess` gets the stacks too (`ScenarioAssessment.stacks`), with the
+  watchdog's report.
 
 ## The sample app
 
@@ -252,6 +262,66 @@ xcodebuild build -workspace Examples/ProfilingStress/SampleApp/SampleApp.xcworks
 `PROF_ENGINE_COMMIT` is optional; it goes into the report as `app.engineCommit`. The generated `.xcodeproj` and
 `.xcworkspace` are ignored by git. For a device, build with `-destination 'generic/platform=iOS'` and your own
 `DEVELOPMENT_TEAM`.
+
+## A2: SwiftUI and Swift concurrency
+
+`A2-SwiftUIConcurrency/` is stress app A2: SwiftUI with `async`/`await`, `@MainActor` models and `.task`, in Swift 6
+language mode with complete concurrency checking and an iOS 15 deployment target. It asks whether samples inside async
+code reach `main` as often as the rest now that the walker clears the async tag (the engine's DECISIONS.md SW-7), whether
+their time is attributed to the right function, and how much main-thread time a realistic app spends in async code
+(README Q2). Its architecture is `swiftui-concurrency`; its bundle id is `io.embrace.profiling.A2`.
+
+| Part | What it holds |
+| --- | --- |
+| `A2Scenarios/` | A Swift package (tools 6.0): the scenarios, their views and checks (library `A2Scenarios`), and `A2ScenariosTests`, which runs every scenario through the harness in the test runner's main thread on a simulator, without the app. |
+| `Project.swift`, `A2/` | The Tuist app: the menu, the launch contract and the `profharness.done` marker. Links `ProfilingHarness` and `A2Scenarios` (which bring in `_EmbraceProfilingInternal`), nothing else. |
+| `A2UITests/` | The driver: launches the app per scenario, waits for `profharness.done`, reads the result from it; viewGraph and realistic get real swipes and taps. |
+
+| Scenario | The main thread does | Checks beyond the README's |
+| --- | --- | --- |
+| `asyncMarker` | A `@MainActor async` loop: `profharness_marker_leaf` calls for 5 ms, then `await Task.yield()` | `attributionBelowMarker`: 95% of marker samples have the async function as the marker's caller |
+| `asyncLongSync` | An async function with no suspension point spins in the marker for up to 5 s per call (past the 8 ms rule, so the watchdog logs stalls, which fail nothing) | as asyncMarker |
+| `asyncBody` | A spin loop in an async function's own body | `walkContinuesPastBody`: samples with the PC in the body walk on (the tag is on the saved `fp`, not the live one); no watchdog event |
+| `taskGroup` | `withTaskGroup` rounds of 64 children, half `@MainActor` in the marker, half nonisolated on the pool | `poolHalfUnsampled`: no sample holds the pool children's function; no watchdog event |
+| `asyncStream` | A `for await` consumer of a 1 kHz `AsyncStream` from a background thread, updating `@Published` state a view shows | `consumerSampled` |
+| `actorHop` | Awaits a custom actor's method over and over, unpaced (two hops per await) | `hopRate` at least 10,000 a second; no watchdog event. The engine-off comparison is a run at `--interval-ms 1000` |
+| `viewGraph` | A `LazyVStack` of 1,000 rows and a 100x100 grid, every cell reading state that changes 60 times a second | `rendered` (each update's duration is in the details) |
+| `observation` | 50 `@Observable` models of 100 properties, all changed in one transaction 10 times a second, read by 2,000 views; `ObservableObject` below iOS 17. `scenarioDetails.observationPath` says which ran | `rendered` |
+| `observationFallback` | observation, always through `ObservableObject`, so an iOS 17+ simulator covers the fallback | `rendered` |
+| `realistic` | A feed, scripted at 20 Hz: a `.task` that fetches and decodes on the main actor, `List` rows loading thumbnails in `.task`, navigation pushes with a detail `.task`, a `Task {}` per tap, scrolling | `scriptRan` |
+
+Every A2 scenario collects its stacks, so its report has `stackQuality.asyncFrames`, and the six concurrency scenarios
+fail `asyncTagPresent` when the engine walked no async frame: the build under test doesn't set the async tag (or never
+sampled async code), so their numbers say nothing about async frames. That is the spec's disassembly check, done at run
+time. In realistic, whose async share is about 0.1% of its samples, no async frame is informational. The checks find functions by name in the frames' symbols, so they need a build with local symbols, as
+any Debug build has.
+
+The SwiftUI scenarios put their views on a window of their own above the app's (`A2Stage`), and lay it out after each
+change, so the same work runs where no scene draws the window: in the test runner, where SwiftUI still runs every body
+and layout pass, but nothing reaches the screen (`scenarioDetails.viewsOnScreen` says which).
+
+Run the scenarios on a simulator without the app (on a Mac whose Tuist doesn't work, too):
+
+```bash
+xcodebuild test -workspace Examples/ProfilingStress/A2-SwiftUIConcurrency/A2Scenarios/.swiftpm/xcode/package.xcworkspace \
+  -scheme A2Scenarios -destination 'platform=iOS Simulator,OS=latest,name=iPhone 17' -derivedDataPath DerivedData \
+  -skipPackagePluginValidation -skipMacroValidation
+```
+
+Each test prints `PROFHARNESS_REPORT` and an `A2_RESULT` line of the Q2 numbers, and writes the report to
+`A2-SwiftUIConcurrency/A2Scenarios/.build/a2-reports/ios-<version>/`. They run 8 s each; a build with
+`'OTHER_SWIFT_FLAGS=$(inherited) -DA2_LONG_RUN'` runs 30 s.
+
+Generate, build and run the app like the sample app:
+
+```bash
+(cd Examples/ProfilingStress/A2-SwiftUIConcurrency && tuist install && tuist generate --no-open)
+xcodebuild build -workspace Examples/ProfilingStress/A2-SwiftUIConcurrency/A2.xcworkspace -scheme A2 \
+  -destination 'generic/platform=iOS Simulator' -derivedDataPath DerivedData PROF_ENGINE_COMMIT=$(git rev-parse --short HEAD)
+Examples/ProfilingStress/run.sh A2 all --sim <udid> --duration 30 --interval-ms 10
+xcodebuild test -workspace Examples/ProfilingStress/A2-SwiftUIConcurrency/A2.xcworkspace -scheme A2 \
+  -destination 'platform=iOS Simulator,OS=latest,name=iPhone 17' -derivedDataPath DerivedData
+```
 
 ## run.sh
 
@@ -279,11 +349,11 @@ launch and the teardown take seconds whatever the duration, and the runner's mem
 (`ProfilingConfiguration.workerPolicy`) instead of the engine's default, `realtime`, to compare them. Without it
 run.sh asks for none.
 
-- **The app** is `SampleApp`, which run.sh finds in `DerivedData/Build/Products` at the repository root (or in
+- **The app** is `SampleApp` or `A2`, which run.sh finds in `DerivedData/Build/Products` at the repository root (or in
   `$PROFHARNESS_DERIVED_DATA`), or a path: an iOS or tvOS `.app` for `--sim` and `--device`, a macOS `.app`,
   or a macOS executable. Without `--sim` or `--device` an iOS app runs on the booted simulator.
 - **The scenario** is any scenario the app knows, or `all` for every built-in one in order (crashMidSession is
-  followed by the recoverCheck that recovers its session).
+  followed by the recoverCheck that recovers its session), then for `A2` A2's own (`run.sh scenarios A2` lists them).
 - **`--repeat n`** runs the scenario n times. For crashMidSession or recoverCheck it runs the pair
   crashMidSession, recoverCheck n times. recoverCheck finds a session only right after crashMidSession in the
   same invocation, since that is the only time the two share a report root (below).
@@ -337,7 +407,9 @@ This builds and runs `profharness-summarize`, which reads every report, `run.jso
 the directory, counts each run once, and prints a Markdown table: one row per architecture and device, one
 column per scenario, each cell `pass`, `FAIL` (or another result), or `2/3 pass` for repeated runs. A details
 table follows with the sample count, the suspension p99 and max, the suspension p99.9, the marker hit rate against
-its duty cycle, the share of walks reaching `main`, F1 stalls and the failure reasons. `--json` prints the same as JSON.
+its duty cycle, the share of walks reaching `main`, the async frames per sample (and, for scenarios that collect their
+stacks, the share of samples in async code and how many of those and of the rest reach `main`), F1 stalls and the
+failure reasons. `--json` prints the same as JSON.
 A run that asked for a worker policy other than the engine's default (`--worker-policy interactive`), or didn't get
 the one it asked for, carries it in its architecture (`native-swiftui-sample (worker interactive)`,
 `... (worker realtime, applied interactive)`, or `(worker default, applied interactive)` when the engine's default
