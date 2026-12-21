@@ -258,8 +258,8 @@ itself is a crash the next launch recovers from.
   the screen locks. This is not applied on macOS. On a device the create fails, and removes the
   file, if the class cannot be set (other than on a volume without data protection: `ENOTSUP` or
   `EINVAL`) or, once set, the file reads back as class A (`NSFileProtectionComplete`), since a write
-  into a class A mapping faults once the device locks. On the simulator, setting the class stays
-  best-effort.
+  into a class A mapping faults once the device locks. The simulator sets no class, since there it
+  would follow the Mac's lock state.
 
 ## 9. Versioning & forward-compatibility
 

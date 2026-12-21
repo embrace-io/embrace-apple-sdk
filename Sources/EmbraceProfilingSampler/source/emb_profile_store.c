@@ -107,21 +107,21 @@ emb_profile_store_t *emb_profile_store_create(const char *path,
     // on a late failure, listed as recoverable. The unlink and close results are ignored: the create
     // has already failed, and the caller is told why by errno_out and stage_out.
 
-#if !TARGET_OS_OSX
+#if !TARGET_OS_OSX && !TARGET_OS_SIMULATOR
     // Class B = NSFileProtectionCompleteUnlessOpen: an open file keeps accepting writes while the
     // device is locked (we hold it open for the whole session). Applied on every data-protection
-    // platform (iOS/iPadOS/tvOS/visionOS); excluded on macOS, where F_SETPROTECTIONCLASS is
-    // meaningless and the host C-layer tests run.
+    // device platform (iOS/iPadOS/tvOS/visionOS). Not on macOS, where F_SETPROTECTIONCLASS is
+    // meaningless and the host C-layer tests run, and not on the simulator: it runs on the Mac's own
+    // volume, where the class is real and follows the Mac's lock state, so once the Mac locks a closed
+    // class-B file can't be reopened (EPERM) and recovery fails for reasons no device would see.
     //
     // A file left in class A (a directory or an app entitlement defaulting to
     // NSFileProtectionComplete) would fault the sampler's next store into the mapping once the device
-    // locks, so on a device the class is checked: ENOTSUP / EINVAL mean the volume has no data
-    // protection (nothing can lock, so nothing to set); any other failure, or a read-back of class A,
-    // fails the create. The read-back is trusted only when it answers: a successful set already put
-    // the file in class B. The simulator runs on the host's filesystem and never locks, so there the
-    // set stays best-effort.
+    // locks, so the class is checked: ENOTSUP / EINVAL mean the volume has no data protection
+    // (nothing can lock, so nothing to set); any other failure, or a read-back of class A, fails the
+    // create. The read-back is trusted only when it answers: a successful set already put the file in
+    // class B.
     if (fcntl(fd, F_SETPROTECTIONCLASS, EMB_PROTECTION_CLASS_B) != 0) {
-#if !TARGET_OS_SIMULATOR
         if (errno != ENOTSUP && errno != EINVAL) {
             *errno_out = errno;
             *stage_out = EMB_PROFILE_STORE_STAGE_PROTECTION;
@@ -129,17 +129,12 @@ emb_profile_store_t *emb_profile_store_create(const char *path,
             unlink(path);
             return NULL;
         }
-#endif
-    } else {
-#if !TARGET_OS_SIMULATOR
-        if (fcntl(fd, F_GETPROTECTIONCLASS) == EMB_PROTECTION_CLASS_A) {
-            *errno_out = 0;  // not an errno failure
-            *stage_out = EMB_PROFILE_STORE_STAGE_PROTECTION;
-            close(fd);
-            unlink(path);
-            return NULL;
-        }
-#endif
+    } else if (fcntl(fd, F_GETPROTECTIONCLASS) == EMB_PROTECTION_CLASS_A) {
+        *errno_out = 0;  // not an errno failure
+        *stage_out = EMB_PROFILE_STORE_STAGE_PROTECTION;
+        close(fd);
+        unlink(path);
+        return NULL;
     }
 #endif
     if (ftruncate(fd, file_size) != 0) {
