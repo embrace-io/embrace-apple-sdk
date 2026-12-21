@@ -48,6 +48,8 @@
             report.stackQuality.markerHitRate = hitRate
             report.stackQuality.markerDutyCycle = duty
             report.stackQuality.reachesMainShare = 1
+            report.statistics?.asyncFramesWalked = 0
+            report.stackQuality.asyncFrames = nil
             report.watchdog.stallCount = 0
             report.watchdog.suspendedStallCount = 0
             return report
@@ -174,12 +176,47 @@
             XCTAssertTrue(lines.contains("| native-swiftui-sample | iPhone18,1 simulator iOS 27.3 | pass | - | pass | FAIL |"), markdown)
             XCTAssertTrue(lines.contains("| uikit-objc | iPhone18,1 simulator iOS 27.3 | - | pass | - | - |"), markdown)
             XCTAssertTrue(
-                lines.contains("| Architecture | Device | Scenario | Result | Samples | Suspension p99 / max | Suspension p99.9 | Marker hit / duty | Reaches main | F1 stalls | Failure reasons |"),
+                lines.contains(
+                    "| Architecture | Device | Scenario | Result | Samples | Suspension p99 / max | Suspension p99.9 | Marker hit / duty | Reaches main"
+                        + " | Async frames | F1 stalls | Failure reasons |"),
                 markdown)
-            XCTAssertTrue(markdown.contains("| runtimeMarker | pass | 300 | 32 / 61 µs | 61 µs | 78.0% / 80.0% | 100.0% | 0 |"), markdown)
+            XCTAssertTrue(markdown.contains("| runtimeMarker | pass | 300 | 32 / 61 µs | 61 µs | 78.0% / 80.0% | 100.0% | 0.00/sample | 0 |"), markdown)
             XCTAssertTrue(markdown.contains("criterion 3: 1 stall \\| suspended"), "a | in a reason is escaped: \(markdown)")
             XCTAssertTrue(markdown.contains("- notes.json: not a harness report"), markdown)
             XCTAssertEqual(summary.warnings, ["notes.json: not a harness report"])
+        }
+
+        func test_asyncFrames_perSampleFromTheEngine_andTheSplitFromCollectedStacks() throws {
+            var collecting = report(scenario: "asyncMarker", samples: 400, startedAt: "2026-12-17T12:00:00.000Z")
+            collecting.statistics?.asyncFramesWalked = 360
+            collecting.stackQuality.asyncFrames = HarnessReport.example.stackQuality.asyncFrames
+            collecting.stackQuality.asyncFrames?.asyncSampleShare = 0.9
+            collecting.stackQuality.asyncFrames?.asyncReachesMainShare = 0.995
+            collecting.stackQuality.asyncFrames?.syncReachesMainShare = 0.98
+            var second = collecting
+            second.run.startedAt = "2026-12-17T12:01:00.000Z"
+            second.statistics?.asyncFramesWalked = 380
+            second.stackQuality.asyncFrames?.asyncSampleShare = 0.95
+            second.stackQuality.asyncFrames?.asyncReachesMainShare = 0.97
+            second.stackQuality.asyncFrames?.syncReachesMainShare = 1
+            try write(collecting, to: "a.json")
+            try write(second, to: "b.json")
+            var plain = report(scenario: "idle")
+            plain.statistics?.asyncFramesWalked = 30
+            try write(plain, to: "i.json")
+
+            let summary = try ReportSummary.load(directory: root)
+            let async = try group(summary, "asyncMarker")
+            XCTAssertEqual(async.asyncFramesPerSample, 0.95, "the most over the runs")
+            XCTAssertEqual(async.asyncSampleShare, 0.95)
+            XCTAssertEqual(async.asyncReachesMainShare, 0.97, "the lowest over the runs")
+            XCTAssertEqual(async.syncReachesMainShare, 0.98)
+            let idle = try group(summary, "idle")
+            XCTAssertEqual(idle.asyncFramesPerSample, 0.1)
+            XCTAssertNil(idle.asyncSampleShare, "a scenario that doesn't collect its stacks has no split")
+            let markdown = summary.markdown()
+            XCTAssertTrue(markdown.contains("| 0.95/sample; 95.0% of samples, main 97.0% async / 98.0% other |"), markdown)
+            XCTAssertTrue(markdown.contains("| 100.0% | 0.10/sample | 0 |"), markdown)
         }
 
         func test_p999_isTheWorstOverTheRuns_andAbsentFromEarlierReports() throws {

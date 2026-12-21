@@ -475,6 +475,44 @@
         public var idleFlagShare: Double?
         /// Samples by thread run state (`running`, `waiting`, ...).
         public var threadStates: [String: Int]
+        /// How much of the run was in Swift async code, and whether those samples reached main as often as the rest.
+        /// Absent unless the scenario collects its stacks (``Scenario/collectsStacks``), and in reports from before the
+        /// field.
+        public var asyncFrames: AsyncFramesReport?
+    }
+
+    /// The samples inside Swift async code (README Q2, A2). The engine's `asyncFramesWalked` counts the frame records
+    /// it walked through a tagged (async) frame pointer for the whole run; the per-sample split comes from the
+    /// samples' symbols after the run (``SwiftAsyncSymbols``), and `asyncFramesBySymbol` beside `asyncFramesWalked`
+    /// says how well the symbols found the frames the tag marked.
+    public struct AsyncFramesReport: Codable, Equatable, Sendable {
+        /// Samples whose stack was kept and classified.
+        public var samplesClassified: Int
+        /// Samples left out because the run had more distinct stacks than the collector keeps.
+        public var samplesNotClassified: Int
+        public var distinctStacks: Int
+        /// The engine's count (W0b), for the whole run. Absent when the engine's statistics are.
+        public var asyncFramesWalked: UInt64?
+        /// `asyncFramesWalked ÷ samplesWritten`: the engine's own measure, which needs no symbols.
+        public var asyncFramesPerSample: Double?
+        /// The same count from the symbols of the classified samples' frames.
+        public var asyncFramesBySymbol: Int
+        /// Samples with at least one async frame by symbol, and their share of the classified samples.
+        public var asyncSamples: Int
+        public var asyncSampleShare: Double?
+        /// Of the async samples, those whose walk reached main (the stack-quality rule).
+        public var asyncReachesMain: Int
+        public var asyncReachesMainShare: Double?
+        /// The classified samples with no async frame, and how many of those reached main.
+        public var syncSamples: Int
+        public var syncReachesMain: Int
+        public var syncReachesMainShare: Double?
+        /// For async samples that don't reach main: the image of the deepest frame (`(truncated)`, `(unresolved)`).
+        public var asyncTerminalImages: [String: Int]
+        /// The topmost async frame of the async samples, `image`symbol`, at most 10: where the time is attributed.
+        public var topAsyncSymbols: [String: Int]
+        /// How a frame is classified as async, in words.
+        public var rule: String
     }
 
     // MARK: - Footprint
@@ -584,7 +622,12 @@
                 samplesAnalyzed: 1000, markerSamples: 1000, markerHits: 990, markerHitRate: 0.99, markerDutyCycle: 0.98, markerSeconds: 9.8,
                 reachesMainCount: 1000, reachesMainShare: 1, terminalImages: ["libswiftCore.dylib": 1],
                 deepestSymbols: ["dyld`start": 1000], walkEndReasons: ["nullFramePointer": 1000], shortWalks: 0, truncatedWalks: 0,
-                idleFlagShare: 0, threadStates: ["running": 1000]),
+                idleFlagShare: 0, threadStates: ["running": 1000],
+                asyncFrames: AsyncFramesReport(
+                    samplesClassified: 1000, samplesNotClassified: 0, distinctStacks: 40, asyncFramesWalked: 980, asyncFramesPerSample: 0.98,
+                    asyncFramesBySymbol: 980, asyncSamples: 980, asyncSampleShare: 0.98, asyncReachesMain: 979, asyncReachesMainShare: 0.999, syncSamples: 20,
+                    syncReachesMain: 20, syncReachesMainShare: 1, asyncTerminalImages: ["libswift_Concurrency.dylib": 1],
+                    topAsyncSymbols: ["A2`$s11A2Scenarios17a2AsyncMarkerLoopyyYaFTY1_": 980], rule: SwiftAsyncSymbols.rule)),
             footprint: FootprintReport(startBytes: 20_000_000, endBytes: 22_000_000, peakBytes: 23_000_000, memoryWarnings: 0, availableBytesAtEnd: 2_000_000_000),
             criteria: [CriterionResult(number: 1, name: "No crash, engine fault or deadlock", status: .pass, detail: "no fault")],
             scenarioChecks: [ScenarioCheck(name: "markerHitRate", status: .pass, detail: "99.0% of samples contain the marker")],

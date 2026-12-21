@@ -97,6 +97,8 @@
         private var incremental: IncrementalRetrieveChecker?
         private var retrieval = RetrievalTally()
         private var quality = StackQualityAccumulator(markerRange: nil, countsMarker: false)
+        /// Every distinct stack, for a scenario that collects them.
+        private var stacks: StackCollector?
         private var subWindows = SubWindowAccumulator(sessionStart: 0)
         private var log = InvariantLog()
         private var errors: [String] = []
@@ -188,6 +190,7 @@
             context.runner = self
             self.context = context
             quality = StackQualityAccumulator(markerRange: MarkerRange.current(), countsMarker: scenario.marker != .none)
+            stacks = scenario.collectsStacks ? StackCollector() : nil
             if scenario.marker != .none && quality.markerRange == nil {
                 recordError("the marker section could not be found; the marker hit rate is 0")
             }
@@ -288,6 +291,7 @@
                 for sample in samples {
                     quality.add(sample)
                     subWindows.add(sample)
+                    stacks?.add(sample)
                 }
                 incremental = checker
                 retrieval.add(samples: samples.count, engineNs: returnedAt - readAt, harnessNs: profharness_now_ns() - returnedAt)
@@ -481,12 +485,18 @@
             let memoryWarnings = self.memoryWarnings
             let incremental = self.incremental
             let retrieval = self.retrieval
+            let stackCollector = self.stacks
             analysisLock.unlock()
 
             let statisticsReport = statistics.map { Self.report($0, subWindows: subWindows.report) }
-            let stackQuality = quality.report(
+            var stackQuality = quality.report(
                 resolver: symbolResolver, walkEndReasons: statisticsReport?.walkEndReasons ?? [:], markerSeconds: Double(markerNs) / 1e9,
                 samplingSeconds: samplingSeconds)
+            let collectedStacks = stackCollector.map { CollectedStacks($0, resolver: symbolResolver) }
+            if let collectedStacks {
+                stackQuality.asyncFrames = AsyncFrameAnalysis.report(
+                    collectedStacks, asyncFramesWalked: statisticsReport?.asyncFramesWalked, samplesWritten: statisticsReport?.samplesWritten)
+            }
             let footprintEnd = HarnessEnvironment.footprintBytes()
             let footprint = FootprintReport(
                 startBytes: footprintStart, endBytes: footprintEnd, peakBytes: max(footprintPeak, footprintEnd), memoryWarnings: memoryWarnings,
@@ -496,10 +506,14 @@
             var invariants = log
             invariants.merge(collected.log)
             var checks = collected.checks
-            if let scenario, let context, let assess = scenario.assess {
-                checks.append(contentsOf: assess(ScenarioAssessment(statistics: statisticsReport, stackQuality: stackQuality, footprint: footprint, context: context)))
-            }
             let watchdogReport = watchdogReport ?? Watchdog.notStarted(policy: policy)
+            if let scenario, let context, let assess = scenario.assess {
+                checks.append(
+                    contentsOf: assess(
+                        ScenarioAssessment(
+                            statistics: statisticsReport, stackQuality: stackQuality, footprint: footprint, context: context, stacks: collectedStacks,
+                            watchdog: watchdogReport)))
+            }
             var allErrors = errors + collected.errors
             if !watchdogReport.stoppedCleanly {
                 allErrors.append(String(format: "the watchdog thread did not stop within %.0f s; its events are left out", Watchdog.stopTimeout))

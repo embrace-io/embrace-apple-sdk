@@ -511,6 +511,79 @@
     "stackQuality" : {
       "additionalProperties" : false,
       "properties" : {
+        "asyncFrames" : {
+          "additionalProperties" : false,
+          "properties" : {
+            "asyncFramesBySymbol" : {
+              "type" : "integer"
+            },
+            "asyncFramesPerSample" : {
+              "type" : "number"
+            },
+            "asyncFramesWalked" : {
+              "type" : "integer"
+            },
+            "asyncReachesMain" : {
+              "type" : "integer"
+            },
+            "asyncReachesMainShare" : {
+              "type" : "number"
+            },
+            "asyncSampleShare" : {
+              "type" : "number"
+            },
+            "asyncSamples" : {
+              "type" : "integer"
+            },
+            "asyncTerminalImages" : {
+              "additionalProperties" : {
+                "type" : "integer"
+              },
+              "type" : "object"
+            },
+            "distinctStacks" : {
+              "type" : "integer"
+            },
+            "rule" : {
+              "type" : "string"
+            },
+            "samplesClassified" : {
+              "type" : "integer"
+            },
+            "samplesNotClassified" : {
+              "type" : "integer"
+            },
+            "syncReachesMain" : {
+              "type" : "integer"
+            },
+            "syncReachesMainShare" : {
+              "type" : "number"
+            },
+            "syncSamples" : {
+              "type" : "integer"
+            },
+            "topAsyncSymbols" : {
+              "additionalProperties" : {
+                "type" : "integer"
+              },
+              "type" : "object"
+            }
+          },
+          "required" : [
+            "asyncFramesBySymbol",
+            "asyncReachesMain",
+            "asyncSamples",
+            "asyncTerminalImages",
+            "distinctStacks",
+            "rule",
+            "samplesClassified",
+            "samplesNotClassified",
+            "syncReachesMain",
+            "syncSamples",
+            "topAsyncSymbols"
+          ],
+          "type" : "object"
+        },
         "deepestSymbols" : {
           "additionalProperties" : {
             "type" : "integer"
