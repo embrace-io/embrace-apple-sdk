@@ -119,33 +119,68 @@
     public enum SwiftAsyncSymbols {
         /// The rule, in words, for the report.
         public static let rule =
-            "a frame is async when dladdr names a Swift symbol that is an async resume partial function (TQn_ or TYn_ suffix) or whose demangled signature says async after its parameters (outside every bracket, before the result's arrow and a closure's ' in '); the deepest frame is not counted, as the engine does not check its record"
+            "a frame is async when dladdr names a Swift symbol that is an async resume partial function (TQn_ or TYn_ suffix) or whose demangled signature says async after its parameters (outside every bracket, before the result's arrow and a closure's ' in '; a reabstraction thunk by the type it converts to), or one of the concurrency runtime's own async entry points (swift_task_switch, swift_task_future_wait, swift_taskGroup_wait_next_throwing, swift_asyncLet_wait, swift_continuation_await and the like, by their C name or their C++ Impl); the deepest frame is not counted, as the engine does not check its record"
+
+        /// The concurrency runtime's entry points with the Swift async calling convention (`SWIFT_CC(swiftasync)` in
+        /// the runtime's `Concurrency.h`). Their prologue sets the async tag like a Swift async function's, but their
+        /// symbols are C names, or the C++ name of the `...Impl` function the exported one jumps to
+        /// (`_ZL21swift_task_switchImplPN5swift12AsyncContext...`), so the Swift rule misses them. swift_task_switch is
+        /// the one collected stacks show (actorHop and asyncStream on an iOS 17.5 simulator: with it, the symbols find
+        /// every frame the engine counted); the rest share its convention.
+        public static let runtimeAsyncEntryPoints: Set<String> = [
+            "swift_task_switch", "swift_task_future_wait", "swift_task_future_wait_throwing", "swift_taskGroup_wait_next_throwing", "swift_taskGroup_waitAll",
+            "swift_asyncLet_wait", "swift_asyncLet_wait_throwing", "swift_asyncLet_get", "swift_asyncLet_get_throwing", "swift_asyncLet_consume",
+            "swift_asyncLet_consume_throwing", "swift_asyncLet_finish", "swift_continuation_await"
+        ]
 
         /// Whether `symbol` names a Swift async function: one of the resume partial functions the compiler splits an async
-        /// function into (`TQ<n>_`, `TY<n>_`), or a function, closure or forwarder whose own signature is `async`. A sync
-        /// function that only takes an async closure (`View.task`, `Task.init`) is not one, which is why this demangles
-        /// instead of looking for `Ya` in the mangled name. Runtime functions with the async calling convention whose
-        /// symbols are stripped (in the shared cache) are missed, so the report sets the count beside the engine's.
+        /// function into (`TQ<n>_`, `TY<n>_`), a function, closure, thunk or forwarder whose own signature is `async`, or
+        /// one of the runtime's async entry points (``runtimeAsyncEntryPoints``). A sync function that only takes an
+        /// async closure (`View.task`, `Task.init`) is not one, which is why this demangles instead of looking for `Ya`
+        /// in the mangled name. Functions whose symbols are stripped (local symbols in a device's shared cache, where
+        /// `dladdr` names a neighbouring export) are missed or misnamed, so the report sets the count beside the
+        /// engine's and says when they disagree (``AsyncFramesReport/symbolSplitReliable``).
         public static func isAsyncFunction(_ symbol: String?) -> Bool {
-            guard let symbol, symbol.hasPrefix("$s") else { return false }
+            guard let symbol else { return false }
+            guard symbol.hasPrefix("$s") else { return isRuntimeAsyncEntryPoint(symbol) }
             if hasResumeSuffix(symbol) { return true }
             guard let demangled = demangle(symbol) else { return false }
             return demangledSignatureIsAsync(demangled)
         }
 
+        /// A C name in ``runtimeAsyncEntryPoints``, or an Itanium-mangled C++ function (`_Z<length><name>...` or
+        /// `_ZL...`, internal linkage) whose name is one of them, or one of them followed by `Impl`.
+        static func isRuntimeAsyncEntryPoint(_ symbol: String) -> Bool {
+            if runtimeAsyncEntryPoints.contains(symbol) { return true }
+            var rest = Substring(symbol)
+            guard rest.hasPrefix("_Z") else { return false }
+            rest = rest.dropFirst(2)
+            if rest.hasPrefix("L") { rest = rest.dropFirst() }
+            let digits = rest.prefix { $0.isASCII && $0.isNumber }
+            guard let length = Int(digits), length > 0 else { return false }
+            rest = rest.dropFirst(digits.count)
+            guard rest.count >= length else { return false }
+            var name = String(rest.prefix(length))
+            if name.hasSuffix("Impl") { name.removeLast(4) }
+            return runtimeAsyncEntryPoints.contains(name)
+        }
+
         /// The demangled text's own signature says `async`. A closure's own type is the part before ` in ` (the rest is
         /// the function it is in); brackets hold parameter, generic and result types, and the result follows the arrow,
-        /// so an `async` in either belongs to a closure passed in or returned.
+        /// so an `async` in either belongs to a closure passed in or returned. A reabstraction thunk's own type is the
+        /// one it converts to, after ` to `, where the convention is spelled `@async`. An operator's name (`<`, `>>`,
+        /// `..<`, before ` infix`, ` prefix` or ` postfix`) is no bracket.
         static func demangledSignatureIsAsync(_ demangled: String) -> Bool {
             if demangled.contains("resume partial function for ") { return true }
             var text = Substring(demangled)
             for prefix in ["partial apply forwarder for ", "merged ", "specialized "] where text.hasPrefix(prefix) {
                 text = text.dropFirst(prefix.count)
             }
+            let isThunk = text.hasPrefix("reabstraction thunk")
             var outside = ""
             var depth = 0
             var previous: Character = " "
-            for character in text {
+            for character in withoutOperatorNames(text) {
                 switch character {
                 case "(", "<", "[":
                     depth += 1
@@ -158,12 +193,36 @@
                 }
                 previous = character
             }
-            if text.hasPrefix("closure #") || text.hasPrefix("implicit closure #"), let range = outside.range(of: " in ") {
+            if isThunk {
+                guard let range = outside.range(of: " to ", options: .backwards) else { return false }
+                outside = String(outside[range.upperBound...])
+            } else if text.hasPrefix("closure #") || text.hasPrefix("implicit closure #"), let range = outside.range(of: " in ") {
                 outside = String(outside[..<range.lowerBound])
             }
             // The own `async` follows the parameter list, before the result's arrow; one after it is a returned closure's.
             if let arrow = outside.range(of: "->") { outside = String(outside[..<arrow.lowerBound]) }
-            return outside.contains(" async")
+            return outside.contains(" async") || outside.contains("@async")
+        }
+
+        /// `text` with every operator name (the operator characters just before ` infix`, ` prefix` or ` postfix`)
+        /// replaced by `op`, so its `<` and `>` don't count as brackets.
+        static func withoutOperatorNames(_ text: Substring) -> [Character] {
+            let operatorCharacters = Set("/=-+!*%<>&|^~?.")
+            var characters = Array(text)
+            for fixity in [" infix", " prefix", " postfix"].map(Array.init) {
+                var end = characters.count - fixity.count
+                while end >= 0 {
+                    defer { end -= 1 }
+                    guard Array(characters[end..<(end + fixity.count)]) == fixity else { continue }
+                    var start = end
+                    while start > 0 && operatorCharacters.contains(characters[start - 1]) { start -= 1 }
+                    if start < end {
+                        characters.replaceSubrange(start..<end, with: Array("op"))
+                        end = start
+                    }
+                }
+            }
+            return characters
         }
 
         /// `TQ<digits>_` or `TY<digits>_` at the end: an await or suspend resume partial function.
@@ -199,6 +258,23 @@
 
     /// The async-frame numbers of a run (``AsyncFramesReport``).
     public enum AsyncFrameAnalysis {
+        /// The symbols' count may differ from the engine's (scaled to the classified samples) by this share of it, or
+        /// ``agreementSlackFrames`` if more, before the split is marked unreliable: past that, the symbol rule misses (or
+        /// invents) enough of the frames the tag marked that the async and other samples are not told apart. The two
+        /// count the same frames of the same samples, so they differ only where the rule is wrong (a stripped or
+        /// unknown runtime symbol), not by sampling noise; 20% leaves room for a few such frames in a mostly-async run.
+        public static let agreementTolerance = 0.2
+        public static let agreementSlackFrames = 2.0
+
+        /// Whether `bySymbol` agrees with the engine's `walked` within the tolerance, the engine's count scaled down by
+        /// the share of samples classified. Nil without the engine's count.
+        public static func symbolSplitReliable(bySymbol: Int, walked: UInt64?, classified: Int, notClassified: Int) -> Bool? {
+            guard let walked else { return nil }
+            let total = classified + notClassified
+            let expected = total > 0 ? Double(walked) * Double(classified) / Double(total) : Double(walked)
+            return abs(Double(bySymbol) - expected) <= max(agreementSlackFrames, agreementTolerance * expected)
+        }
+
         public static func report(_ stacks: CollectedStacks, asyncFramesWalked: UInt64?, samplesWritten: UInt64?) -> AsyncFramesReport {
             var symbolFrames = 0
             var asyncSamples = 0
@@ -239,6 +315,7 @@
                 asyncFramesWalked: asyncFramesWalked,
                 asyncFramesPerSample: asyncFramesWalked.flatMap { walked in samplesWritten.flatMap { $0 > 0 ? Double(walked) / Double($0) : nil } },
                 asyncFramesBySymbol: symbolFrames,
+                symbolSplitReliable: symbolSplitReliable(bySymbol: symbolFrames, walked: asyncFramesWalked, classified: classified, notClassified: stacks.samplesNotKept),
                 asyncSamples: asyncSamples,
                 asyncSampleShare: share(asyncSamples, classified),
                 asyncReachesMain: asyncReaching,

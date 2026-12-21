@@ -497,6 +497,11 @@
         public var asyncFramesPerSample: Double?
         /// The same count from the symbols of the classified samples' frames.
         public var asyncFramesBySymbol: Int
+        /// False when `asyncFramesBySymbol` is far from `asyncFramesWalked` (scaled to the classified samples): more
+        /// than 20% of it, or 2 frames if more (``AsyncFrameAnalysis/agreementTolerance``). The symbols then miss or
+        /// invent enough tagged frames that the split below doesn't tell async samples from the rest. Absent without
+        /// the engine's count, and in reports from before the field.
+        public var symbolSplitReliable: Bool?
         /// Samples with at least one async frame by symbol, and their share of the classified samples.
         public var asyncSamples: Int
         public var asyncSampleShare: Double?
@@ -625,7 +630,7 @@
                 idleFlagShare: 0, threadStates: ["running": 1000],
                 asyncFrames: AsyncFramesReport(
                     samplesClassified: 1000, samplesNotClassified: 0, distinctStacks: 40, asyncFramesWalked: 980, asyncFramesPerSample: 0.98,
-                    asyncFramesBySymbol: 980, asyncSamples: 980, asyncSampleShare: 0.98, asyncReachesMain: 979, asyncReachesMainShare: 0.999, syncSamples: 20,
+                    asyncFramesBySymbol: 980, symbolSplitReliable: true, asyncSamples: 980, asyncSampleShare: 0.98, asyncReachesMain: 979, asyncReachesMainShare: 0.999, syncSamples: 20,
                     syncReachesMain: 20, syncReachesMainShare: 1, asyncTerminalImages: ["libswift_Concurrency.dylib": 1],
                     topAsyncSymbols: ["A2`$s11A2Scenarios17a2AsyncMarkerLoopyyYaFTY1_": 980], rule: SwiftAsyncSymbols.rule)),
             footprint: FootprintReport(startBytes: 20_000_000, endBytes: 22_000_000, peakBytes: 23_000_000, memoryWarnings: 0, availableBytesAtEnd: 2_000_000_000),

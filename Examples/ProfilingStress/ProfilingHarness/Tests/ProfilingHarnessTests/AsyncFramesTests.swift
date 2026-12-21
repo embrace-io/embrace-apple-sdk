@@ -21,7 +21,13 @@
                 "$s4main3fooSiyYaKF",  // async throws
                 // An async closure in a sync function.
                 "$s11A2Scenarios011ConcurrencyB0O11startStream_8countersy16ProfilingHarness15ScenarioContextC_AA0A8CountersCtFZyyYaYbScMYccfU2_",
-                "$sxIeghHr_xs5Error_pIegHrzo_lTRTQ0_"  // a reabstraction thunk's resume function, by its suffix
+                "$sxIeghHr_xs5Error_pIegHrzo_lTRTQ0_",  // a reabstraction thunk's resume function, by its suffix
+                "$sxIeghHr_xs5Error_pIegHrzo_lTR",  // the thunk itself: its type is @async
+                // The concurrency runtime's own async entry points: a C name, or the C++ Impl it jumps to.
+                "swift_task_switch",
+                "_ZL21swift_task_switchImplPN5swift12AsyncContextEPU14swiftasynccallFvU19swift_async_contextS1_ENS_11ExecutorRefE",
+                "_ZL26swift_task_future_waitImplP12OpaqueValuePN5swift12AsyncContextE",
+                "swift_continuation_await"
             ]
             for symbol in async { XCTAssertTrue(SwiftAsyncSymbols.isAsyncFunction(symbol), "\(symbol): \(SwiftAsyncSymbols.demangle(symbol) ?? "-")") }
             let sync = [
@@ -32,7 +38,14 @@
                 "$s4main9TQ0_thingyyF",  // TQ0_ inside an identifier, not at the end
                 "main",
                 "profharness_marker_leaf",
-                "_dispatch_main_queue_callback_4CF"
+                "_dispatch_main_queue_callback_4CF",
+                "$sIeg_ytIegr_TR",  // a sync reabstraction thunk
+                // Runtime functions around an async entry point that are not async themselves.
+                "_ZL17swift_job_runImplPN5swift3JobENS_11ExecutorRefE",
+                "_ZN5swift9AsyncTask26flagAsAndEnqueueOnExecutorENS_11ExecutorRefE",
+                "swift_task_enqueueGlobal",
+                "swift_task_switchX",
+                "_ZL99swift_task_switch"  // a length past the end
             ]
             for symbol in sync { XCTAssertFalse(SwiftAsyncSymbols.isAsyncFunction(symbol), "\(symbol): \(SwiftAsyncSymbols.demangle(symbol) ?? "-")") }
             XCTAssertFalse(SwiftAsyncSymbols.isAsyncFunction(nil))
@@ -48,9 +61,42 @@
                 ("closure #1 () -> () in main.foo() async -> ()", false),
                 ("SwiftUI.View.task<A where A: Swift.Equatable>(id: A, _: @isolated(any) () async -> ()) -> some", false),
                 ("main.make() -> () async -> ()", false),
-                ("main.foo() -> ()", false)
+                ("main.foo() -> ()", false),
+                // A reabstraction thunk is async when the type it converts to is.
+                (
+                    "reabstraction thunk helper <A> from @escaping @callee_guaranteed @Sendable @async () -> (@out A)"
+                        + " to @escaping @callee_guaranteed @async () -> (@out A, @error @owned Swift.Error)", true
+                ),
+                ("partial apply forwarder for reabstraction thunk helper from @escaping @callee_guaranteed () -> () to @escaping @callee_guaranteed @async () -> ()", true),
+                ("reabstraction thunk helper from @escaping @callee_guaranteed () -> () to @escaping @callee_guaranteed () -> (@out ())", false),
+                (
+                    "reabstraction thunk helper from @callee_guaranteed (@guaranteed @escaping @callee_guaranteed @async () -> ()) -> ()"
+                        + " to @callee_guaranteed (@in_guaranteed @escaping @callee_guaranteed @async () -> ()) -> ()", false
+                ),
+                // An operator's < and > are no brackets.
+                ("static A2.Version.< infix(A2.Version, A2.Version) async -> Swift.Bool", true),
+                ("static A2.Version.< infix(A2.Version, A2.Version) -> Swift.Bool", false),
+                ("A2.>>> infix<A>(A, A) async throws -> A", true),
+                ("static Swift.Comparable...< infix(A, A) -> Swift.Range<A>", false),
+                ("static A2.Version.> prefix(A2.Version) async -> A2.Version", true)
             ]
             for (text, expected) in cases { XCTAssertEqual(SwiftAsyncSymbols.demangledSignatureIsAsync(text), expected, text) }
+        }
+
+        func test_symbolSplitReliable_whenTheSymbolsFindTheEnginesFramesWithinTolerance() {
+            func reliable(_ bySymbol: Int, _ walked: UInt64?, classified: Int = 800, notClassified: Int = 0) -> Bool? {
+                AsyncFrameAnalysis.symbolSplitReliable(bySymbol: bySymbol, walked: walked, classified: classified, notClassified: notClassified)
+            }
+            XCTAssertEqual(reliable(93, 93), true)
+            XCTAssertEqual(reliable(14, 97), false, "actorHop on iOS 17.5 before the runtime's entry points were known")
+            XCTAssertEqual(reliable(80, 97), true, "within 20%")
+            XCTAssertEqual(reliable(120, 97), false, "too many is as unreliable as too few")
+            XCTAssertEqual(reliable(10, 11), true)
+            XCTAssertEqual(reliable(1, 3), true, "within 2 frames")
+            XCTAssertEqual(reliable(0, 3), false)
+            XCTAssertEqual(reliable(0, 0), true)
+            XCTAssertEqual(reliable(50, 100, classified: 400, notClassified: 400), true, "the engine's count is scaled to the classified samples")
+            XCTAssertNil(reliable(10, nil))
         }
 
         func test_collector_countsDistinctStacks_andStopsKeepingNewOnesAtItsLimit() {
@@ -97,6 +143,7 @@
             XCTAssertEqual(report.asyncFramesWalked, 8)
             XCTAssertEqual(try XCTUnwrap(report.asyncFramesPerSample), 0.8, accuracy: 1e-9)
             XCTAssertEqual(report.asyncFramesBySymbol, 8)
+            XCTAssertEqual(report.symbolSplitReliable, true)
             XCTAssertEqual(report.asyncSamples, 8)
             XCTAssertEqual(try XCTUnwrap(report.asyncSampleShare), 0.8, accuracy: 1e-9)
             XCTAssertEqual(report.asyncReachesMain, 6)

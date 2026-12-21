@@ -553,6 +553,9 @@
             "samplesNotClassified" : {
               "type" : "integer"
             },
+            "symbolSplitReliable" : {
+              "type" : "boolean"
+            },
             "syncReachesMain" : {
               "type" : "integer"
             },

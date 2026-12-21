@@ -199,6 +199,7 @@
             second.stackQuality.asyncFrames?.asyncSampleShare = 0.95
             second.stackQuality.asyncFrames?.asyncReachesMainShare = 0.97
             second.stackQuality.asyncFrames?.syncReachesMainShare = 1
+            second.stackQuality.asyncFrames?.symbolSplitReliable = false
             try write(collecting, to: "a.json")
             try write(second, to: "b.json")
             var plain = report(scenario: "idle")
@@ -211,11 +212,12 @@
             XCTAssertEqual(async.asyncSampleShare, 0.95)
             XCTAssertEqual(async.asyncReachesMainShare, 0.97, "the lowest over the runs")
             XCTAssertEqual(async.syncReachesMainShare, 0.98)
+            XCTAssertEqual(async.asyncSplitUnreliableRuns, 1)
             let idle = try group(summary, "idle")
             XCTAssertEqual(idle.asyncFramesPerSample, 0.1)
             XCTAssertNil(idle.asyncSampleShare, "a scenario that doesn't collect its stacks has no split")
             let markdown = summary.markdown()
-            XCTAssertTrue(markdown.contains("| 0.95/sample; 95.0% of samples, main 97.0% async / 98.0% other |"), markdown)
+            XCTAssertTrue(markdown.contains("| 0.95/sample; 95.0% of samples, main 97.0% async / 98.0% other (split unreliable in 1 of 2 runs) |"), markdown)
             XCTAssertTrue(markdown.contains("| 100.0% | 0.10/sample | 0 |"), markdown)
         }
 

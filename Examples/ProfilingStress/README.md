@@ -236,10 +236,16 @@ How the harness judges them, where it differs from a plain reading of the plan:
   `collectsStacks: true` keeps every distinct stack (up to 50,000), and its report gets `stackQuality.asyncFrames`:
   the samples with an async frame and how many of them, and of the rest, reach `main`. A frame is async when its
   symbol is an async resume partial function (`TQn_`, `TYn_`) or demangles (`swift_demangle`) to a signature that is
-  itself `async`, not one that only takes an async closure (`View.task`); the deepest frame isn't counted, as the
-  engine doesn't check its record. `asyncFramesBySymbol` beside the engine's `asyncFramesWalked` says how well the
-  symbols found the frames the tag marked. `assess` gets the stacks too (`ScenarioAssessment.stacks`), with the
-  watchdog's report.
+  itself `async`, not one that only takes an async closure (`View.task`); a reabstraction thunk is async when the type
+  it converts to is `@async`. The concurrency runtime's own async entry points (`swift_task_switch`,
+  `swift_task_future_wait`, `swift_taskGroup_wait_next_throwing`, `swift_asyncLet_wait`, `swift_continuation_await`
+  and the rest of `SwiftAsyncSymbols.runtimeAsyncEntryPoints`) carry the tag too, under a C name or the C++ name of
+  their `...Impl`; on an iOS 17.5 simulator `swift_task_switch` holds most of actorHop's tagged frames. The deepest
+  frame isn't counted, as the engine doesn't check its record. `asyncFramesBySymbol` beside the engine's
+  `asyncFramesWalked` says how well the symbols found the frames the tag marked, and `symbolSplitReliable` is false
+  when the two differ by more than 20% of the engine's count (scaled to the samples classified), or 2 frames if more:
+  the split then misfiles samples, as where a device's shared cache has no local symbols. `assess` gets the stacks too
+  (`ScenarioAssessment.stacks`), with the watchdog's report.
 
 ## The sample app
 
@@ -408,8 +414,8 @@ the directory, counts each run once, and prints a Markdown table: one row per ar
 column per scenario, each cell `pass`, `FAIL` (or another result), or `2/3 pass` for repeated runs. A details
 table follows with the sample count, the suspension p99 and max, the suspension p99.9, the marker hit rate against
 its duty cycle, the share of walks reaching `main`, the async frames per sample (and, for scenarios that collect their
-stacks, the share of samples in async code and how many of those and of the rest reach `main`), F1 stalls and the
-failure reasons. `--json` prints the same as JSON.
+stacks, the share of samples in async code and how many of those and of the rest reach `main`, with `split unreliable
+in n of m runs` where the symbols disagree with the engine's count), F1 stalls and the failure reasons. `--json` prints the same as JSON.
 A run that asked for a worker policy other than the engine's default (`--worker-policy interactive`), or didn't get
 the one it asked for, carries it in its architecture (`native-swiftui-sample (worker interactive)`,
 `... (worker realtime, applied interactive)`, or `(worker default, applied interactive)` when the engine's default
