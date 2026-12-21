@@ -439,6 +439,20 @@
             "\(report.app.bundleIdentifier ?? report.app.name)|\(report.run.scenario)|\(report.run.startedAt)|\(report.run.seed)"
         }
 
+        /// The engine's default worker policy (its DECISIONS.md SA-17), which a run gets when it asks for none.
+        static let engineDefaultWorkerPolicy = WorkerPolicy.interactive
+
+        /// The architecture, with the engine worker's scheduling when the run asked for a policy other than the engine's
+        /// default or did not get the one it asked for, so runs under different policies get cells of their own. A run
+        /// at the engine's default, asked for or not, gets none.
+        static func architectureLabel(_ report: HarnessReport) -> String {
+            guard let policy = report.run.workerPolicy, let requested = policy.requested else { return report.app.architecture }
+            if let applied = policy.applied, applied != requested {
+                return "\(report.app.architecture) (worker \(requested.rawValue), applied \(applied.rawValue))"
+            }
+            return requested == engineDefaultWorkerPolicy ? report.app.architecture : "\(report.app.architecture) (worker \(requested.rawValue))"
+        }
+
         static func deviceLabel(_ device: DeviceInfo) -> String {
             "\(device.model)\(device.isSimulator ? " simulator" : "") \(device.osName) \(device.osVersion)"
         }
@@ -450,7 +464,7 @@
 
         func run(from report: HarnessReport, url: URL) -> SummaryRun {
             SummaryRun(
-                architecture: report.app.architecture, device: Self.deviceLabel(report.device), scenario: report.run.scenario, status: Self.status(of: report),
+                architecture: Self.architectureLabel(report), device: Self.deviceLabel(report.device), scenario: report.run.scenario, status: Self.status(of: report),
                 report: report, reasons: report.failureReasons, source: relative(url))
         }
 
@@ -481,7 +495,7 @@
             var labels: [String: (architecture: String, device: String)] = [:]
             for entry in records {
                 if let found = recordReport(entry) {
-                    labels[labelKey(entry.record)] = (found.report.app.architecture, Self.deviceLabel(found.report.device))
+                    labels[labelKey(entry.record)] = (Self.architectureLabel(found.report), Self.deviceLabel(found.report.device))
                 }
             }
 

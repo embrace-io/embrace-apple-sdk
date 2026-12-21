@@ -34,6 +34,7 @@
             report.outcome = outcome
             report.failureReasons = reasons
             report.app.architecture = architecture
+            report.run.workerPolicy = WorkerPolicyReport(requested: nil, applied: .interactive)
             report.app.bundleIdentifier = "io.embrace.profiling.SampleApp"
             report.device.model = "iPhone18,1"
             report.device.isSimulator = true
@@ -198,6 +199,31 @@
             let groups = try XCTUnwrap(object["groups"] as? [[String: Any]])
             XCTAssertEqual(groups.first { $0["scenario"] as? String == "cpuContention" }?["suspensionP999Microseconds"] as? Double, 16_384)
             XCTAssertNil(groups.first { $0["scenario"] as? String == "idle" }?["suspensionP999Microseconds"])
+        }
+
+        func test_workerPolicy_splitsTheCells() throws {
+            var engineDefault = report(scenario: "cpuContention", startedAt: "2026-12-17T12:00:00.000Z")
+            engineDefault.run.workerPolicy = WorkerPolicyReport(requested: nil, applied: .interactive)
+            var interactive = report(scenario: "cpuContention", startedAt: "2026-12-17T12:01:00.000Z")
+            interactive.run.workerPolicy = WorkerPolicyReport(requested: .interactive, applied: .interactive)
+            var initiated = report(scenario: "cpuContention", startedAt: "2026-12-17T12:02:00.000Z")
+            initiated.run.workerPolicy = WorkerPolicyReport(requested: .initiated, applied: .initiated)
+            var realtime = report(scenario: "cpuContention", startedAt: "2026-12-17T12:03:00.000Z")
+            realtime.run.workerPolicy = WorkerPolicyReport(requested: .realtime, applied: .realtime, realtimeKernReturn: 0)
+            var refused = report(scenario: "cpuContention", startedAt: "2026-12-17T12:04:00.000Z")
+            refused.run.workerPolicy = WorkerPolicyReport(requested: .realtime, applied: .interactive, realtimeKernReturn: 5)
+            var older = report(scenario: "cpuContention", startedAt: "2026-12-17T12:05:00.000Z")
+            older.run.workerPolicy = nil
+            for (index, entry) in [engineDefault, interactive, initiated, realtime, refused, older].enumerated() { try write(entry, to: "\(index).json") }
+
+            let summary = try ReportSummary.load(directory: root)
+            let cells = summary.groups.map { "\($0.architecture): \($0.runs)" }.sorted()
+            XCTAssertEqual(
+                cells,
+                [
+                    "native-swiftui-sample (worker initiated): 1", "native-swiftui-sample (worker realtime): 1",
+                    "native-swiftui-sample (worker realtime, applied interactive): 1", "native-swiftui-sample: 3"
+                ])
         }
 
         func test_json_carriesTheGroups() throws {

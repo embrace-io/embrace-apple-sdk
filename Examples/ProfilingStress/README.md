@@ -267,12 +267,16 @@ Examples/ProfilingStress/run.sh SampleApp crashMidSession --repeat 20
 Examples/ProfilingStress/run.sh path/to/Other.app lockStorm --device <udid>
 Examples/ProfilingStress/run.sh path/to/MacApp.app idle          # macOS: runs the executable
 Examples/ProfilingStress/run.sh SampleApp idle --device <udid> --duration 1000 --interval-ms 10   # a long run
+Examples/ProfilingStress/run.sh SampleApp cpuContention --repeat 3 --worker-policy initiated      # another worker policy
 ```
 
 A **long run** (`--duration 1000 --interval-ms 10`, about 100,000 samples) is for the suspension tail: the report's
 p99.9, and the histogram's counts over 1 ms and 16 ms. The default timeout, the duration plus 120 s, covers it: the
 launch and the teardown take seconds whatever the duration, and the runner's memory and its report stay bounded
 (the harness's own long runs, `RealRunTests.test_longRun_*`, check both).
+
+**`--worker-policy initiated|interactive|realtime`** passes `-ProfWorkerPolicy`, so the engine's worker runs under
+that policy instead of the engine's default, `interactive`, to compare them. Without it run.sh asks for none.
 
 - **The app** is `SampleApp`, which run.sh finds in `DerivedData/Build/Products` at the repository root (or in
   `$PROFHARNESS_DERIVED_DATA`), or a path: an iOS or tvOS `.app` for `--sim` and `--device`, a macOS `.app`,
@@ -332,7 +336,11 @@ This builds and runs `profharness-summarize`, which reads every report, `run.jso
 the directory, counts each run once, and prints a Markdown table: one row per architecture and device, one
 column per scenario, each cell `pass`, `FAIL` (or another result), or `2/3 pass` for repeated runs. A details
 table follows with the sample count, the suspension p99 and max, the suspension p99.9, the marker hit rate against
-its duty cycle, the share of walks reaching `main`, F1 stalls and the failure reasons. `--json` prints the same as JSON. A run
+its duty cycle, the share of walks reaching `main`, F1 stalls and the failure reasons. `--json` prints the same as JSON.
+A run that asked for a worker policy other than the engine's default (`--worker-policy initiated` or `realtime`), or
+didn't get the one it asked for, carries it in its architecture (`native-swiftui-sample (worker initiated)`,
+`... (worker realtime, applied interactive)`), so runs under different policies get cells of their own; a run at the
+engine's default carries none. A run
 is counted once: every report under a run's directory is that run's, and when the report its `run.json` names
 doesn't decode, the newest decodable report of its scenario there stands in for it.
 
