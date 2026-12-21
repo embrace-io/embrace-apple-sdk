@@ -1244,8 +1244,7 @@
         func test_realSampler_spinningThread_samplesAreRunning() throws {
             let thread = try XCTUnwrap(emb_test_thread_create(10))
             defer { emb_test_thread_destroy(thread) }
-            let port = emb_test_thread_get_port(thread)
-            emb_sampler_set_main_thread_for_testing(port, try XCTUnwrap(pthread_from_mach_thread_np(port)))
+            emb_sampler_set_main_thread_for_testing(emb_test_thread_get_port(thread), emb_test_thread_get_pthread(thread))
             defer { ProfilingEngine.recacheMainThreadForTesting() }
 
             let config = try ProfilingConfiguration(samplingIntervalMs: 10, minSamplingIntervalMs: 1)

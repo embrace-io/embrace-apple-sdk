@@ -10,6 +10,7 @@
 #if !TARGET_OS_WATCH
 
 #include <mach/mach_types.h>
+#include <pthread.h>
 #include <stddef.h>
 
 #ifdef __cplusplus
@@ -27,7 +28,13 @@ emb_test_thread_t emb_test_thread_create(size_t stack_depth);
 /// Returns the Mach thread port for the test thread.
 thread_t emb_test_thread_get_port(emb_test_thread_t t);
 
-/// Signal the thread to stop and wait for it to exit, then free resources.
+/// Returns the pthread for the test thread. The test already holds it, so there is no need to look it
+/// up from the port with pthread_from_mach_thread_np.
+pthread_t emb_test_thread_get_pthread(emb_test_thread_t t);
+
+/// Signal the thread to stop and wait for it to exit, then free resources. pthread_join returns
+/// before the kernel has finished terminating the thread, so for a short while afterwards the port
+/// can still name a live thread.
 void emb_test_thread_destroy(emb_test_thread_t t);
 
 #ifdef __cplusplus

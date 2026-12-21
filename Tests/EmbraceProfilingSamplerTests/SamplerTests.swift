@@ -518,8 +518,7 @@
 
             let thread = try XCTUnwrap(emb_test_thread_create(700))
             defer { emb_test_thread_destroy(thread) }
-            let port = emb_test_thread_get_port(thread)
-            emb_sampler_set_main_thread_for_testing(port, try XCTUnwrap(pthread_from_mach_thread_np(port)))
+            emb_sampler_set_main_thread_for_testing(emb_test_thread_get_port(thread), emb_test_thread_get_pthread(thread))
             defer { emb_sampler_set_main_thread_for_testing(0, nil) }
 
             let config = emb_sampler_config_t(
@@ -604,9 +603,8 @@
             }
             defer { emb_test_thread_destroy(testThread) }
 
-            let port = emb_test_thread_get_port(testThread)
-            let pth = pthread_from_mach_thread_np(port)
-            emb_sampler_set_main_thread_for_testing(port, pth!)
+            emb_sampler_set_main_thread_for_testing(
+                emb_test_thread_get_port(testThread), emb_test_thread_get_pthread(testThread))
 
             let config = emb_sampler_config_t(
                 sampling_interval_ms: 50, min_sampling_interval_ms: 10,
@@ -641,8 +639,7 @@
             defer { emb_test_thread_destroy(testThread) }
 
             let port = emb_test_thread_get_port(testThread)
-            let pth = try XCTUnwrap(pthread_from_mach_thread_np(port))
-            emb_sampler_set_main_thread_for_testing(port, pth)
+            emb_sampler_set_main_thread_for_testing(port, emb_test_thread_get_pthread(testThread))
             defer { emb_sampler_set_main_thread_for_testing(0, nil) }
 
             XCTAssertEqual(thread_suspend(port), KERN_SUCCESS)

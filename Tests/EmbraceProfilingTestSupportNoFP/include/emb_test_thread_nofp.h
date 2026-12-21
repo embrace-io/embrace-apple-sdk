@@ -10,6 +10,7 @@
 #if !TARGET_OS_WATCH
 
 #include <mach/mach_types.h>
+#include <pthread.h>
 #include <stddef.h>
 
 #ifdef __cplusplus
@@ -27,6 +28,10 @@ emb_test_thread_nofp_t emb_test_thread_nofp_create(size_t stack_depth);
 
 /// Returns the Mach thread port for the test thread.
 thread_t emb_test_thread_nofp_get_port(emb_test_thread_nofp_t t);
+
+/// Returns the pthread for the test thread. Use it rather than looking the pthread up from the port
+/// with pthread_from_mach_thread_np (see emb_test_thread_get_pthread).
+pthread_t emb_test_thread_nofp_get_pthread(emb_test_thread_nofp_t t);
 
 /// Signal the thread to stop and wait for it to exit, then free resources.
 void emb_test_thread_nofp_destroy(emb_test_thread_nofp_t t);
