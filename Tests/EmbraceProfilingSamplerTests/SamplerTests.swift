@@ -9,6 +9,21 @@
     import EmbraceProfilingTestSupport
     import XCTest
 
+    /// The worker thread the sampler's worker-starting hook ran on, for the detach test. The port comes
+    /// from mach_thread_self(), which adds a send right the test releases: while it holds that right the
+    /// kernel cannot give the port name to another thread.
+    private enum HookedWorker {
+        static var pthread: pthread_t?
+        static var port = mach_port_t(MACH_PORT_NULL)
+    }
+
+    /// Worker-starting hook: records the worker's pthread_t and Mach port. The worker stores them before
+    /// it faults, and the fault's release store publishes them to a test that has seen FAULTED.
+    private let recordHookedWorker: @convention(c) () -> Void = {
+        HookedWorker.pthread = pthread_self()
+        HookedWorker.port = mach_thread_self()
+    }
+
     final class SamplerTests: XCTestCase {
 
         // MARK: - Helpers
@@ -464,6 +479,52 @@
             // Attempting to restart should return FAULTED.
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_FAULTED,
                 "Starting a faulted sampler should return FAULTED")
+        }
+
+        /// A worker that exits on a fault detaches itself, so libpthread drops it from its thread list. A
+        /// joinable thread nobody joins stays listed under its old Mach port name, and
+        /// pthread_from_mach_thread_np returns that dead thread for its port, and for any new thread the
+        /// kernel later gives the same name.
+        func test_threadSuspendFailure_workerExitsDetached_portNoLongerResolvesToIt() throws {
+            let buf = makeBuffer()
+            defer { emb_ring_buffer_destroy(buf) }
+
+            HookedWorker.pthread = nil
+            HookedWorker.port = mach_port_t(MACH_PORT_NULL)
+            emb_sampler_set_worker_starting_hook_for_testing(recordHookedWorker)
+            defer { emb_sampler_set_worker_starting_hook_for_testing(nil) }
+
+            // A dead main-thread port makes the worker's first thread_suspend fail.
+            emb_sampler_set_main_thread_for_testing(mach_port_t(bitPattern: -1), pthread_self())
+            defer {
+                if pthread_main_np() != 0 {
+                    emb_sampler_set_main_thread_for_testing(pthread_mach_thread_np(pthread_self()), pthread_self())
+                }
+            }
+
+            let config = emb_sampler_config_t(
+                sampling_interval_ms: 50, min_sampling_interval_ms: 10,
+                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false)
+            XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
+            XCTAssertTrue(waitUntil { emb_sampler_get_state() == EMB_SAMPLER_FAULTED })
+            XCTAssertEqual(emb_sampler_get_fault_reason().map { String(cString: $0) }, "thread_suspend failed")
+
+            let worker = try XCTUnwrap(HookedWorker.pthread, "the worker-starting hook did not run")
+            let port = HookedWorker.port
+            XCTAssertNotEqual(port, mach_port_t(MACH_PORT_NULL))
+            defer { mach_port_deallocate(mach_task_self_, port) }
+
+            // The worker has exited once the send right the test holds is a dead name: the thread is gone,
+            // and libpthread updated its thread list before that (in _pthread_terminate).
+            let deadNameType: mach_port_type_t = 1 << (16 + 4)  // MACH_PORT_TYPE_DEAD_NAME (a function-like macro)
+            XCTAssertTrue(waitUntil {
+                var type: mach_port_type_t = 0
+                return mach_port_type(mach_task_self_, port, &type) == KERN_SUCCESS && type & deadNameType != 0
+            }, "the faulted worker did not exit")
+
+            // While the test holds the name, no new thread can have it, so only the dead worker could match.
+            XCTAssertNotEqual(pthread_from_mach_thread_np(port), worker,
+                              "the faulted worker stayed on libpthread's thread list under its port name")
         }
 
         /// Fills `buf` exactly with 64-byte records (6 frames; 64 divides every page size), so the oldest

@@ -29,7 +29,9 @@ static const int EMB_SAMPLER_STARTING_OR_STOPPING_MASK = EMB_SAMPLER_STARTING | 
 
 static emb_ring_buffer_t *g_buffer;        // Note: owned by the caller, not us.
 static pthread_t g_worker;                 // Stored before the worker first runs (it is created
-                                           // suspended); read only by the reaper. See emb_sampler_start.
+                                           // suspended); read only by the reaper, never by the worker
+                                           // (a faulted worker detaches via pthread_self()). See
+                                           // emb_sampler_start and sampler_worker_exit_unjoined.
 static _Atomic int g_state = EMB_SAMPLER_STOPPED;
 static _Atomic bool g_paused = false;      // When true (and state is RUNNING), worker skips
                                            // sample capture but continues its wake cadence.
@@ -146,6 +148,11 @@ static inline int sampler_cas_multi(int valid_from_mask, emb_sampler_state_t des
 ///   2. The worker thread may be stuck (e.g. target thread left suspended with
 ///      a dead port), so pthread_join could block indefinitely.
 ///   3. Leaking a few KB is preferable to risking deadlock or use-after-free.
+/// A worker that does return after a fault detaches itself
+/// (sampler_worker_exit_unjoined): libpthread keeps an exited joinable thread
+/// on its thread list under its old Mach port name, so once the kernel reuses
+/// that name, pthread_from_mach_thread_np would return the dead worker for a
+/// new thread. Nothing joins it either way; a stuck worker stays stuck as before.
 ///
 /// MEMORY ORDERING CONTRACT:
 /// The non-atomic write to g_fault_reason happens-before the release-store to
@@ -215,6 +222,30 @@ static inline bool sampler_configs_equal(const emb_sampler_config_t *a,
 _Static_assert(sizeof(emb_sampler_config_t) == 32,
     "emb_sampler_config_t size changed; update sampler_configs_equal.");
 
+/// Ends the worker on every exit that did not move the session to ZOMBIE, which is every exit after a
+/// fault. Detaching lets libpthread reclaim the thread when it returns; a joinable thread nobody joins
+/// stays on libpthread's thread list under its old Mach port name, and pthread_from_mach_thread_np
+/// returns it for any new thread the kernel gives that name.
+///
+/// OWNERSHIP: exactly one party settles the worker's thread. ZOMBIE is stored only by the worker's own
+/// STOPPING -> ZOMBIE CAS, and the reaper joins only after winning ZOMBIE -> REAPING. A worker that won
+/// ZOMBIE returns joinable and the reaper joins it; a worker that did not win it calls this, and since
+/// FAULTED never leads back to ZOMBIE for this worker (only a new session's worker, after start has
+/// stored its handle in g_worker, can store ZOMBIE again), nothing will ever join this thread. This
+/// assumes one live worker per session, which production guarantees (FAULTED is terminal). Tests that
+/// inject a fault into a live worker, reset and start again break it: the old worker could win the new
+/// session's ZOMBIE, so the reaper would join the new worker after it detached. Wait for a faulted
+/// worker to exit before resetting.
+///
+/// pthread_detach on the calling thread never joins (the thread has not exited) and wakes no joiner
+/// (there is none). It takes libpthread's thread-list lock, which the thread's own exit takes anyway
+/// (_pthread_terminate), so it can block only where returning would already block. Uses pthread_self(),
+/// never g_worker, which a later session may be writing (after emb_sampler_reset_for_testing).
+static void *sampler_worker_exit_unjoined(void) {
+    (void)pthread_detach(pthread_self());
+    return NULL;
+}
+
 static void *sampler_thread_func(void *arg) {
     (void)arg;
 
@@ -224,7 +255,9 @@ static void *sampler_thread_func(void *arg) {
     // If stop() was called during startup, state is STOPPING, so skip
     // straight to ZOMBIE. Any other state is a bug, so we fault.
     if (sampler_cas_state(EMB_SAMPLER_STARTING, EMB_SAMPLER_RUNNING) != CAS_SUCCESS) {
-        sampler_checked_transition(EMB_SAMPLER_STOPPING, EMB_SAMPLER_ZOMBIE);
+        if (!sampler_checked_transition(EMB_SAMPLER_STOPPING, EMB_SAMPLER_ZOMBIE)) {
+            return sampler_worker_exit_unjoined();
+        }
         return NULL;
     }
 
@@ -283,12 +316,12 @@ static void *sampler_thread_func(void *arg) {
                 // Most likely the Mach port is dead/invalid (thread terminated or port recycled), but
                 // nothing here checks which; emb_sampler_get_fault_kern_return() has the code.
                 // We go directly to FAULTED, bypassing the normal STOPPING→ZOMBIE→
-                // REAPING→STOPPED path. The worker thread returns without being joined,
-                // and g_stack_frames is leaked. See sampler_fault() for rationale.
+                // REAPING→STOPPED path. The worker thread detaches and returns without being
+                // joined, and g_stack_frames is leaked. See sampler_fault() for rationale.
                 // The thread is not suspended here, so logging is safe.
                 os_log_error(emb_profiling_log(), "Worker thread exiting: thread_suspend failed (kr %d)", suspend_kr);
                 sampler_fault_kr("thread_suspend failed", suspend_kr);
-                return NULL;
+                return sampler_worker_exit_unjoined();
             }
 
             // ====================================================================
@@ -339,11 +372,13 @@ static void *sampler_thread_func(void *arg) {
                 // Most likely the Mach port is dead/invalid (unchecked; the code is recorded). The
                 // target thread is left suspended (if it still exists) because we have no valid port
                 // to resume it, and retrying would fail identically. Same fault
-                // path as thread_suspend: direct to FAULTED, worker thread and
-                // g_stack_frames are leaked. See sampler_fault() for rationale.
-                // No log: the target may still be suspended, holding the os_log lock.
+                // path as thread_suspend: direct to FAULTED, the worker thread detaches
+                // unjoined and g_stack_frames is leaked. See sampler_fault() for rationale.
+                // No log: the target may still be suspended, holding the os_log lock. The
+                // detach takes libpthread's thread-list lock, as this thread's exit does anyway
+                // (see sampler_worker_exit_unjoined).
                 sampler_fault_kr("thread_resume failed", resume_kr);
-                return NULL;
+                return sampler_worker_exit_unjoined();
             }
 
             // END ASYNC-SAFE SECTION
@@ -363,10 +398,10 @@ static void *sampler_thread_func(void *arg) {
                                           thread_state, flags);
                 if (ws == EMB_RING_WRITE_CORRUPTION_DETECTED) {
                     sampler_fault("ring buffer corruption detected");
-                    return NULL;
+                    return sampler_worker_exit_unjoined();
                 } else if (ws != EMB_RING_WRITE_OK) {
                     sampler_fault("ring buffer write failed (buffer corrupt or misconfigured)");
-                    return NULL;
+                    return sampler_worker_exit_unjoined();
                 }
             }
         }
@@ -387,7 +422,11 @@ static void *sampler_thread_func(void *arg) {
         mach_wait_until(next_deadline);
     }
 
-    sampler_checked_transition(EMB_SAMPLER_STOPPING, EMB_SAMPLER_ZOMBIE);
+    // The loop ends when the state leaves RUNNING: STOPPING (the reaper joins once this CAS stores
+    // ZOMBIE) or FAULTED (the CAS fails, and nobody will join).
+    if (!sampler_checked_transition(EMB_SAMPLER_STOPPING, EMB_SAMPLER_ZOMBIE)) {
+        return sampler_worker_exit_unjoined();
+    }
     return NULL;
 }
 

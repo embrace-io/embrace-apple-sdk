@@ -38,9 +38,9 @@
 /// only one thread can start, and only one thread can reap. The stop path
 /// is non-blocking: it flips a flag and the worker exits on its next
 /// iteration. Unrecoverable errors (dead Mach port, state violation)
-/// transition to a terminal FAULTED state, intentionally leaking the worker
-/// thread and frame buffer rather than risking deadlock or use-after-free
-/// during cleanup.
+/// transition to a terminal FAULTED state. Nothing joins the worker or frees
+/// the frame buffer, rather than risk deadlock or use-after-free during
+/// cleanup; a worker that returns detaches itself, and only a stuck one leaks.
 
 #ifndef emb_sampler_h
 #define emb_sampler_h
@@ -90,8 +90,9 @@ typedef enum {
     EMB_SAMPLER_ZOMBIE   = 1 << 4,  // Worker exited, needs join + cleanup.
     EMB_SAMPLER_REAPING  = 1 << 5,  // Cleanup in progress (join + free).
     EMB_SAMPLER_FAULTED  = 1 << 6,  // Unrecoverable runtime error, permanently dead.
-                                    // Intentionally terminal: the worker thread and
-                                    // g_stack_frames are leaked (not joined/freed).
+                                    // Intentionally terminal: the worker is not joined
+                                    // (it detaches itself if it returns) and
+                                    // g_stack_frames is leaked.
                                     // Recovery is impossible in production because the
                                     // fault conditions (dead Mach port, state machine
                                     // violation) indicate a broken runtime. The only

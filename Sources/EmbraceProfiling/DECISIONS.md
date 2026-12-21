@@ -378,18 +378,28 @@ right after starting it (EN-2). Source: [#579 body](https://github.com/embrace-i
 
 **Decision.** On an unrecoverable error the sampler stores `FAULTED` and abandons the worker thread
 and `g_stack_frames`: no `pthread_join`, no `free`. `start`, `stop` and further operations treat
-`FAULTED` as final for the process.
+`FAULTED` as final for the process. A worker that returns after a fault detaches itself
+(`pthread_detach(pthread_self())`) so libpthread reclaims it; a stuck worker stays stuck, as before.
 
 **Why.** A dead Mach port or state violation means the runtime is broken; joining a worker that may be
 holding the target suspended could block forever, and cleanup risks use-after-free. Leaking a few KB
-is cheaper.
+is cheaper. The detach is because libpthread keeps an exited joinable thread on its thread list under
+its old Mach port name, and `pthread_from_mach_thread_np` returns the first match, so once the kernel
+reused the name, a lookup of a new thread (a crash reporter naming threads, say) got the dead worker.
+It adds no hang risk: the worker detaches only on an exit that did not store `ZOMBIE`, and only the
+worker stores `ZOMBIE`, so the reaper (which joins only after `ZOMBIE -> REAPING`) never joins a
+detached worker. Detaching the calling thread never joins or waits, and the libpthread lock it takes is
+one the thread's own exit takes anyway. This relies on one live worker per session, which holds in
+production because `FAULTED` is terminal; a test that injects a fault into a live worker and then
+resets and starts again must wait for the old worker to exit first.
 
 **Divergence.** In #579 the test-only reset was agreed to free `g_stack_frames` and clear
 `g_buffer`/`g_fault_reason` when recovering from `FAULTED`. The merged `emb_sampler_reset_for_testing`
 clears only the reason, its `kern_return_t`, the pause flag and the state, and its comment says the leaks are accepted. See
 section 8.
 
-**Status.** In effect (production). Source:
+**Status.** In effect (production). The self-detach came later, in commit "Detach the sampler's worker
+when it exits faulted". Source:
 [#579 body](https://github.com/embrace-io/embrace-apple-sdk/pull/579),
 [#579 r3179098782](https://github.com/embrace-io/embrace-apple-sdk/pull/579#discussion_r3179098782),
 [#579 r3189126834](https://github.com/embrace-io/embrace-apple-sdk/pull/579#discussion_r3189126834).

@@ -581,7 +581,7 @@ Do not call the engine from a signal handler or crash handler: none of it is asy
 ## 9. FAULTED
 
 If the sampler hits a condition it cannot recover from, it enters a terminal `FAULTED` state for the rest
-of the process. What causes it, and why the worker is leaked on purpose, is in
+of the process. What causes it, and why the worker is never joined, is in
 [ARCHITECTURE.md section 7](ARCHITECTURE.md#7-lifecycle-and-state-machine).
 
 What you see:

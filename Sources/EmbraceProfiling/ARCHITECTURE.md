@@ -500,7 +500,8 @@ caller wins a `start` and exactly one wins the reap.
    FAULTED (terminal): entered from RUNNING or STOPPING when the worker hits thread_suspend or
    thread_resume failure or a ring-buffer write failure, from STARTING or STOPPING when start cannot
    resume the worker it created suspended, and from any state on a state-machine violation. The
-   worker thread and the frame buffer are leaked on purpose.
+   worker thread is never joined (one that returns detaches itself) and the frame buffer is leaked,
+   on purpose.
 ```
 
 - **Start.** `start` first reaps a finished previous session, then CASes `STOPPED -> STARTING`. Only
@@ -530,7 +531,9 @@ caller wins a `start` and exactly one wins the reap.
 - **FAULTED.** A failed suspend or resume means the main thread's port is dead or the thread is gone,
   a failed ring write or detected corruption means the buffer is untrustworthy, and a state-machine
   violation means a bug. In each case the sampler stores `FAULTED` and abandons the worker rather
-  than joining a thread that may be stuck. Production treats it as permanent for the process: `state`
+  than joining a thread that may be stuck. A worker that does return detaches itself, so libpthread
+  does not keep listing it under a Mach port name the kernel may give a new thread (DECISIONS SA-3).
+  Production treats it as permanent for the process: `state`
   reports `.faulted(reason:)` (with the Mach error when a suspend or resume failed), `start` and
   `retrieveSamples` return `.faulted(reason:)`, `finalizeStorage()` returns `.faulted` and does nothing,
   and the samples in a file-backed buffer are still on disk for recovery next launch. Only the
@@ -704,7 +707,7 @@ A short list. [DECISIONS.md](DECISIONS.md) has the reasoning, the alternatives a
 - **A CAS gate instead of `os_unfair_lock`** in the Swift layer (section 8).
 - **Pause as a flag, not a state** (section 7.2).
 - **Terminal `FAULTED` with deliberate leaks.** `pthread_join` on a worker that may be stuck is worse
-  than leaking a few KB.
+  than leaking a few KB; a faulted worker that returns detaches itself.
 - **Thread state captured before the suspend**, to keep the suspended window short.
 - **Flat-frame `ProfilingResult`**: samples view one shared frame array, with no per-sample allocation.
 - **`CLOCK_MONOTONIC_RAW` timestamps**, consistent with the rest of the SDK.
