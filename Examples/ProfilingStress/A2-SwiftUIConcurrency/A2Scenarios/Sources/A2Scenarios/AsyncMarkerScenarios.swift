@@ -21,7 +21,7 @@ enum AsyncMarkerScenarios {
             collectsStacks: true,
             assess: { assessment in
                 [
-                    A2Checks.asyncTagPresent(assessment), A2Checks.attributionBelowMarker(assessment, token: "a2AsyncMarkerLoop"),
+                    A2Checks.asyncTagPresent(assessment, evidence: .dominant), A2Checks.attributionBelowMarker(assessment, token: "a2AsyncMarkerLoop"),
                     A2Checks.asyncSplit(assessment)
                 ]
             },
@@ -41,7 +41,7 @@ enum AsyncMarkerScenarios {
             collectsStacks: true,
             assess: { assessment in
                 [
-                    A2Checks.asyncTagPresent(assessment), A2Checks.attributionBelowMarker(assessment, token: "a2LongSyncCall"),
+                    A2Checks.asyncTagPresent(assessment, evidence: .dominant), A2Checks.attributionBelowMarker(assessment, token: "a2LongSyncCall"),
                     A2Checks.asyncSplit(assessment)
                 ]
             },
@@ -58,15 +58,12 @@ enum AsyncMarkerScenarios {
             collectsStacks: true,
             assess: { assessment in
                 [
-                    A2Checks.asyncTagPresent(assessment), A2Checks.noWatchdogEvents(assessment), walkContinuesPastBody(assessment),
+                    A2Checks.asyncTagPresent(assessment, evidence: .dominant), A2Checks.noWatchdogEvents(assessment), walkContinuesPastBody(assessment),
                     A2Checks.asyncSplit(assessment)
                 ]
             },
             run: { context in
-                A2Tasks.startOnMain(context) {
-                    let checksum = await a2AsyncBodySpin(context)
-                    context.setDetail("asyncBodyChecksum", String(checksum))
-                }
+                A2Tasks.startOnMain(context) { _ = await a2AsyncBodySpin(context) }
             })
     }
 
@@ -127,7 +124,8 @@ func a2LongSyncCall(milliseconds: UInt32) async {
 }
 
 /// asyncBody: the spin is in the async function's own body. The clock is read once per 4,096 iterations, so the PC
-/// is almost always in the body's own instructions.
+/// is almost always in the body's own instructions. The checksum goes into the details at each suspension, as the run
+/// goes: the loop's last pass can end after the runner has collected them.
 @MainActor @inline(never)
 func a2AsyncBodySpin(_ context: ScenarioContext) async -> UInt64 {
     var accumulator: UInt64 = 0
@@ -140,6 +138,7 @@ func a2AsyncBodySpin(_ context: ScenarioContext) async -> UInt64 {
                 index &+= 1
             }
         } while profharness_now_ns() < end
+        context.setDetail("asyncBodyChecksum", String(accumulator))
         await Task.yield()
     }
     return accumulator

@@ -14,36 +14,95 @@ enum A2Checks {
     /// The share of marker hits whose caller must be the scenario's async function.
     static let attributionBudget = 0.95
 
-    /// The disassembly check of the spec, done at run time: a run that walked no async frame was not built with the
-    /// Swift async frame-pointer tag (or never sampled async code), so it says nothing about async frames.
-    ///
-    /// `required` is false for a scenario whose async share is too small for every run to sample it (realistic spends
-    /// about 0.1% of its main-thread samples in async code): there no async frame is informational, and the scenarios
-    /// that run async code all the time say whether the build sets the tag.
-    static func asyncTagPresent(_ assessment: ScenarioAssessment, required: Bool = true) -> ScenarioCheck {
+    /// How ``asyncTagPresent(_:evidence:)`` ties the engine's tagged frames to the scenario's own async code.
+    enum TagEvidence {
+        /// The scenario's async function holds most samples (asyncMarker, asyncLongSync, asyncBody, taskGroup), with
+        /// only synchronous runtime frames (the job runner) below it: at least ``dominantShare`` tagged frame records per
+        /// sample (engine), and at least that share of samples with an async frame in the app's own image (symbols).
+        case dominant
+        /// The scenario's async code holds a small share of samples (asyncStream, actorHop), beside the runtime's own
+        /// async entry points: the symbols find an async frame in the app's image, and the symbols' count is not above
+        /// the engine's by as many frames as those. Were the app's frames untagged, the symbols would count them on top
+        /// of every frame the engine counted.
+        case agreement
+        /// The async share is too small for every run to sample it (realistic): the numbers are reported, not judged;
+        /// the scenarios above say whether the build sets the tag.
+        case informational
+    }
+
+    /// The tagged-frame share ``TagEvidence/dominant`` asks for, per sample and of samples.
+    static let dominantShare = 0.5
+
+    /// The spec's disassembly check, done at run time: the engine walked frame records with the Swift async tag, and
+    /// they are the app's own async code's, not only the concurrency runtime's (whose own async entry points carry the
+    /// tag whatever the app's build does). A run without that evidence says nothing about the app's async frames.
+    static func asyncTagPresent(_ assessment: ScenarioAssessment, evidence: TagEvidence) -> ScenarioCheck {
         let name = "asyncTagPresent"
-        guard let statistics = assessment.statistics else {
-            return ScenarioCheck(name: name, status: .fail, detail: "no engine statistics, so whether the tag is present is unknown; the run is invalid")
+        func check(_ passed: Bool, _ detail: String) -> ScenarioCheck {
+            ScenarioCheck(name: name, status: evidence == .informational ? .informational : passed ? .pass : .fail, detail: detail)
         }
-        guard statistics.asyncFramesWalked > 0 else {
-            guard required else {
-                return ScenarioCheck(
-                    name: name, status: .informational,
-                    detail:
-                        "the engine walked no async frame in \(statistics.samplesWritten) samples: this scenario's async share is too small for every run to sample it; asyncMarker, asyncLongSync and asyncBody say whether the build sets the tag"
+        guard let statistics = assessment.statistics else {
+            return check(false, "no engine statistics, so whether the tag is present is unknown; the run is invalid")
+        }
+        let walked = statistics.asyncFramesWalked
+        let samplesWritten = statistics.samplesWritten
+        guard walked > 0 else {
+            if evidence == .informational {
+                return check(
+                    false,
+                    "the engine walked no async frame in \(samplesWritten) samples: this scenario's async share is too small for every run to sample it; asyncMarker, asyncLongSync and asyncBody say whether the build sets the tag"
                 )
             }
-            return ScenarioCheck(
-                name: name, status: .fail,
-                detail:
-                    "the engine walked no async frame in \(statistics.samplesWritten) samples: the build under test does not set the Swift async frame-pointer tag, or no sample landed in async code, so the run is invalid"
+            return check(
+                false,
+                "the engine walked no async frame in \(samplesWritten) samples: the build under test does not set the Swift async frame-pointer tag, or no sample landed in async code, so the run is invalid"
             )
         }
-        return ScenarioCheck(
-            name: name, status: .pass,
-            detail: String(
-                format: "the engine walked %llu async frame records in %llu samples (%.2f per sample), so the build sets the tag", statistics.asyncFramesWalked,
-                statistics.samplesWritten, Double(statistics.asyncFramesWalked) / Double(max(1, statistics.samplesWritten))))
+        guard let stacks = assessment.stacks, let async = assessment.stackQuality.asyncFrames else {
+            return check(false, "the engine walked \(walked) async frame records, but no stacks were kept to tie them to the app's code")
+        }
+        let app = appAsyncFrames(stacks)
+        let perSample = Double(walked) / Double(max(1, samplesWritten))
+        let sampleShare = Double(app.samples) / Double(max(1, stacks.samplesKept))
+        let image = appImage ?? "the app's image"
+        var detail = String(
+            format: "the engine walked %llu async frame records in %llu samples (%.2f per sample); the symbols find %d async frames in %d samples (%.1f%%) in %@, and %d async frames in all",
+            walked, samplesWritten, perSample, app.frames, app.samples, sampleShare * 100, image, async.asyncFramesBySymbol)
+        switch evidence {
+        case .dominant:
+            let passed = perSample >= dominantShare && sampleShare >= dominantShare
+            detail += String(format: " (pass at %.2f per sample and %.0f%% of samples)", dominantShare, dominantShare * 100)
+            return check(passed, detail + (passed ? ", so the app's async functions carry the tag" : ", too few to say the app's own async functions carry the tag"))
+        case .agreement, .informational:
+            let expected = Double(walked) * Double(stacks.samplesKept) / Double(max(1, stacks.samplesKept + stacks.samplesNotKept))
+            let excess = Double(async.asyncFramesBySymbol) - expected
+            let passed = app.frames > 0 && excess < Double(app.frames)
+            if app.frames == 0 {
+                detail += "; no async frame of the app's own was sampled, so the engine's frames may all be the runtime's"
+            } else if passed {
+                detail += "; the symbols' count is not above the engine's by the app's frames, so those are among the frames the engine found tagged"
+            } else {
+                detail += String(format: "; the symbols count %.0f more than the engine, at least the app's %d, as if the app's async frames carried no tag", excess, app.frames)
+            }
+            if async.symbolSplitReliable == false { detail += " (the symbol split is unreliable for this run: see asyncSplit)" }
+            return check(passed, detail)
+        }
+    }
+
+    /// The image A2's code is in (the app, its debug dylib, or the test bundle), as frames name it.
+    static let appImage: String? = DladdrResolver().resolve(UInt(bitPattern: #dsohandle))?.image
+
+    /// The async frames by symbol (``CollectedStacks/asyncFrameIndices(_:)``) in ``appImage``, and the samples with one.
+    static func appAsyncFrames(_ stacks: CollectedStacks) -> (frames: Int, samples: Int) {
+        guard let appImage else { return (0, 0) }
+        var frames = 0
+        var samples = 0
+        for stack in stacks.stacks {
+            let own = stacks.asyncFrameIndices(stack).filter { stacks.symbol(stack, frame: $0)?.image == appImage }.count
+            frames += own * stack.count
+            if own > 0 { samples += stack.count }
+        }
+        return (frames, samples)
     }
 
     /// The spec's "zero watchdog events" for asyncBody, taskGroup and actorHop: no stall at all, suspended or not.
@@ -66,11 +125,13 @@ enum A2Checks {
         }
         func percent(_ value: Double?) -> String { value.map { String(format: "%.1f%%", $0 * 100) } ?? "-" }
         let perSample = async.asyncFramesPerSample.map { String(format: "%.2f", $0) } ?? "-"
-        return ScenarioCheck(
-            name: "asyncSplit", status: .informational,
-            detail:
-                "\(percent(async.asyncSampleShare)) of \(async.samplesClassified) samples have an async frame (by symbol); \(perSample) async frames per sample (engine); reaches main: \(percent(async.asyncReachesMainShare)) of async samples, \(percent(async.syncReachesMainShare)) of the rest; symbols found \(async.asyncFramesBySymbol) of the engine's \(async.asyncFramesWalked.map(String.init) ?? "-") async frames"
-        )
+        var detail =
+            "\(percent(async.asyncSampleShare)) of \(async.samplesClassified) samples have an async frame (by symbol); \(perSample) async frames per sample (engine); reaches main: \(percent(async.asyncReachesMainShare)) of async samples, \(percent(async.syncReachesMainShare)) of the rest; symbols found \(async.asyncFramesBySymbol) of the engine's \(async.asyncFramesWalked.map(String.init) ?? "-") async frames"
+        if async.symbolSplitReliable == false {
+            detail +=
+                "; the split is unreliable: the symbols' count is more than 20% (or 2 frames) from the engine's, so samples are misfiled between async and the rest"
+        }
+        return ScenarioCheck(name: "asyncSplit", status: .informational, detail: detail)
     }
 
     /// Of the samples with a marker frame, the share whose frame just below the deepest marker frame (the marker's

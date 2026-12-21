@@ -40,9 +40,11 @@ final class HarnessModel: ObservableObject {
     @Published private(set) var done: DoneMarker?
     private var launchContractRead = false
 
-    /// The menu: A2's scenarios, then the built-in ones.
+    /// The menu: A2's scenarios, then the built-in ones, with runtimeMarker driven by A2's own Swift loop
+    /// (``A2Scenarios/builtInOverrides``).
     var sections: [(title: String, scenarios: [Scenario])] {
-        [("A2", A2Scenarios.all), ("Built-in", BuiltInScenarios.all)]
+        let builtIns = BuiltInScenarios.all.map { builtIn in A2Scenarios.builtInOverrides.first { $0.name == builtIn.name } ?? builtIn }
+        return [("A2", A2Scenarios.all), ("Built-in", builtIns)]
     }
 
     var app: AppInfo {
@@ -53,7 +55,7 @@ final class HarnessModel: ObservableObject {
     func startFromLaunchContract() {
         guard !launchContractRead else { return }
         launchContractRead = true
-        let started = ProfilingHarness.runFromLaunchContract(app: app, scenarios: A2Scenarios.all) { [weak self] outcome in
+        let started = ProfilingHarness.runFromLaunchContract(app: app, scenarios: A2Scenarios.runnerScenarios) { [weak self] outcome in
             self?.finished(outcome)
         }
         if started {
@@ -65,7 +67,7 @@ final class HarnessModel: ObservableObject {
 
     func run(_ name: String) {
         let options = HarnessOptions(scenario: name, durationSeconds: Self.menuDurationSeconds)
-        let runner = ScenarioRunner(options: options, app: app, scenarios: A2Scenarios.all)
+        let runner = ScenarioRunner(options: options, app: app, scenarios: A2Scenarios.runnerScenarios)
         do {
             try runner.start { [weak self] outcome in self?.finished(outcome) }
             isRunning = true

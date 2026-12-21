@@ -21,7 +21,7 @@ enum RealisticScenario {
             name: "realistic",
             summary: "A feed app, scripted: .task fetch and decode, List rows loading thumbnails in .task, navigation pushes, a Task {} per tap.",
             collectsStacks: true,
-            assess: { assessment in [A2Checks.asyncTagPresent(assessment, required: false), scriptRan(counters), A2Checks.asyncSplit(assessment)] },
+            assess: { assessment in [A2Checks.asyncTagPresent(assessment, evidence: .informational), scriptRan(counters), A2Checks.asyncSplit(assessment)] },
             run: { context in
                 MainActor.assumeIsolated { start(context, counters: counters) }
             })
@@ -29,17 +29,14 @@ enum RealisticScenario {
 
     @MainActor
     static func start(_ context: ScenarioContext, counters: A2Counters) {
-        let model = A2FeedModel(counters: counters)
-        A2Stage.shared.present(A2FeedView(model: model))
+        let model = A2FeedModel(counters: counters, context: context)
+        A2Stage.shared.present(A2FeedView(model: model), for: context)
         // @Sendable, so the closure isn't main-actor isolated: the runner calls teardowns off the main thread.
         context.addTeardown { @Sendable in
             for key in ["pagesLoaded", "itemsDecoded", "taps", "likes", "pushes", "detailsLoaded", "thumbnails", "renders"] {
                 context.setDetail(key, String(Int(counters.value(key) ?? 0)))
             }
-            Task { @MainActor in
-                context.setDetail("viewsOnScreen", A2Stage.shared.isOnScreen ? "yes" : "no (laid out in a window no scene draws)")
-                A2Stage.shared.dismiss()
-            }
+            Task { @MainActor in A2Stage.shared.dismiss() }
         }
         A2Ticker.start(context, interval: 0.05) {
             model.step()
@@ -151,13 +148,20 @@ final class A2FeedModel: ObservableObject {
     @Published var scrollTarget: Int?
 
     let counters: A2Counters
+    /// The run's seeded generator (`-ProfSeed`), so a run's script repeats with its seed.
+    private let context: ScenarioContext
     private var tick = 0
     private var nextPage = 1
     private var pushedAtTick = 0
-    private var random = SystemRandomNumberGenerator()
 
-    init(counters: A2Counters) {
+    init(counters: A2Counters, context: ScenarioContext) {
         self.counters = counters
+        self.context = context
+    }
+
+    /// A random item, from the run's generator.
+    private func randomItem() -> A2FeedItem {
+        items[Int(context.random(in: 0...UInt64(items.count - 1)))]
     }
 
     /// The first page, from the list's `.task`.
@@ -187,10 +191,10 @@ final class A2FeedModel: ObservableObject {
     func step() {
         tick += 1
         guard !items.isEmpty else { return }
-        if tick % 6 == 0 { scrollTarget = items[Int.random(in: 0..<items.count, using: &random)].id }
-        if tick % 4 == 0 { tap(items[Int.random(in: 0..<items.count, using: &random)]) }
+        if tick % 6 == 0 { scrollTarget = randomItem().id }
+        if tick % 4 == 0 { tap(randomItem()) }
         if detailItem == nil && tick % 30 == 0 {
-            detailItem = items[Int.random(in: 0..<items.count, using: &random)]
+            detailItem = randomItem()
             pushedAtTick = tick
             counters.add("pushes", 1)
         } else if detailItem != nil && tick - pushedAtTick >= 14 {

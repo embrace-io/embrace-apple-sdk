@@ -280,27 +280,46 @@ their time is attributed to the right function, and how much main-thread time a 
 | Part | What it holds |
 | --- | --- |
 | `A2Scenarios/` | A Swift package (tools 6.0): the scenarios, their views and checks (library `A2Scenarios`), and `A2ScenariosTests`, which runs every scenario through the harness in the test runner's main thread on a simulator, without the app. |
-| `Project.swift`, `A2/` | The Tuist app: the menu, the launch contract and the `profharness.done` marker. Links `ProfilingHarness` and `A2Scenarios` (which bring in `_EmbraceProfilingInternal`), nothing else. |
-| `A2UITests/` | The driver: launches the app per scenario, waits for `profharness.done`, reads the result from it; viewGraph and realistic get real swipes and taps. |
+| `Project.swift`, `A2/` | The Tuist app: the menu, the launch contract and the `profharness.done` marker (below the menu's list, so it never scrolls out of the accessibility tree). Links `ProfilingHarness` and `A2Scenarios` (which bring in `_EmbraceProfilingInternal`), nothing else. |
+| `A2UITests/` | The driver: launches the app per scenario, waits for `profharness.done`, reads the result from it; viewGraph and realistic get real swipes (by coordinate) and taps while their own views are up. |
 
 | Scenario | The main thread does | Checks beyond the README's |
 | --- | --- | --- |
 | `asyncMarker` | A `@MainActor async` loop: `profharness_marker_leaf` calls for 5 ms, then `await Task.yield()` | `attributionBelowMarker`: 95% of marker samples have the async function as the marker's caller |
 | `asyncLongSync` | An async function with no suspension point spins in the marker for up to 5 s per call (past the 8 ms rule, so the watchdog logs stalls, which fail nothing) | as asyncMarker |
 | `asyncBody` | A spin loop in an async function's own body | `walkContinuesPastBody`: samples with the PC in the body walk on (the tag is on the saved `fp`, not the live one); no watchdog event |
-| `taskGroup` | `withTaskGroup` rounds of 64 children, half `@MainActor` in the marker, half nonisolated on the pool | `poolHalfUnsampled`: no sample holds the pool children's function; no watchdog event |
-| `asyncStream` | A `for await` consumer of a 1 kHz `AsyncStream` from a background thread, updating `@Published` state a view shows | `consumerSampled` |
-| `actorHop` | Awaits a custom actor's method over and over, unpaced (two hops per await) | `hopRate` at least 10,000 a second; no watchdog event. The engine-off comparison is a run at `--interval-ms 1000` |
-| `viewGraph` | A `LazyVStack` of 1,000 rows and a 100x100 grid, every cell reading state that changes 60 times a second | `rendered` (each update's duration is in the details) |
+| `taskGroup` | `withTaskGroup` rounds of 64 children, half `@MainActor` in the marker, half nonisolated on the pool | `poolHalfUnsampled`: the pool children ran, and no sample holds their function; no watchdog event |
+| `asyncStream` | A `for await` consumer of a 1 kHz `AsyncStream` from a background thread, updating `@Published` state a view shows | `consumerSampled`: at least 30 samples hold the consumer |
+| `actorHop` | Awaits a custom actor's method over and over, unpaced (two hops per await) | `hopRate` at least 10,000 a second; no watchdog event. The engine-off comparison is between runs, below |
+| `viewGraph` | A `LazyVStack` of 1,000 rows and a 100x100 grid, every cell reading state that changes 60 times a second | `rendered`: the cells' bodies ran after the first layout (`cellBodies`; each update's duration is in the details) |
 | `observation` | 50 `@Observable` models of 100 properties, all changed in one transaction 10 times a second, read by 2,000 views; `ObservableObject` below iOS 17. `scenarioDetails.observationPath` says which ran | `rendered` |
 | `observationFallback` | observation, always through `ObservableObject`, so an iOS 17+ simulator covers the fallback | `rendered` |
 | `realistic` | A feed, scripted at 20 Hz: a `.task` that fetches and decodes on the main actor, `List` rows loading thumbnails in `.task`, navigation pushes with a detail `.task`, a `Task {}` per tap, scrolling | `scriptRan` |
 
-Every A2 scenario collects its stacks, so its report has `stackQuality.asyncFrames`, and the six concurrency scenarios
-fail `asyncTagPresent` when the engine walked no async frame: the build under test doesn't set the async tag (or never
-sampled async code), so their numbers say nothing about async frames. That is the spec's disassembly check, done at run
-time. In realistic, whose async share is about 0.1% of its samples, no async frame is informational. The checks find functions by name in the frames' symbols, so they need a build with local symbols, as
-any Debug build has.
+Every A2 scenario collects its stacks, so its report has `stackQuality.asyncFrames`. `asyncTagPresent` is the spec's
+disassembly check, done at run time: the engine walked tagged frame records, and they are the app's own async code's,
+not only the concurrency runtime's, whose entry points carry the tag whatever the app's build does. In asyncMarker,
+asyncLongSync, asyncBody and taskGroup, where the app's async function holds most samples above synchronous runtime
+frames, it asks for at least 0.5 tagged records per sample (engine) and at least 50% of samples with an async frame in
+the app's own image (symbols). In asyncStream and actorHop, whose async share is small, it asks for an async frame of
+the app's by symbol, and for the symbols' count not to be above the engine's by as many frames as the app's: were the
+app's frames untagged, the symbols would count them on top of every frame the engine found. A run that fails it says
+nothing about async frames. In realistic, whose async share is about 0.1% of its samples, it is informational. The
+checks find functions by name in the frames' symbols, so they need a build with local symbols, as any Debug build has.
+
+A2 drives the built-in `runtimeMarker` with SampleApp's Swift loop (`A2Scenarios.builtInOverrides`), so `run.sh A2 all`
+and the menu run it like SampleApp does; the harness's own runtimeMarker leaves the loop to the app.
+
+actorHop's "within 10% of engine-off" needs the engine off, which a run can't do, so it compares runs at 10 ms with
+runs at 1000 ms (one sample a second). A2ScenariosTests' `test_actorHop` runs 10, 1000, 10 and 1000 ms and passes when
+the best `hopsPerSecond` at 10 ms is at least 80% of the best at 1000 ms: the spec's 10%, and as much again for the
+runs' spread (single runs of one interval spread up to 9% on simulators; the best of two came within 2% of each
+other). On a device, do the same with run.sh and compare `scenarioDetails.hopsPerSecond` in the reports by hand:
+
+```bash
+Examples/ProfilingStress/run.sh A2 actorHop --device <udid> --duration 30 --interval-ms 10 --repeat 2 --out Examples/ProfilingStress/out/hops
+Examples/ProfilingStress/run.sh A2 actorHop --device <udid> --duration 30 --interval-ms 1000 --repeat 2 --out Examples/ProfilingStress/out/hops
+```
 
 The SwiftUI scenarios put their views on a window of their own above the app's (`A2Stage`), and lay it out after each
 change, so the same work runs where no scene draws the window: in the test runner, where SwiftUI still runs every body
@@ -315,8 +334,8 @@ xcodebuild test -workspace Examples/ProfilingStress/A2-SwiftUIConcurrency/A2Scen
 ```
 
 Each test prints `PROFHARNESS_REPORT` and an `A2_RESULT` line of the Q2 numbers, and writes the report to
-`A2-SwiftUIConcurrency/A2Scenarios/.build/a2-reports/ios-<version>/`. They run 8 s each; a build with
-`'OTHER_SWIFT_FLAGS=$(inherited) -DA2_LONG_RUN'` runs 30 s.
+`A2-SwiftUIConcurrency/A2Scenarios/.build/a2-reports/ios-<version>/`. Each run is 8 s, test_actorHop's four runs 32 s
+(it prints `A2_HOP_RATIO`); a build with `'OTHER_SWIFT_FLAGS=$(inherited) -DA2_LONG_RUN'` runs 30 s each.
 
 Generate, build and run the app like the sample app:
 

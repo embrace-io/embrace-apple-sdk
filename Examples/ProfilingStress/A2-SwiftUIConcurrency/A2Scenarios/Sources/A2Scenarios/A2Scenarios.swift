@@ -23,6 +23,17 @@ public enum A2Scenarios {
     /// The names of ``all``, in order (run.sh's `A2_SCENARIOS` lists the same).
     public static var names: [String] { all.map(\.name) }
 
+    /// The built-in scenarios A2 drives itself, replacing the harness's: runtimeMarker, which the harness leaves to the
+    /// app's own loop.
+    public static var builtInOverrides: [Scenario] { [BuiltInOverrides.runtimeMarker] }
+
+    /// What the app (and A2ScenariosTests) hands the runner: ``all`` and ``builtInOverrides``. The runner adds the
+    /// other built-in scenarios itself.
+    public static var runnerScenarios: [Scenario] { builtInOverrides + all }
+
+    /// actorHop's least hop-rate ratio, engine on to nearly off (``ConcurrencyScenarios/engineOffRatioFloor``).
+    public static var actorHopEngineOffRatioFloor: Double { ConcurrencyScenarios.engineOffRatioFloor }
+
     /// The scenarios that need a window to mean anything: they draw SwiftUI views, which only an app (or a test that
     /// can host a window) renders.
     public static let windowScenarios: Set<String> = ["asyncStream", "viewGraph", "observation", "observationFallback", "realistic"]

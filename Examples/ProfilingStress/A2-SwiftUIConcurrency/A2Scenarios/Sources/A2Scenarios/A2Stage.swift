@@ -2,6 +2,7 @@
 //  Copyright © 2026 Embrace Mobile, Inc. All rights reserved.
 //
 
+import ProfilingHarness
 import SwiftUI
 import UIKit
 
@@ -37,6 +38,13 @@ public final class A2Stage {
         self.window = window
         self.controller = controller
         render()
+    }
+
+    /// Shows `content`, and records in the run's details whether it is on a scene the system draws
+    /// (`viewsOnScreen`), when the views go up rather than at the run's end, which the report could miss.
+    public func present<Content: View>(_ content: Content, for context: ScenarioContext) {
+        present(content)
+        context.setDetail("viewsOnScreen", isOnScreen ? "yes" : "no (laid out in a window no scene draws)")
     }
 
     /// Lays the view out now, so SwiftUI applies every pending change to its graph and the views' bodies run.

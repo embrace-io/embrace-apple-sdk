@@ -37,15 +37,30 @@ final class A2ScenarioRunTests: XCTestCase {
     @MainActor
     func test_asyncStream() throws { try runAndCheck("asyncStream") }
 
+    /// actorHop, then the spec's "within 10% of engine-off": two runs at 10 ms and two with the engine nearly off (one
+    /// sample a second), alternating, and the best hop rate of each within `A2Scenarios.actorHopEngineOffRatioFloor`.
+    /// The 1000 ms runs' eight samples rarely land in async code, so their tag check is left out.
     @MainActor
-    func test_actorHop() throws { try runAndCheck("actorHop") }
-
-    /// actorHop with the engine nearly off (one sample a second): the spec's engine-off baseline for the hop rate. Its
-    /// eight samples rarely land in async code, so the tag check is left out here.
-    @MainActor
-    func test_actorHop_engineNearlyOff() throws {
-        try runAndCheck("actorHop", intervalMs: 1000, label: "actorHop-1000ms", tolerating: ["scenario check asyncTagPresent"])
+    func test_actorHop() throws {
+        var rates: [UInt32: [Double]] = [:]
+        for (round, intervalMs) in [10, 1000, 10, 1000].enumerated() {
+            let label = (intervalMs == 10 ? "actorHop" : "actorHop-1000ms") + (round >= 2 ? "-2" : "")
+            let tolerated = intervalMs == 10 ? [] : ["scenario check asyncTagPresent"]
+            let report = try runAndCheck("actorHop", intervalMs: UInt32(intervalMs), label: label, tolerating: tolerated)
+            rates[UInt32(intervalMs), default: []].append(Double(report.scenarioDetails["hopsPerSecond"] ?? "") ?? 0)
+        }
+        let on = try XCTUnwrap(rates[10]?.max())
+        let off = try XCTUnwrap(rates[1000]?.max())
+        let ratio = on / max(1, off)
+        print(String(format: "A2_HOP_RATIO {\"on\":%.0f,\"off\":%.0f,\"ratio\":%.3f,\"runs\":\"%@\"}", on, off, ratio, "\(rates.sorted { $0.key < $1.key })"))
+        XCTAssertGreaterThanOrEqual(
+            ratio, A2Scenarios.actorHopEngineOffRatioFloor,
+            String(format: "best hop rate %.0f/s at 10 ms is under %.0f%% of %.0f/s at 1000 ms", on, A2Scenarios.actorHopEngineOffRatioFloor * 100, off))
     }
+
+    /// The built-in runtimeMarker, driven by A2's own Swift loop (A2Scenarios.builtInOverrides).
+    @MainActor
+    func test_runtimeMarker() throws { try runAndCheck("runtimeMarker") }
 
     @MainActor
     func test_viewGraph() throws { try runAndCheck("viewGraph") }
@@ -73,8 +88,8 @@ final class A2ScenarioRunTests: XCTestCase {
 
     // MARK: Running
 
-    @MainActor
-    private func runAndCheck(_ scenario: String, intervalMs: UInt32 = 10, label: String? = nil, tolerating tolerated: [String] = []) throws {
+    @MainActor @discardableResult
+    private func runAndCheck(_ scenario: String, intervalMs: UInt32 = 10, label: String? = nil, tolerating tolerated: [String] = []) throws -> HarnessReport {
         let report = try run(scenario, intervalMs: intervalMs)
         let label = label ?? scenario
         print("A2_RESULT \(Self.result(label: label, report))")
@@ -84,6 +99,7 @@ final class A2ScenarioRunTests: XCTestCase {
         XCTAssertGreaterThan(report.statistics?.samplesWritten ?? 0, 0)
         let failures = report.failureReasons.filter { reason in !tolerated.contains { reason.hasPrefix($0) } }
         XCTAssertEqual(failures, [], "\(scenario) failed")
+        return report
     }
 
     @MainActor
@@ -92,7 +108,7 @@ final class A2ScenarioRunTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let options = HarnessOptions(scenario: scenario, durationSeconds: Self.seconds, samplingIntervalMs: intervalMs, reportDirectory: root.path, seed: 1)
         let app = AppInfo(name: "A2ScenariosTests", architecture: A2Scenarios.architecture + "-xctest", runtimeVersions: A2Scenarios.runtimeVersions)
-        let runner = ScenarioRunner(options: options, app: app, scenarios: A2Scenarios.all)
+        let runner = ScenarioRunner(options: options, app: app, scenarios: A2Scenarios.runnerScenarios)
         let finished = expectation(description: "\(scenario) report")
         var outcome: RunOutcome?
         try runner.start { result in

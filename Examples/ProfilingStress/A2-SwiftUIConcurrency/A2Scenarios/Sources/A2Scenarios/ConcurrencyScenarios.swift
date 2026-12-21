@@ -11,27 +11,37 @@ import SwiftUI
 /// machinery (task groups, executor enqueues under runtime locks) while it suspends the main thread.
 enum ConcurrencyScenarios {
     static var taskGroup: Scenario {
-        Scenario(
+        let counters = A2Counters()
+        return Scenario(
             name: "taskGroup",
             summary: "withTaskGroup of 64 children, round after round: half @MainActor (on main, in the marker), half nonisolated (on the cooperative pool, never sampled).",
             marker: .dutyCycle,
             collectsStacks: true,
             assess: { assessment in
-                [A2Checks.asyncTagPresent(assessment), A2Checks.noWatchdogEvents(assessment), poolHalfUnsampled(assessment), A2Checks.asyncSplit(assessment)]
+                [
+                    A2Checks.asyncTagPresent(assessment, evidence: .dominant), A2Checks.noWatchdogEvents(assessment), poolHalfUnsampled(assessment, counters: counters),
+                    A2Checks.asyncSplit(assessment)
+                ]
             },
             run: { context in
-                A2Tasks.startOnMain(context) { await a2TaskGroupRounds(context) }
+                A2Tasks.startOnMain(context) { await a2TaskGroupRounds(context, counters: counters) }
+                context.addTeardown {
+                    for key in ["taskGroupRounds", "poolChildrenRun", "mainChildrenRun"] { context.setDetail(key, String(Int(counters.value(key) ?? 0))) }
+                }
             })
     }
 
-    /// Only the main thread is sampled, so no sample may hold the pool children's function. The marker, which only the
-    /// main-actor children call, is judged against its duty cycle by criterion 5.
-    static func poolHalfUnsampled(_ assessment: ScenarioAssessment) -> ScenarioCheck {
+    /// Only the main thread is sampled, so no sample may hold the pool children's function, and the pool children must
+    /// have run for that to mean anything. The marker, which only the main-actor children call, is judged against its
+    /// duty cycle by criterion 5.
+    static func poolHalfUnsampled(_ assessment: ScenarioAssessment, counters: A2Counters) -> ScenarioCheck {
         let pool = A2Checks.samples(assessment, inFunction: "a2PoolChildWork")
         let main = A2Checks.samples(assessment, inFunction: "a2MainChildWork")
+        let poolRan = Int(counters.value("poolChildrenRun") ?? 0)
         return ScenarioCheck(
-            name: "poolHalfUnsampled", status: pool.total > 0 && pool.matching == 0 ? .pass : .fail,
-            detail: "\(pool.matching) of \(pool.total) samples hold the pool children's a2PoolChildWork (expected 0); \(main.matching) hold the main-actor children's a2MainChildWork"
+            name: "poolHalfUnsampled", status: pool.total > 0 && pool.matching == 0 && poolRan > 0 ? .pass : .fail,
+            detail:
+                "\(pool.matching) of \(pool.total) samples hold the pool children's a2PoolChildWork (expected 0), which ran \(poolRan) times (more than 0 needed); \(main.matching) hold the main-actor children's a2MainChildWork"
         )
     }
 
@@ -42,7 +52,7 @@ enum ConcurrencyScenarios {
             summary: "A background thread yields into an AsyncStream at 1 kHz; a @MainActor consumer takes each element with for await and updates @Published state a SwiftUI view shows.",
             collectsStacks: true,
             assess: { assessment in
-                [A2Checks.asyncTagPresent(assessment), consumerSampled(assessment, counters: counters), A2Checks.asyncSplit(assessment)]
+                [A2Checks.asyncTagPresent(assessment, evidence: .agreement), consumerSampled(assessment, counters: counters), A2Checks.asyncSplit(assessment)]
             },
             run: { context in startStream(context, counters: counters) })
     }
@@ -77,20 +87,25 @@ enum ConcurrencyScenarios {
         }
         A2Tasks.startOnMain(context) {
             let model = A2StreamModel()
-            A2Stage.shared.present(A2StreamView(model: model))
+            A2Stage.shared.present(A2StreamView(model: model), for: context)
             // @Sendable, so the closure isn't main-actor isolated: the runner calls teardowns off the main thread.
             context.addTeardown { @Sendable in Task { @MainActor in A2Stage.shared.dismiss() } }
             await a2StreamConsumerLoop(stream, model: model, counters: counters)
         }
     }
 
+    /// The consumer spends about 150 µs of each 1 ms on the main thread, so about 15% of samples should hold it; the
+    /// check asks for as many as any share check needs to judge (``A2Checks/minimumSamples``), about a quarter of what an
+    /// 8 s run at 10 ms gets.
     static func consumerSampled(_ assessment: ScenarioAssessment, counters: A2Counters) -> ScenarioCheck {
         let consumer = A2Checks.samples(assessment, inFunction: "a2StreamConsume")
         let produced = Int(counters.value("produced") ?? 0)
         let received = Int(counters.value("received") ?? 0)
         return ScenarioCheck(
-            name: "consumerSampled", status: consumer.matching > 0 && received > 0 ? .pass : .fail,
-            detail: "\(consumer.matching) of \(consumer.total) samples hold the consumer (a2StreamConsume); \(received) of \(produced) elements received")
+            name: "consumerSampled", status: consumer.matching >= A2Checks.minimumSamples && received > 0 ? .pass : .fail,
+            detail:
+                "\(consumer.matching) of \(consumer.total) samples hold the consumer (a2StreamConsume; pass at \(A2Checks.minimumSamples)); \(received) of \(produced) elements received"
+        )
     }
 
     static var actorHop: Scenario {
@@ -100,7 +115,7 @@ enum ConcurrencyScenarios {
             summary: "A @MainActor loop awaits a custom actor's method over and over: two hops (main to actor and back) per await, as fast as it goes.",
             collectsStacks: true,
             assess: { assessment in
-                [A2Checks.asyncTagPresent(assessment), A2Checks.noWatchdogEvents(assessment), hopRate(counters), A2Checks.asyncSplit(assessment)]
+                [A2Checks.asyncTagPresent(assessment, evidence: .agreement), A2Checks.noWatchdogEvents(assessment), hopRate(counters), A2Checks.asyncSplit(assessment)]
             },
             run: { context in
                 A2Tasks.startOnMain(context) { await a2ActorHopLoop(context, counters: counters) }
@@ -112,15 +127,24 @@ enum ConcurrencyScenarios {
     }
 
     /// The spec asks for 10,000 hops a second, within 10% of engine-off. The loop is unpaced, so its rate is the most the
-    /// main actor and the actor's executor manage with the sampler running; the engine-off comparison is a second run at
-    /// `-ProfIntervalMs 1000` (one sample a second), since a run cannot switch the engine off.
+    /// main actor and the actor's executor manage with the sampler running. A run cannot switch the engine off, so the
+    /// engine-off comparison is between runs: A2ScenariosTests' test_actorHop runs it at 10 ms and at 1000 ms (one sample
+    /// a second) and compares them (``engineOffRatioFloor``); on a device, run.sh does the same runs (the README says how).
     static func hopRate(_ counters: A2Counters) -> ScenarioCheck {
         let rate = counters.value("hopsPerSecond") ?? 0
         return ScenarioCheck(
             name: "hopRate", status: rate >= 10_000 ? .pass : .fail,
             detail: String(
-                format: "%.0f hops per second (pass at 10,000); compare with a run at -ProfIntervalMs 1000 for the spec's engine-off ratio", rate))
+                format: "%.0f hops per second (pass at 10,000); the engine-off ratio compares this with runs at -ProfIntervalMs 1000 (README, actorHop)", rate))
     }
+
+    /// The least hops-per-second ratio, engine on (10 ms) to nearly off (1000 ms), comparing the best of two runs of each:
+    /// the spec's 10%, and as much again for the runs' own spread. Measured on simulators, single runs of one interval
+    /// spread up to 9% (164k to 180k hops a second at 10 ms on iOS 17.5, 191k to 206k at 1000 ms on iOS 27.3), and an
+    /// earlier 1000 ms run on iOS 17.5 came in 25% under its 10 ms run; the best of two takes most of that out, and its
+    /// ratio was 0.98 on both. So a ratio under 0.8 is the engine's cost, not noise.
+    static let engineOffRatioFloor = 0.8
+
 }
 
 /// actorHop's actor: a counter on its own executor.
@@ -133,23 +157,27 @@ actor A2HopActor {
     }
 }
 
-/// taskGroup: rounds of 64 children until the run ends.
+/// taskGroup: rounds of 64 children until the run ends, counted as they go (the teardown reads the counts).
 @MainActor @inline(never)
-func a2TaskGroupRounds(_ context: ScenarioContext) async {
-    var rounds = 0
+func a2TaskGroupRounds(_ context: ScenarioContext, counters: A2Counters) async {
     while !context.isFinished && !Task.isCancelled {
         await withTaskGroup(of: Void.self) { group in
             for index in 0..<64 {
                 if index.isMultiple(of: 2) {
-                    group.addTask { @MainActor in a2MainChildWork(milliseconds: 2) }
+                    group.addTask { @MainActor in
+                        a2MainChildWork(milliseconds: 2)
+                        counters.add("mainChildrenRun", 1)
+                    }
                 } else {
-                    group.addTask { _ = a2PoolChildWork(milliseconds: 2) }
+                    group.addTask {
+                        _ = a2PoolChildWork(milliseconds: 2)
+                        counters.add("poolChildrenRun", 1)
+                    }
                 }
             }
         }
-        rounds += 1
+        counters.add("taskGroupRounds", 1)
     }
-    context.setDetail("taskGroupRounds", String(rounds))
 }
 
 /// A main-actor child: marker calls for `milliseconds`.
