@@ -29,8 +29,8 @@ static const int EMB_SAMPLER_STARTING_OR_STOPPING_MASK = EMB_SAMPLER_STARTING | 
 
 static emb_ring_buffer_t *g_buffer;        // Note: owned by the caller, not us.
 static pthread_t g_worker;                 // Stored before the worker first runs (it is created
-                                           // suspended, or gated under TSan); read only by the reaper.
-                                           // See emb_sampler_start.
+                                           // suspended, or gated in sanitizer builds); read only by the
+                                           // reaper. See emb_sampler_start.
 static _Atomic int g_state = EMB_SAMPLER_STOPPED;
 static _Atomic bool g_paused = false;      // When true (and state is RUNNING), worker skips
                                            // sample capture but continues its wake cadence.
@@ -50,10 +50,18 @@ static _Atomic int g_fault_kr = KERN_SUCCESS; // kern_return_t of the failed thr
 static thread_t g_main_mach_thread_cached = MACH_PORT_NULL;
 static pthread_t g_main_pthread_cached = NULL;
 
-// ThreadSanitizer builds create the worker with plain pthread_create behind a start gate instead of
-// suspended; production builds are unaffected. See emb_sampler_start.
-#if defined(__has_feature) && __has_feature(thread_sanitizer)
-#define EMB_SAMPLER_TSAN_WORKER_GATE 1
+// EMB_SAMPLER_GATED_CREATE: ThreadSanitizer and AddressSanitizer builds create the worker with plain
+// pthread_create behind a start gate instead of suspended. Neither runtime intercepts
+// pthread_create_suspended_np, so it never registers the worker: TSan then crashes on the worker's
+// first instrumented access, and ASan aborts when the reaper joins a thread it does not know.
+// Production builds are unaffected. See emb_sampler_start and DECISIONS.md SA-12.
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer) || __has_feature(address_sanitizer)
+#define EMB_SAMPLER_GATED_CREATE 1
+#endif
+#endif
+
+#ifdef EMB_SAMPLER_GATED_CREATE
 // Held by emb_sampler_start from before pthread_create until g_worker is stored. The worker takes it
 // once, as its first act, so it cannot run before the store.
 static pthread_mutex_t g_worker_start_gate = PTHREAD_MUTEX_INITIALIZER;
@@ -228,8 +236,9 @@ _Static_assert(sizeof(emb_sampler_config_t) == 32,
 static void *sampler_thread_func(void *arg) {
     (void)arg;
 
-#ifdef EMB_SAMPLER_TSAN_WORKER_GATE
-    // Wait until emb_sampler_start has stored g_worker: the TSan stand-in for being created suspended.
+#ifdef EMB_SAMPLER_GATED_CREATE
+    // Wait until emb_sampler_start has stored g_worker: the sanitizer builds' stand-in for being
+    // created suspended.
     pthread_mutex_lock(&g_worker_start_gate);
     pthread_mutex_unlock(&g_worker_start_gate);
 #endif
@@ -577,20 +586,19 @@ emb_sampler_start_result_t emb_sampler_start(emb_ring_buffer_t *buffer, emb_samp
     // everything the worker does, and the worker's CAS to ZOMBIE then carries it to the reaper's CAS
     // to REAPING (see sampler_cas_state for the ordering).
     //
-    // ThreadSanitizer intercepts pthread_create but not pthread_create_suspended_np, so a worker created
-    // suspended has no TSan thread state and crashes on its first instrumented access. TSan builds
-    // create it running instead, behind g_worker_start_gate: start holds the gate until g_worker is
-    // stored, and the worker takes it before touching anything. Unlocking the gate stands in for
-    // thread_resume (it orders the store before the worker's first act the same way) and cannot fail.
+    // Sanitizer builds (EMB_SAMPLER_GATED_CREATE, see its definition for why) create the worker running
+    // instead, behind g_worker_start_gate: start holds the gate until g_worker is stored, and the
+    // worker takes it before touching anything. Unlocking the gate stands in for thread_resume (it
+    // orders the store before the worker's first act the same way) and cannot fail.
     pthread_t worker;
-#ifdef EMB_SAMPLER_TSAN_WORKER_GATE
+#ifdef EMB_SAMPLER_GATED_CREATE
     pthread_mutex_lock(&g_worker_start_gate);
     const int create_err = pthread_create(&worker, NULL, sampler_thread_func, NULL);
 #else
     const int create_err = pthread_create_suspended_np(&worker, NULL, sampler_thread_func, NULL);
 #endif
     if (create_err != 0) {
-#ifdef EMB_SAMPLER_TSAN_WORKER_GATE
+#ifdef EMB_SAMPLER_GATED_CREATE
         pthread_mutex_unlock(&g_worker_start_gate);  // No worker exists to wait on it.
 #endif
         os_log_error(emb_profiling_log(), "emb_sampler_start failed: thread creation failure (%d)", create_err);
@@ -602,7 +610,7 @@ emb_sampler_start_result_t emb_sampler_start(emb_ring_buffer_t *buffer, emb_samp
     }
     g_worker = worker;
 
-#ifdef EMB_SAMPLER_TSAN_WORKER_GATE
+#ifdef EMB_SAMPLER_GATED_CREATE
     // Nothing the worker reads is written after this point.
     pthread_mutex_unlock(&g_worker_start_gate);
 #else

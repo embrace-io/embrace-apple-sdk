@@ -536,17 +536,22 @@ worker. A suspended worker cannot reach `ZOMBIE` before the store, and the `thre
 the store before the worker's first instruction. A "handle published" flag the worker waits on was the
 alternative; creating the thread suspended needs no wait in the worker.
 
-ThreadSanitizer builds are the exception. TSan intercepts `pthread_create` but not
-`pthread_create_suspended_np`, and its Darwin thread-creation hook registers only threads it finds
-running their own creation event (GCD workers), so a worker created suspended has no TSan thread state
-and crashes in the runtime on its first instrumented access. Under `__has_feature(thread_sanitizer)`
+ThreadSanitizer and AddressSanitizer builds are the exception. Both runtimes intercept
+`pthread_create` but not `pthread_create_suspended_np`, so neither registers a worker created
+suspended. TSan's Darwin thread-creation hook registers only threads it finds running their own
+creation event (GCD workers), so the worker has no TSan thread state and crashes in the runtime on its
+first instrumented access. ASan's `pthread_join` interceptor only knows threads its `pthread_create`
+interceptor made, so the reaper's join aborts with "Joining already joined thread". Under
+`__has_feature(thread_sanitizer)` or `__has_feature(address_sanitizer)` (`EMB_SAMPLER_GATED_CREATE`),
 `emb_sampler_start` therefore creates the worker with plain `pthread_create` while holding a mutex, the
 start gate, and unlocks it where it would otherwise call `thread_resume`, after storing `g_worker`. The
 worker locks and unlocks the gate as its first act, so it still cannot run before the store. Unlocking
-cannot fail, so these builds have no resume-failure fault. Production builds keep the suspended create.
+cannot fail, so these builds have no resume-failure fault, and `err_out` is never 0 there. Production
+builds keep the suspended create.
 
-**Status.** In effect. Source: commits "Store the worker handle before the worker can run" and "Gate
-the sampler worker on a mutex under ThreadSanitizer".
+**Status.** In effect. Source: commits "Store the worker handle before the worker can run", "Gate
+the sampler worker on a mutex under ThreadSanitizer" and "Gate the sampler worker under
+AddressSanitizer too".
 
 ### SA-13. Each start failure has its own result, and one validator holds the config rules
 

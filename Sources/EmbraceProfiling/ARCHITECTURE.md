@@ -516,11 +516,11 @@ caller wins a `start` and exactly one wins the reap.
   `NO_MAIN_THREAD`, `NO_MEMORY` or `THREAD_CREATE_FAILED` (with the error number in `err_out`). The
   worker is created suspended and resumed only after its handle is stored, so a `stop()` and a reap
   that both run before `pthread_create` returns still join the right thread; if that resume fails,
-  the sampler faults instead, since the thread can then never be joined. ThreadSanitizer builds,
-  whose runtime does not intercept the suspended create, use a gated `pthread_create` instead (see
-  DECISIONS.md SA-12). The Swift engine maps every such failure to `.samplerStartFailed` (or
-  `.faulted`), tears down a backing it created for this call (removing the session file of a
-  file-backed one), and returns.
+  the sampler faults instead, since the thread can then never be joined. ThreadSanitizer and
+  AddressSanitizer builds, whose runtimes do not intercept the suspended create, use a gated
+  `pthread_create` instead (see DECISIONS.md SA-12). The Swift engine maps every such failure to
+  `.samplerStartFailed` (or `.faulted`), tears down a backing it created for this call (removing the
+  session file of a file-backed one), and returns.
 - **Stop.** `stop()` CASes `RUNNING` or `STARTING` to `STOPPING` and returns at once (it retries if the
   worker's own `STARTING -> RUNNING` step lands between its two attempts). The worker sees
   the new state at the top of its loop (within one interval), and moves `STOPPING -> ZOMBIE`.
