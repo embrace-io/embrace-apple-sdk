@@ -235,8 +235,14 @@ made from the main thread and returns `NO_MAIN_THREAD` until then, which the eng
 `.samplerStartFailed(.noMainThread)`.
 
 The worker names itself `com.embrace.profiling.sampler` (`pthread_setname_np`) as its first act, then
-runs at `QOS_CLASS_USER_INITIATED`, one tier below the main thread's user-interactive
-class: prompt enough to keep the suspend window short, not competing with the main thread.
+runs at `QOS_CLASS_USER_INTERACTIVE`, the main thread's own class. It holds the main thread suspended
+while it walks, so a worker preempted inside that window stalls the main thread with it; one tier lower,
+at `USER_INITIATED`, any runnable user-interactive thread outranked it, and on a loaded iPhone it lost most
+of its wake-ups and held the main thread suspended for up to 113 ms. It costs the main thread nothing to
+compete with: the main thread can't run while suspended, and the worker sleeps between samples
+([DECISIONS.md](DECISIONS.md) SA-17). A test-only switch (`emb_sampler_set_worker_policy_for_testing`)
+chooses `USER_INITIATED` or a realtime time-constraint policy instead, for the next start, to compare them;
+a policy the worker can't apply falls back to the default, and the worker records what it applied.
 
 Per tick, while the state is `RUNNING`:
 
@@ -721,6 +727,8 @@ A short list. [DECISIONS.md](DECISIONS.md) has the reasoning, the alternatives a
 - **Terminal `FAULTED` with deliberate leaks.** `pthread_join` on a worker that may be stuck is worse
   than leaking a few KB.
 - **Thread state captured before the suspend**, to keep the suspended window short.
+- **A `USER_INTERACTIVE` worker**, so the app's own user-interactive work cannot preempt it while it holds
+  the main thread suspended.
 - **Flat-frame `ProfilingResult`**: samples view one shared frame array, with no per-sample allocation.
 - **`CLOCK_MONOTONIC_RAW` timestamps**, consistent with the rest of the SDK.
 - **A fallback-walker hook in C** with a signature matching KSCrash's
@@ -733,16 +741,17 @@ A short list. [DECISIONS.md](DECISIONS.md) has the reasoning, the alternatives a
 
 - `EmbraceProfilingSamplerTests` covers the C layer: ring-buffer lifecycle, write path, eviction,
   wrap-around, edge cases and concurrency; the sampler state machine, validation, fault injection,
-  the fallback hook and concurrent start/stop; the stack walker (cycle detection, arch-specific PC/FP
-  capture); and the store (create, reset, the persisted layout, peek, recovery, torn tails, a zeroed
+  the fallback hook, concurrent start/stop and the worker's scheduling policy; the stack walker (cycle
+  detection, arch-specific PC/FP capture); and the store (create, reset, the persisted layout, peek, recovery, torn tails, a zeroed
   page, a corrupt control block, a wrong page size (unsupported, not corrupt), and the near-`UINT64_MAX`
   overflow guard).
 - `EmbraceProfilingTests` covers the engine: lifecycle and fault paths, deterministic synthetic writes,
   real-sampler integration, retrieve while running, pause/resume, the singleton, thread state, and
   file-backed start, finalize, list, recover and delete.
 - `EmbraceProfilingTestSupport` declares test-only C functions defined in the sampler module:
-  `emb_sampler_reset_for_testing`, `emb_sampler_inject_fault_for_testing` and
-  `emb_sampler_set_main_thread_for_testing` (in `emb_sampler.c`), accessors into the opaque ring buffer
+  `emb_sampler_reset_for_testing`, `emb_sampler_inject_fault_for_testing`,
+  `emb_sampler_set_main_thread_for_testing`, and `emb_sampler_set_worker_policy_for_testing` with its two
+  readers (in `emb_sampler.c`), accessors into the opaque ring buffer
   (`emb_ring_buffer_data_for_testing`, `emb_ring_buffer_next_seq_for_testing`,
   `emb_ring_buffer_set_write_pos_for_testing`, in `emb_ring_buffer.c`) and `emb_profile_store_reset`
   (in `emb_profile_store.c`). It also provides a helper thread the walker tests sample in place of the real main
