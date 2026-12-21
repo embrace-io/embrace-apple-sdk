@@ -206,14 +206,15 @@ How the harness judges them, where it differs from a plain reading of the plan:
   older device, and on any simulator, it is informational. A simulator runs on the host's CPU, often a shared
   virtual machine: on CI's 3-core virtual M1 the p99 was 0.5–2 ms and the max 3–14 ms in every scenario, which
   measures the host, not the engine on a device.
-- **Reaching main**: the walk's deepest frame is `main` or in dyld, or resolves to no image with such a
-  frame just above it. On the iOS 27 simulator a complete walk ends in a dyld frame (`dladdr` names it
-  `dyld-internal`) and then one address `dladdr` can't place. On CI's iOS 26.2 simulator every walk ends
-  in two addresses `dladdr` can't place, at a null return address, so the share there reads 0%. On iOS 27
-  that dyld frame is in the image `dladdr` calls `dyld`, the host's, so the likely cause is that iOS 26.2's
-  `dladdr` doesn't place the host's dyld at all. The report keeps only the two deepest frames, though, and no
-  iOS 26 runtime was at hand to see the frame above them, so the rule doesn't count those walks, and the
-  share on an iOS 26 simulator says nothing about the walker.
+- **Reaching main**: the walk's deepest frame is `main` or in dyld; or it resolves to no image and the frame
+  above it is such a frame; or the two deepest frames resolve to no image and the frame above them is `main`.
+  Truncated walks never count. On every iOS simulator checked (17.5, 18.6, 26.5, 27.3) a complete walk of the
+  main thread ends the same way, at a null return address: `main`, then a frame in `dyld_sim`, which called
+  `main`, then the host's `/usr/lib/dyld` `start`. They differ only in what `dladdr` places. It never places
+  the host's dyld. The iOS 27 simulator places the `dyld_sim` frame, naming it `/usr/lib/dyld` and
+  `dyld-internal`; the 17.5, 18.6 and 26.5 simulators place neither frame, and neither image is in their
+  `_dyld_get_image_name` list, which matches the two unresolved addresses CI's iOS 26.2 simulator showed (the
+  third rule counts those walks). On a device a walk should end in dyld's `start`; assumption A1 checks it.
 - **marker and runtimeMarker** pass when the hit rate is at least 95% of the duty cycle, less three standard errors
   of the sampled share. Below 30 expected hits (duty cycle × samples) that allowance swallows the whole
   threshold, so the run fails as too little marker time to judge. `marker` is judged this way too, not

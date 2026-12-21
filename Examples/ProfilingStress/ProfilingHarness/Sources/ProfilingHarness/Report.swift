@@ -445,7 +445,8 @@
         /// `maxFramesPerSample`, `(unresolved)` where `dladdr` found no image).
         public var terminalImages: [String: Int]
         /// The most frequent deepest frames, `image`symbol` (`(unresolved) below image`symbol` when `dladdr`
-        /// found no image), at most 20.
+        /// found no image, `(unresolved) below (unresolved) below image`symbol` when it placed neither of the two
+        /// deepest), at most 20.
         public var deepestSymbols: [String: Int]
         /// W0b's walk end reasons for the run, by case name.
         public var walkEndReasons: [String: UInt64]

@@ -166,25 +166,31 @@
             accumulator.add(HarnessSample(timestamp: 7, frames: [0xAAAA]))  // one frame, unresolvable
             accumulator.add(HarnessSample(timestamp: 8, frames: [0x3000, 0x5001, 0xBBBB]))  // unresolvable below dyld: reaches main
             accumulator.add(HarnessSample(timestamp: 9, frames: [0x3000, 0x7001, 0xBBBB]))  // unresolvable below Unity: does not
+            // iOS 17.5-26 simulators: dyld_sim and the host's dyld, neither placed by dladdr, below main.
+            accumulator.add(HarnessSample(timestamp: 10, frames: [0x3000, 0x6001, 0xCCCC, 0xDDDD]))  // reaches main
+            accumulator.add(HarnessSample(timestamp: 11, frames: [0x3000, 0x6001, 0xCCCC, 0xDDDD], flags: truncated))  // truncated: not counted
+            accumulator.add(HarnessSample(timestamp: 12, frames: [0x3000, 0x7001, 0xCCCC, 0xDDDD]))  // two unresolvable below Unity: does not
 
-            let report = accumulator.report(resolver: resolver, walkEndReasons: ["nullFramePointer": 9], markerSeconds: 0.9, samplingSeconds: 1)
-            XCTAssertEqual(report.samplesAnalyzed, 9)
-            XCTAssertEqual(report.markerSamples, 9)
+            let report = accumulator.report(resolver: resolver, walkEndReasons: ["nullFramePointer": 12], markerSeconds: 0.9, samplingSeconds: 1)
+            XCTAssertEqual(report.samplesAnalyzed, 12)
+            XCTAssertEqual(report.markerSamples, 12)
             XCTAssertEqual(report.markerHits, 4)
-            XCTAssertEqual(report.markerHitRate ?? 0, 4.0 / 9.0, accuracy: 1e-9)
+            XCTAssertEqual(report.markerHitRate ?? 0, 4.0 / 12.0, accuracy: 1e-9)
             XCTAssertEqual(report.markerDutyCycle ?? 0, 0.9, accuracy: 1e-9)
-            XCTAssertEqual(report.reachesMainCount, 4)
-            XCTAssertEqual(report.reachesMainShare ?? 0, 4.0 / 9.0, accuracy: 1e-9)
-            XCTAssertEqual(report.terminalImages, ["UnityFramework": 1, "libswiftCore.dylib": 1, "(truncated)": 1, "(unresolved)": 2])
+            XCTAssertEqual(report.reachesMainCount, 5)
+            XCTAssertEqual(report.reachesMainShare ?? 0, 5.0 / 12.0, accuracy: 1e-9)
+            XCTAssertEqual(report.terminalImages, ["UnityFramework": 1, "libswiftCore.dylib": 1, "(truncated)": 2, "(unresolved)": 3])
             XCTAssertEqual(report.deepestSymbols["dyld`start"], 1)
             XCTAssertEqual(report.deepestSymbols["(unresolved)"], 1)
             XCTAssertEqual(report.deepestSymbols["(unresolved) below dyld`start"], 1)
             XCTAssertEqual(report.deepestSymbols["(unresolved) below UnityFramework`il2cpp_frame"], 1)
+            XCTAssertEqual(report.deepestSymbols["(unresolved) below (unresolved) below App`main"], 1)
+            XCTAssertEqual(report.deepestSymbols["(unresolved) below (unresolved) below UnityFramework`il2cpp_frame"], 1)
             XCTAssertEqual(report.shortWalks, 4)
-            XCTAssertEqual(report.truncatedWalks, 1)
-            XCTAssertEqual(report.idleFlagShare ?? 0, 1.0 / 9.0, accuracy: 1e-9)
-            XCTAssertEqual(report.threadStates, ["running": 8, "waiting": 1])
-            XCTAssertEqual(report.walkEndReasons, ["nullFramePointer": 9])
+            XCTAssertEqual(report.truncatedWalks, 2)
+            XCTAssertEqual(report.idleFlagShare ?? 0, 1.0 / 12.0, accuracy: 1e-9)
+            XCTAssertEqual(report.threadStates, ["running": 11, "waiting": 1])
+            XCTAssertEqual(report.walkEndReasons, ["nullFramePointer": 12])
         }
 
         func test_stackQuality_noMarkerScenario() {
@@ -208,6 +214,13 @@
             XCTAssertFalse(StackQualityAccumulator.reachesMain(deepest: nil, aboveDeepest: uikit))
             XCTAssertFalse(StackQualityAccumulator.reachesMain(deepest: ResolvedSymbol(image: "MyApp", symbol: nil), aboveDeepest: main))
             XCTAssertFalse(StackQualityAccumulator.reachesMain(deepest: nil, aboveDeepest: nil))
+            // iOS 17.5-26 simulators: below main, dyld_sim and the host's dyld, neither of which dladdr places.
+            XCTAssertTrue(StackQualityAccumulator.reachesMain(deepest: nil, aboveDeepest: nil, twoAboveDeepest: main))
+            XCTAssertFalse(StackQualityAccumulator.reachesMain(deepest: nil, aboveDeepest: nil, twoAboveDeepest: uikit))
+            XCTAssertFalse(StackQualityAccumulator.reachesMain(deepest: nil, aboveDeepest: nil, twoAboveDeepest: dyld), "only main counts above two unplaced frames")
+            XCTAssertFalse(StackQualityAccumulator.reachesMain(deepest: nil, aboveDeepest: nil, twoAboveDeepest: nil))
+            XCTAssertFalse(StackQualityAccumulator.reachesMain(deepest: nil, aboveDeepest: uikit, twoAboveDeepest: main), "a resolvable non-entry frame below main")
+            XCTAssertFalse(StackQualityAccumulator.reachesMain(deepest: uikit, aboveDeepest: nil, twoAboveDeepest: main))
         }
 
         func test_dladdrResolver_findsAKnownFunction() throws {

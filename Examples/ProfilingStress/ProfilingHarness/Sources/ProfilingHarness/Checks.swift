@@ -289,10 +289,11 @@
         public private(set) var truncatedWalks = 0
         public private(set) var idleSamples = 0
         public private(set) var threadStates: [UInt8: Int] = [:]
-        /// A walk's two deepest frames, as lookup addresses (frame 0 as is, a return address minus one).
+        /// A walk's three deepest frames, as lookup addresses (frame 0 as is, a return address minus one).
         public struct WalkEnd: Hashable, Sendable {
             public var deepest: UInt
             public var aboveDeepest: UInt?
+            public var twoAboveDeepest: UInt?
         }
 
         /// Walk ends → samples.
@@ -317,7 +318,8 @@
             } else if !sample.frames.isEmpty {
                 func lookup(_ index: Int) -> UInt { index == 0 ? sample.frames[0] : sample.frames[index] &- 1 }
                 let last = sample.frames.count - 1
-                walkEnds[WalkEnd(deepest: lookup(last), aboveDeepest: last > 0 ? lookup(last - 1) : nil), default: 0] += 1
+                let end = WalkEnd(deepest: lookup(last), aboveDeepest: last > 0 ? lookup(last - 1) : nil, twoAboveDeepest: last > 1 ? lookup(last - 2) : nil)
+                walkEnds[end, default: 0] += 1
             }
         }
 
@@ -328,13 +330,18 @@
             return symbol.symbol == "main" || symbol.image.hasPrefix("dyld")
         }
 
-        /// Whether a walk reached main: its deepest frame is an entry frame, or the deepest frame resolves to no
-        /// image at all and the frame above it is one. On the iOS 27 simulator a complete walk ends `main`,
-        /// then a dyld frame, then one return address `dladdr` cannot place, below dyld's start. Harness.md's
-        /// rule (the deepest frame resolves to `main` or dyld's `start`) is an assumption A1 checks on a device;
-        /// this is the rule as the simulator showed it.
-        public static func reachesMain(deepest: ResolvedSymbol?, aboveDeepest: ResolvedSymbol?) -> Bool {
-            isEntryFrame(deepest) || (deepest == nil && isEntryFrame(aboveDeepest))
+        /// Whether a walk reached main: its deepest frame is an entry frame; or the deepest frame resolves to no
+        /// image and the frame above it is an entry frame; or the two deepest frames resolve to no image and the
+        /// frame above them is `main`. On every iOS simulator a complete walk ends `main`, then a frame in
+        /// dyld_sim (which called `main`), then the host's dyld `start`. `dladdr` never places the host's dyld;
+        /// the iOS 27 simulator places the dyld_sim frame (naming it `/usr/lib/dyld`, `dyld-internal`), and the
+        /// iOS 17.5, 18.6 and 26 simulators place neither. Harness.md's rule (the deepest frame resolves to `main`
+        /// or dyld's `start`) is an assumption A1 checks on a device; this is the rule as the simulators showed it.
+        public static func reachesMain(deepest: ResolvedSymbol?, aboveDeepest: ResolvedSymbol?, twoAboveDeepest: ResolvedSymbol? = nil) -> Bool {
+            if isEntryFrame(deepest) { return true }
+            guard deepest == nil else { return false }
+            if isEntryFrame(aboveDeepest) { return true }
+            return aboveDeepest == nil && twoAboveDeepest?.symbol == "main"
         }
 
         static func name(_ symbol: ResolvedSymbol?) -> String {
@@ -356,12 +363,20 @@
             for (end, count) in walkEnds {
                 let deepest = resolve(end.deepest)
                 let above = resolve(end.aboveDeepest)
-                if Self.reachesMain(deepest: deepest, aboveDeepest: above) {
+                let twoAbove = resolve(end.twoAboveDeepest)
+                if Self.reachesMain(deepest: deepest, aboveDeepest: above, twoAboveDeepest: twoAbove) {
                     reaches += count
                 } else {
                     terminalImages[deepest?.image ?? "(unresolved)", default: 0] += count
                 }
-                let name = deepest == nil && end.aboveDeepest != nil ? "(unresolved) below \(Self.name(above))" : Self.name(deepest)
+                let name: String
+                if deepest != nil || end.aboveDeepest == nil {
+                    name = Self.name(deepest)
+                } else if above != nil || end.twoAboveDeepest == nil {
+                    name = "(unresolved) below \(Self.name(above))"
+                } else {
+                    name = "(unresolved) below (unresolved) below \(Self.name(twoAbove))"
+                }
                 deepestSymbols[name, default: 0] += count
             }
             if truncatedWalks > 0 { terminalImages["(truncated)"] = truncatedWalks }
