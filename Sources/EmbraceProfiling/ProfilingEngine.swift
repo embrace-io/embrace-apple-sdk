@@ -473,7 +473,8 @@ public final class ProfilingEngine: @unchecked Sendable {
                 // C hook is kept for wiring a KSCrash unwinder later. Until then
                 // minFramesPerSample has no effect.
                 fallback_walker: nil,
-                start_paused: paused
+                start_paused: paused,
+                worker_policy: ProfilingConfiguration.WorkerPolicy.samplerValue(configuration.workerPolicy)
             )
 
             var startErrno: Int32 = 0

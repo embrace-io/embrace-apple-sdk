@@ -31,8 +31,8 @@
 
         /// Starts a session with the default configuration, waits for `samples` samples, stops it, and
         /// waits for the worker to be joined, so the counters are final.
-        private func runSession(samples: Int) {
-            XCTAssertEqual(engine.start(), .started)
+        private func runSession(samples: Int, configuration: ProfilingConfiguration = .default) {
+            XCTAssertEqual(engine.start(configuration: configuration), .started)
             XCTAssertTrue(waitUntil { sampleCount() >= samples })
             engine.stop()
             XCTAssertTrue(engine.waitUntilInactive(timeout: 5))
@@ -76,7 +76,68 @@
             XCTAssertEqual(engine.statistics.samplesWritten, UInt64(sampleCount()))
         }
 
+        /// The worker's scheduling goes with the counters: realtime unless the configuration asks otherwise (or the
+        /// kernel refuses it), reset by the next start.
+        func test_statistics_reportTheWorkerPolicy() throws {
+            runSession(samples: 2)
+            let first = engine.statistics
+            XCTAssertNil(first.workerPolicyRequested, "the default configuration leaves it to the engine")
+            #if os(macOS) || targetEnvironment(simulator)
+                XCTAssertEqual(first.workerRealtimeKernReturn, KERN_SUCCESS, "the Mac's kernel grants realtime")
+            #endif
+            if first.workerRealtimeKernReturn == KERN_SUCCESS {
+                XCTAssertEqual(first.workerPolicyApplied, .realtime)
+                XCTAssertEqual(first.workerRealtimeAtExit, true)
+                XCTAssertEqual(first.workerRealtimeDemotedSamples, 0)
+                XCTAssertFalse(first.workerWasDemoted)
+            } else {
+                XCTAssertEqual(first.workerPolicyApplied, .interactive, "the fallback")
+            }
+
+            runSession(samples: 2, configuration: try ProfilingConfiguration(workerPolicy: .interactive))
+            let second = engine.statistics
+            XCTAssertEqual(second.workerPolicyRequested, .interactive)
+            XCTAssertEqual(second.workerPolicyApplied, .interactive)
+            XCTAssertEqual(second.workerRealtimeKernReturn, KERN_SUCCESS)
+            XCTAssertNil(second.workerRealtimeAtExit)
+            XCTAssertEqual(second.workerRealtimeDemotedSamples, 0)
+            XCTAssertFalse(second.workerWasDemoted)
+        }
+
+        /// Asking for realtime explicitly while a default session runs finds that session: the engine compares
+        /// the policy as it runs, though the two configurations are not equal values.
+        func test_start_explicitRealtimeOverADefaultSession_isAlreadyActive() throws {
+            XCTAssertEqual(engine.start(), .started)
+            XCTAssertTrue(waitUntil { sampleCount() >= 1 })
+            let explicit = try ProfilingConfiguration(workerPolicy: .realtime)
+            guard case .alreadyActive = engine.start(configuration: explicit) else {
+                return XCTFail("an explicit realtime over the default is the same session")
+            }
+            guard case .configMismatch = engine.start(configuration: try ProfilingConfiguration(workerPolicy: .interactive)) else {
+                return XCTFail("interactive over realtime is a different session")
+            }
+            engine.stop()
+            XCTAssertTrue(engine.waitUntilInactive(timeout: 5))
+            XCTAssertNil(engine.statistics.workerPolicyRequested, "the running session's request, as given")
+        }
+
         // MARK: - Mapping
+
+        func test_workerPolicy_mapsBothWays() {
+            XCTAssertEqual(ProfilingConfiguration.WorkerPolicy.samplerValue(nil), EMB_SAMPLER_WORKER_POLICY_DEFAULT)
+            for policy in ProfilingConfiguration.WorkerPolicy.allCases {
+                XCTAssertEqual(ProfilingConfiguration.WorkerPolicy(ProfilingConfiguration.WorkerPolicy.samplerValue(policy)), policy)
+            }
+            XCTAssertNil(ProfilingConfiguration.WorkerPolicy(EMB_SAMPLER_WORKER_POLICY_DEFAULT))
+            XCTAssertNil(ProfilingConfiguration.WorkerPolicy(EMB_SAMPLER_WORKER_POLICY_UNCHANGED), "never a request")
+            XCTAssertNil(ProfilingConfiguration.WorkerPolicy(emb_sampler_worker_policy_t(rawValue: 4)))
+
+            XCTAssertEqual(ProfilingEngine.AppliedWorkerPolicy(EMB_SAMPLER_WORKER_POLICY_REALTIME), .realtime)
+            XCTAssertEqual(ProfilingEngine.AppliedWorkerPolicy(EMB_SAMPLER_WORKER_POLICY_INTERACTIVE), .interactive)
+            XCTAssertEqual(ProfilingEngine.AppliedWorkerPolicy(EMB_SAMPLER_WORKER_POLICY_UNCHANGED), .unchanged, "could set neither")
+            XCTAssertNil(ProfilingEngine.AppliedWorkerPolicy(EMB_SAMPLER_WORKER_POLICY_DEFAULT), "nothing applied yet")
+            XCTAssertNil(ProfilingEngine.AppliedWorkerPolicy(emb_sampler_worker_policy_t(rawValue: 4)))
+        }
 
         func test_walkEndReason_mapsEveryCValue() {
             let mapped = (0..<EMB_WALK_END_COUNT.rawValue).compactMap {
@@ -103,6 +164,11 @@
             raw.interval_overruns = 1
             raw.samples_externally_suspended = 4
             raw.async_frames_walked = 12
+            raw.worker_policy_requested = EMB_SAMPLER_WORKER_POLICY_REALTIME
+            raw.worker_policy_applied = EMB_SAMPLER_WORKER_POLICY_INTERACTIVE
+            raw.worker_realtime_kern_return = KERN_INVALID_ARGUMENT
+            raw.worker_realtime_demoted_samples = 7
+            raw.worker_realtime_at_exit = 2
 
             let stats = ProfilingEngine.Statistics(raw)
             XCTAssertEqual(stats.samplesAttempted, 10)
@@ -119,6 +185,19 @@
             XCTAssertEqual(stats.intervalOverruns, 1)
             XCTAssertEqual(stats.samplesExternallySuspended, 4)
             XCTAssertEqual(stats.asyncFramesWalked, 12)
+            XCTAssertEqual(stats.workerPolicyRequested, .realtime)
+            XCTAssertEqual(stats.workerPolicyApplied, .interactive)
+            XCTAssertEqual(stats.workerRealtimeKernReturn, KERN_INVALID_ARGUMENT)
+            XCTAssertEqual(stats.workerRealtimeDemotedSamples, 7)
+            XCTAssertEqual(stats.workerRealtimeAtExit, false)
+            XCTAssertTrue(stats.workerWasDemoted)
+        }
+
+        func test_statistics_realtimeAtExit_zeroIsNotKnown() {
+            XCTAssertNil(ProfilingEngine.Statistics(emb_sampler_stats_t()).workerRealtimeAtExit)
+            XCTAssertEqual(ProfilingEngine.Statistics.realtimeAtExit(1), true)
+            XCTAssertEqual(ProfilingEngine.Statistics.realtimeAtExit(2), false)
+            XCTAssertNil(ProfilingEngine.Statistics.realtimeAtExit(-1))
         }
 
         // MARK: - SuspensionStatistics
