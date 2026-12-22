@@ -380,6 +380,13 @@
         "endedAt" : {
           "type" : "string"
         },
+        "engine" : {
+          "enum" : [
+            "on",
+            "off"
+          ],
+          "type" : "string"
+        },
         "exitWhenDone" : {
           "type" : "boolean"
         },
@@ -397,6 +404,12 @@
         },
         "scenarioIsBuiltIn" : {
           "type" : "boolean"
+        },
+        "scenarioOptions" : {
+          "additionalProperties" : {
+            "type" : "string"
+          },
+          "type" : "object"
         },
         "seed" : {
           "type" : "integer"

@@ -78,9 +78,11 @@ Every app does the same, so one driver can run all of them.
    | `-ProfSeed <n>` | `PROF_SEED` | `ProfSeed` | `seed` | Repeats a run's random choices; the report records the seed. |
    | `-ProfReportDir <path>` | `PROF_REPORT_DIR` | `ProfReportDir` | `reportDir` | Overrides the writable root (tests, macOS tools, run.sh). A relative path is under the default root. |
    | `-ProfWorkerPolicy realtime\|interactive` | `PROF_WORKER_POLICY` | `ProfWorkerPolicy` | `workerPolicy` | How the engine's worker is scheduled, passed as `ProfilingConfiguration.workerPolicy`, to compare policies. None: the engine's default, `realtime` (its DECISIONS.md SA-17); `interactive` is no longer the default. Also a `-ProfConfig` key, which this overrides. The report's `run.workerPolicy` records what was asked for and, from the engine's statistics, what the worker applied (`realtime`, `interactive` or `unchanged`), the realtime request's `kern_return_t`, and any demotion: the samples after which the kernel had demoted a realtime worker and whether it was still realtime as it exited. |
+   | `-ProfEngine on\|off` | `PROF_ENGINE` | `ProfEngine` | `engine` | `off` runs the scenario, the watchdog and every check without starting the engine, for the no-profiling baseline a run is compared with. Only for a scenario whose engine the runner starts, and not crashMidSession, which needs a session to kill; any other fails the run. Default `on`. The report records it as `run.engine` (absent in earlier reports: on). |
+   | `-ProfScenarioOptions <json>` | `PROF_SCENARIO_OPTIONS` | `ProfScenarioOptions` | `scenarioOptions` | The scenario's own settings, as a JSON object of strings, numbers and booleans (A3's `{"loadPercent": 85, "rateHz": 60}`). The harness keeps them as text (booleans as `YES`/`NO`), passes them to the scenario as `ScenarioContext.options.scenarioOptions`, and records them as `run.scenarioOptions`. A key the scenario doesn't name in `Scenario.optionKeys` fails the run. |
 
-   A `-Prof` argument with no value, an unknown `-Prof` argument, an unknown `-ProfConfig` field and a
-   value of the wrong type are errors, never ignored.
+   A `-Prof` argument with no value, an unknown `-Prof` argument, an unknown `-ProfConfig` field, an unknown
+   scenario option and a value of the wrong type are errors, never ignored.
 
 2. **Runs the scenario** through `ScenarioRunner`, adding its own scenarios to the built-in ones.
 3. **Writes one report per run** to `profiling-reports/<timestamp>-<scenario>.json` under its writable
@@ -138,6 +140,12 @@ let scroll = Scenario(name: "scrollStorm", summary: "Scrolls a long table") { co
 }
 ```
 
+A scenario that takes settings of its own names them in `optionKeys` and reads them from
+`context.options.scenarioOptions` (`-ProfScenarioOptions`). One created with `collectsSampleTimes: true` gets every
+sample's timestamp, flags and thread state in `assess` (`ScenarioAssessment.sampleTimes`, up to 500,000), on the
+clock of `profharness_now_ns()` and `context.runStartNs`, to relate them to its own timeline; the report keeps no
+sample timestamps. `assess` may record details (`context.setDetail`) as well as return checks.
+
 ## The C ABI
 
 Unity, React Native, Flutter, .NET MAUI and Kotlin/Native use `profharness.h`
@@ -146,6 +154,7 @@ Unity, React Native, Flutter, .NET MAUI and Kotlin/Native use `profharness.h`
 ```c
 void profharness_marker_spin(uint32_t milliseconds);
 void profharness_marker_leaf(uint32_t microseconds);
+void profharness_marker_work(uint64_t iterations);  // fixed work, which a suspension lengthens; counts as leaf time
 typedef void (*profharness_report_cb)(const char *report_json, void *context);
 int  profharness_run(const char *scenario_json, profharness_report_cb cb, void *context);  // PROFHARNESS_RUN_*
 bool profharness_is_done(void);
@@ -353,6 +362,126 @@ xcodebuild test -workspace Examples/ProfilingStress/A2-SwiftUIConcurrency/A2.xcw
   -destination 'platform=iOS Simulator,OS=latest,name=iPhone 17' -derivedDataPath DerivedData
 ```
 
+## A3: a 120 Hz game loop
+
+`A3-GameLoop/` is stress app A3: a game loop that draws with Metal from a `CADisplayLink` on the main thread, in UIKit
+(no SwiftUI, no MTKView), Swift 6 language mode and an iOS 15 deployment target. It asks what the engine costs a frame
+loop at 10 ms and 100 ms on a 120 Hz device, whether the dropped frames line up with samples, and whether the sampler
+is phase-locked to the frame (apps/a03-game-loop.md). Its architecture is `uikit-metal-game-loop`; its bundle id is
+`io.embrace.profiling.A3`.
+
+| Part | What it holds |
+| --- | --- |
+| `A3Scenarios/` | A Swift package (tools 6.0): the render loop, the frame accounting, the scenarios and their checks (library `A3Scenarios`), the sprite shader, and `A3ScenariosTests`, which runs every scenario through the harness in the test runner on a simulator, without the app, and checks the accounting on synthetic timestamps. |
+| `Project.swift`, `A3/` | The Tuist app: a UIKit scene, the menu, the launch contract and the `profharness.done` marker (below the menu's table). Info.plist sets `CADisableMinimumFrameDurationOnPhone`, without which an iPhone gives a display link at most 60 Hz. Links `ProfilingHarness` and `A3Scenarios` (which bring in `_EmbraceProfilingInternal`), nothing else. |
+| `A3UITests/` | The driver: launches the app per scenario, waits for `profharness.done`, reads the result from it. |
+
+**The loop.** A view controller owns a `CAMetalLayer`, on a window of its own above the app's (`A3Stage`). A
+`CADisplayLink` on the main run loop in `.common` mode asks for the rate with `preferredFrameRateRange`: at 120 Hz
+minimum 80, maximum and preferred 120 (the spec's); at another rate above 60 Hz, minimum the larger of 60 and two thirds
+of it; at 60 Hz and below, exactly the rate. Each callback reads `mach_absolute_time`, does the load's share of
+`expected` as CPU work in the marker section (`profharness_marker_work`), draws the sprites (one instanced draw of a
+quad, 256 by default) into the layer's next drawable, presents it and commits, and writes one record into storage
+allocated before the run. The callback allocates nothing, logs nothing and takes no lock.
+
+The load is a number of iterations, calibrated once before the first callback (`loadWorkIterationsPerUs`, the fastest
+of several trials after a warm-up), not a spin to a deadline as `profharness_marker_leaf` does: a deadline spin ends on
+time however long the sampler kept the thread suspended inside it, which would hide the suspension from the callback's
+length and the engine's cost from the frame timing. Fixed work takes as much longer as the thread was off the CPU, as a
+game's update does. Spinning to a thread-CPU-time deadline would do too, at a Mach call per check. `updateP50Ms` is the
+median time the work took; a core slower than at calibration (thermal throttling) makes it longer than the load asked. The shader (`Shaders/Sprites.metal`) ships as
+a resource and is compiled when the run starts, so a Mac without Xcode's Metal Toolchain builds the app too. The loop
+keeps a callback past the 8 ms rule above when the load's share of the frame is longer than 8 ms (60 Hz at more than 48%,
+or burstLoad's 110%): the game's frame is the unit of work here. The watchdog's pings wait for it, and nothing is near
+its 250 ms stall threshold.
+
+**The frame accounting** is the spec's, over the callbacks after the warm-up. For each pair of consecutive callbacks,
+`actual` is the difference of their `timestamp`s and `expected` is the earlier one's `targetTimestamp − timestamp` (so a
+rate the system caps, as Low Power Mode does, moves `expected` with it). A frame is dropped when `actual > 1.5 ×
+expected`; its hitch time is `actual − expected`. (The later callback's own target describes the interval after it, so
+judging by it would count a step from 60 Hz to 120 Hz as a dropped frame.) An interval over 250 ms, the watchdog's
+stall threshold, is a paused link or a stalled main thread, which the watchdog judges: it is left out of the frames and
+the hitch time and counted in `excludedLongIntervals` and `excludedLongIntervalsMs`. The hitch ratio is the hitch time
+in ms per second measured, the run's span less those intervals (Apple's bands: good up to 5, critical over 10). Callback time is the callback's own `mach_absolute_time` span. The achieved rate
+is frames per second measured. The display link's timestamps are on `mach_absolute_time`'s clock and the engine's
+samples on `profharness_now_ns()`'s; the offset between them is read when the run starts and again when it ends
+(`clockOffsetDriftUs`).
+
+| Scenario | What it runs | Checks beyond the README's |
+| --- | --- | --- |
+| `frameLoad` | The loop at 120 Hz, 60% load, 256 sprites | `frameTiming` (informational), `droppedFrameAttribution` (informational) |
+| `frameLoadFile` | frameLoad, file-backed (`-ProfStorage file` always) | as frameLoad, and `fileStorageHitches` (informational): its hitch ratio, to compare with frameLoad's |
+| `sampleAlignment` | frameLoad; run it at `--interval-ms 10` and `100` | `notPhaseLocked`: the share of samples that found the main thread not running is within 5 points (or three binomial standard deviations, when a short run's few samples make that wider) of the share of time the main thread spent outside the callbacks. It needs the sampler's wake-up jitter (#927): without it, 100 ms lands on the same point of every frame |
+| `lowPower` | frameLoad, with Low Power Mode on (set by hand: Settings > Battery) | `expectedTracksCap`: with Low Power Mode on for the whole run and the rate capped (the median `actual` over 1.25 times the period of the lower of the rate asked for and the screen's maximum), the cap is not counted as hitches: at most 5% of frames dropped and a hitch ratio of at most 10 ms/s, what an uncapped run at a load the frame has room for shows. A cap counted as hitches reads near 100% and hundreds of ms/s. With Low Power Mode off, or on without a cap, notApplicable; changed during the run, informational |
+| `burstLoad` | The load alternates between 30% and 110% every 2 s | `burstPhases` (informational): frames, dropped frames and hitch ratio per load |
+
+**Options**, through `-ProfScenarioOptions` (`run.sh --load`, `--rate` or `--scenario-options`), recorded in
+`run.scenarioOptions`: `loadPercent` (above 0, up to 200, default 60; burstLoad takes none), `rateHz` (1–240, default 120),
+`sprites` (default 256) and `warmupSeconds` (left out of the accounting, default 0). A value out of range fails the run.
+
+**What each check reports:**
+
+- **`frameTiming`** sums up the run; it fails only when the display link delivered fewer than 2 callbacks after the
+  warm-up, or the recorder ran out of room (`callbacksNotKept`), which ends the measured window early. The details hold
+  the numbers: `frames`, `droppedFrames`, `hitchMs`, `hitchRatioMsPerS`, `measuredSeconds`, `achievedHz`,
+  `expectedMedianMs`, `actualMedianMs`, `callbackP50Ms`, `callbackP99Ms`, `callbackMaxMs`, `updateP50Ms`, `mainBusyShare` (callback
+  time less the wait for a drawable, over the time measured), `drawableWaitMs`, `callbacksWithoutDrawable`, and the
+  run's setup: `requestedRateHz`, `preferredFrameRateRange`, `load`, `sprites`, `warmupSeconds`, `screenMaximumHz`,
+  `minimumFrameDurationDisabled` and `viewOnScreen`. `droppedFrameWindows` lists the dropped frames' start and end in
+  seconds from the run's start (the 200 longest, in time order; `droppedFrameWindowsListed` says how many of how many), and
+  `frameWindowStartSeconds` and `frameWindowEndSeconds` bound the time measured, so the follow-up analysis can relate
+  them to the run's other timelines. Low Power Mode and the thermal state are in the report's `device` and `thermal`.
+- **`droppedFrameAttribution`** counts the dropped frames with a sample in their first `expected`, against the on-time
+  frames (`droppedWithSample`, `droppedWithoutSample`, `onTimeWithSample`, `onTimeWithoutSample`). Only the first
+  `expected` counts so both kinds have the same exposure: a dropped frame is at least 1.5 times as long, and counting
+  all of it would find a sample in it more often by chance (at 10 ms and 120 Hz an on-time frame holds one about 83% of
+  the time, a dropped one always), blaming the engine whatever it did. With samples unrelated to the drops the two
+  shares match. It is done in the run, since the report keeps no sample timestamps (the scenarios collect them:
+  `collectsSampleTimes`). A dropped frame with a sample is not proof the sample caused it; the engine's cost is the
+  difference from an engine-off run.
+- **`notPhaseLocked`** (sampleAlignment only) uses the thread state the engine read before suspending the main thread:
+  not running is any state other than running, and samples with no state are left out (`alignmentUnknownState`). It
+  is judged against the measured share of time outside the callbacks (`expectedNotRunningShare`), not the nominal
+  `1 − load` (`nominalNotRunningShare`), since the draw and the run loop's own work take part of the frame too. It
+  also reports the deviation in each 3 s sub-window (`alignmentWindows`) and fails with fewer than 30 samples.
+  Every scenario records the alignment details; only sampleAlignment judges them.
+
+**With the engine off** (`--engine off`) every A3 scenario runs as before, with no statistics block in its report; `droppedFrameAttribution` and
+`notPhaseLocked` are notApplicable, as are criteria 2, 4 and 5, and summarize puts the runs in cells of their own.
+summarize doesn't compute the engine's cost from the pairs yet.
+
+In the test runner the game's window is on no scene (`viewOnScreen` says so), but the display link still fires and the
+loop still draws into the layer's drawables. A simulator's display runs at 60 Hz whatever the request.
+
+Run the scenarios on a simulator without the app (on a Mac whose Tuist doesn't work, too):
+
+```bash
+xcodebuild test -workspace Examples/ProfilingStress/A3-GameLoop/A3Scenarios/.swiftpm/xcode/package.xcworkspace \
+  -scheme A3Scenarios -destination 'platform=iOS Simulator,OS=latest,name=iPhone 17' -derivedDataPath DerivedData \
+  -skipPackagePluginValidation -skipMacroValidation
+```
+
+Each run is 10 s; each prints `PROFHARNESS_REPORT` and an `A3_RESULT` line, and writes the report to
+`A3-GameLoop/A3Scenarios/.build/a3-reports/ios-<version>/`. They check the mechanics (the loop ran, frames were counted,
+samples were taken or not), never a hitch budget.
+
+Generate, build and run the app like A2; on a device, sign it for your team:
+
+```bash
+(cd Examples/ProfilingStress/A3-GameLoop && tuist install && tuist generate --no-open)
+xcodebuild build -workspace Examples/ProfilingStress/A3-GameLoop/A3.xcworkspace -scheme A3 \
+  -destination 'generic/platform=iOS Simulator' -derivedDataPath DerivedData PROF_ENGINE_COMMIT=$(git rev-parse --short HEAD)
+Examples/ProfilingStress/run.sh A3 all --sim <udid> --duration 30 --interval-ms 10
+xcodebuild build -workspace Examples/ProfilingStress/A3-GameLoop/A3.xcworkspace -scheme A3 \
+  -destination 'generic/platform=iOS' -derivedDataPath DerivedData -allowProvisioningUpdates \
+  DEVELOPMENT_TEAM=<team> PROF_ENGINE_COMMIT=$(git rev-parse --short HEAD)
+Examples/ProfilingStress/run.sh A3 frameLoad --device <udid> --duration 30 --interval-ms 10 --load 85 --rate 120
+Examples/ProfilingStress/run.sh A3 frameLoad --device <udid> --duration 30 --engine off --load 85 --rate 120
+Examples/ProfilingStress/run.sh A3 sampleAlignment --device <udid> --duration 30 --interval-ms 100
+xcodebuild test -workspace Examples/ProfilingStress/A3-GameLoop/A3.xcworkspace -scheme A3 \
+  -destination 'platform=iOS Simulator,OS=latest,name=iPhone 17' -derivedDataPath DerivedData
+```
+
 ## run.sh
 
 `run.sh` runs an app through the contract, collects its reports, builds the XCFramework, and summarizes. It runs
@@ -379,11 +508,17 @@ launch and the teardown take seconds whatever the duration, and the runner's mem
 (`ProfilingConfiguration.workerPolicy`) instead of the engine's default, `realtime`, to compare them. Without it
 run.sh asks for none.
 
-- **The app** is `SampleApp` or `A2`, which run.sh finds in `DerivedData/Build/Products` at the repository root (or in
+**`--engine off`** passes `-ProfEngine off`: the run does everything but start the engine, for the no-profiling
+baseline. run.sh refuses it for crashMidSession, recoverCheck and lifecycle, which need the engine's session, and
+leaves them out of `all`. **`--scenario-options <json>`** passes `-ProfScenarioOptions`; for A3, `--load <percent>` and `--rate <hz>`
+build it (`{"loadPercent": "85", "rateHz": 60}`; `--load` takes a percentage above 0), and can't be combined with `--scenario-options`.
+
+- **The app** is `SampleApp`, `A2` or `A3`, which run.sh finds in `DerivedData/Build/Products` at the repository root (or in
   `$PROFHARNESS_DERIVED_DATA`), or a path: an iOS or tvOS `.app` for `--sim` and `--device`, a macOS `.app`,
   or a macOS executable. Without `--sim` or `--device` an iOS app runs on the booted simulator.
 - **The scenario** is any scenario the app knows, or `all` for every built-in one in order (crashMidSession is
-  followed by the recoverCheck that recovers its session), then for `A2` A2's own (`run.sh scenarios A2` lists them).
+  followed by the recoverCheck that recovers its session), then for `A2` and `A3` the app's own (`run.sh scenarios A2`
+  and `run.sh scenarios A3` list them).
 - **`--repeat n`** runs the scenario n times. For crashMidSession or recoverCheck it runs the pair
   crashMidSession, recoverCheck n times. recoverCheck finds a session only right after crashMidSession in the
   same invocation, since that is the only time the two share a report root (below).
@@ -447,7 +582,8 @@ A run that asked for a worker policy other than the engine's default (`--worker-
 the one it asked for, carries it in its architecture (`native-swiftui-sample (worker interactive)`,
 `... (worker realtime, applied interactive)`, or `(worker default, applied interactive)` when the engine's default
 realtime was refused), so runs under different policies get cells of their own; a run at the
-engine's default carries none. A run
+engine's default carries none. A run with the engine off (`--engine off`) carries `(engine off)` in its architecture
+for the same reason. Runs with different scenario options share a cell. A run
 is counted once: every report under a run's directory is that run's, and when the report its `run.json` names
 doesn't decode, the newest decodable report of its scenario there stands in for it.
 

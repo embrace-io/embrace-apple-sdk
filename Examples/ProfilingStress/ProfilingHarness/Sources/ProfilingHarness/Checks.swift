@@ -41,6 +41,52 @@
         }
     }
 
+    /// When a sample was taken and what the main thread was doing, without its frames: what a scenario needs to match
+    /// samples to moments of its own (A3's dropped frames).
+    public struct SampleTime: Equatable, Sendable {
+        /// `profharness_now_ns()`'s clock (`CLOCK_MONOTONIC_RAW`).
+        public var timestamp: UInt64
+        /// `ProfilingSample.Flags.rawValue`.
+        public var flags: UInt8
+        /// `ProfilingSample.ThreadState.rawValue`, read just before the thread was suspended.
+        public var threadState: UInt8
+
+        public init(timestamp: UInt64, flags: UInt8 = 0, threadState: UInt8 = ProfilingSample.ThreadState.running.rawValue) {
+            self.timestamp = timestamp
+            self.flags = flags
+            self.threadState = threadState
+        }
+
+        public init(_ sample: HarnessSample) {
+            self.init(timestamp: sample.timestamp, flags: sample.flags, threadState: sample.threadState)
+        }
+
+        public var isRunning: Bool { threadState == ProfilingSample.ThreadState.running.rawValue }
+        public var isStateKnown: Bool { ProfilingSample.ThreadState(rawValue: threadState).map { $0 != .unknown } ?? false }
+    }
+
+    /// Keeps the run's ``SampleTime``s, in the order retrieved, up to a limit (16 bytes each; the default holds about
+    /// 80 minutes at 10 ms).
+    public struct SampleTimeCollector: Sendable {
+        public static let defaultLimit = 500_000
+
+        public let limit: Int
+        public private(set) var times: [SampleTime] = []
+        public private(set) var notKept = 0
+
+        public init(limit: Int = SampleTimeCollector.defaultLimit) {
+            self.limit = limit
+        }
+
+        public mutating func add(_ sample: HarnessSample) {
+            guard times.count < limit else {
+                notKept += 1
+                return
+            }
+            times.append(SampleTime(sample))
+        }
+    }
+
     /// The address range of the marker functions' section, `[start, end)`.
     public struct MarkerRange: Equatable, Sendable {
         public var start: UInt

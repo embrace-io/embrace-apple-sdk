@@ -188,6 +188,12 @@
         public var optionsSource: String
         /// The engine worker's scheduling. Absent in reports from before the option.
         public var workerPolicy: WorkerPolicyReport?
+        /// `-ProfEngine`: `off` when the runner never started the engine, so nothing was sampled and the criteria that
+        /// need samples are not applicable. Absent in reports from before the option, which all ran with it on.
+        public var engine: EngineMode?
+        /// `-ProfScenarioOptions`, as given (each value as text). Absent when the run passed none, and in reports from
+        /// before the option.
+        public var scenarioOptions: [String: String]?
     }
 
     /// The scheduling the engine's worker ran under (the engine's `ProfilingEngine.AppliedWorkerPolicy`).
@@ -646,7 +652,8 @@
                 crashKind: .sigkill, seed: 42, optionsSource: "arguments",
                 workerPolicy: WorkerPolicyReport(
                     requested: .realtime, applied: .realtime, realtimeKernReturn: 0, realtimeAtExit: true, realtimeDemotedSamples: 0,
-                    realtimePeriodNanoseconds: 10_000_000, realtimeComputationNanoseconds: 500_000, realtimeConstraintNanoseconds: 1_000_000)),
+                    realtimePeriodNanoseconds: 10_000_000, realtimeComputationNanoseconds: 500_000, realtimeConstraintNanoseconds: 1_000_000),
+                engine: .on, scenarioOptions: ["loadPercent": "60", "rateHz": "120"]),
             statistics: EngineStatisticsReport(
                 samplesAttempted: 1000, samplesWritten: 1000, samplesDroppedEmpty: 0, walksTruncated: 0,
                 walkEndReasons: ["nullFramePointer": 1000],

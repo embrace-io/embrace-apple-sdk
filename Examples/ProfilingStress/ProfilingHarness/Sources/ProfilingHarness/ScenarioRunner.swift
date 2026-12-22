@@ -103,6 +103,8 @@
         private var quality = StackQualityAccumulator(markerRange: nil, countsMarker: false)
         /// Every distinct stack, for a scenario that collects them.
         private var stacks: StackCollector?
+        /// Every sample's time and thread state, for a scenario that collects them.
+        private var sampleTimes: SampleTimeCollector?
         private var subWindows = SubWindowAccumulator(sessionStart: 0)
         private var log = InvariantLog()
         private var errors: [String] = []
@@ -181,22 +183,42 @@
             storageKind = scenario.requiresFileStorage ? .file : options.storage
             let sessionsDirectory = HarnessEnvironment.sessionsDirectory(root: reportRoot)
 
+            // Every reason the run can't start, each its own error.
+            var startProblems: [String] = []
             do {
                 configuration = try options.configuration()
             } catch {
-                recordError("invalid configuration: \(error)")
+                startProblems.append("invalid configuration: \(error)")
+            }
+            let unknownOptions = options.scenarioOptions.keys.sorted().filter { !scenario.optionKeys.contains($0) }
+            if !unknownOptions.isEmpty {
+                let known = scenario.optionKeys.isEmpty ? "it takes none" : "known: " + scenario.optionKeys.sorted().joined(separator: ", ")
+                let names = unknownOptions.map { "'\($0)'" }.joined(separator: ", ")
+                startProblems.append("\(name) has no scenario option \(names) (-ProfScenarioOptions); \(known)")
+            }
+            if options.engine == .off && scenario.engineUse != .runner {
+                startProblems.append("-ProfEngine off applies only to a scenario whose engine the runner starts; \(name) drives its own or none")
+            } else if options.engine == .off && name == BuiltInScenarios.crashMidSession.name {
+                startProblems.append("-ProfEngine off can't run crashMidSession: it kills a sampling session for recoverCheck to recover")
+            }
+            if !startProblems.isEmpty {
+                for problem in startProblems { recordError(problem) }
                 harnessFailed = true
-                context = ScenarioContext(options: options, configuration: configuration, storage: storageKind, sessionsDirectory: sessionsDirectory, seed: seed)
+                context = ScenarioContext(
+                    options: options, configuration: configuration, storage: storageKind, sessionsDirectory: sessionsDirectory, seed: seed, runStartNs: runStartNs)
                 context?.runner = self
                 requestFinish()
                 return
             }
 
-            let context = ScenarioContext(options: options, configuration: configuration, storage: storageKind, sessionsDirectory: sessionsDirectory, seed: seed)
+            let context = ScenarioContext(
+                options: options, configuration: configuration, storage: storageKind, sessionsDirectory: sessionsDirectory, seed: seed, runStartNs: runStartNs)
             context.runner = self
             self.context = context
             quality = StackQualityAccumulator(markerRange: MarkerRange.current(), countsMarker: scenario.marker != .none)
             stacks = scenario.collectsStacks ? StackCollector() : nil
+            // Nil with the engine off, as ScenarioAssessment.sampleTimes says: there are no samples, not an empty run of them.
+            sampleTimes = scenario.collectsSampleTimes && options.engine == .on ? SampleTimeCollector() : nil
             if scenario.marker != .none && quality.markerRange == nil {
                 recordError("the marker section could not be found; the marker hit rate is 0")
             }
@@ -211,7 +233,8 @@
             for problem in watchdog.start(marker: guardMarker(scenario: name)) { recordError(problem) }
 
             controlQueue.async { [self] in
-                if scenario.engineUse == .runner && !startEngine(sessionsDirectory: sessionsDirectory) {
+                // With -ProfEngine off the runner never starts the engine; everything else runs as usual.
+                if scenario.engineUse == .runner && options.engine == .on && !startEngine(sessionsDirectory: sessionsDirectory) {
                     harnessFailed = true
                     requestFinish()
                     return
@@ -300,6 +323,7 @@
                     quality.add(sample)
                     subWindows.add(sample)
                     stacks?.add(sample)
+                    sampleTimes?.add(sample)
                 }
                 incremental = checker
                 retrieval.add(samples: samples.count, engineNs: returnedAt - readAt, harnessNs: profharness_now_ns() - returnedAt)
@@ -422,7 +446,8 @@
                 }
                 noteEngineFault()
                 let outcome = buildReport(
-                    kind: .killedOnPurpose, statistics: stats, samplingDurationNs: sessionStartNs.map { killAt - $0 }, watchdogReport: watchdog?.stop())
+                    kind: .killedOnPurpose, statistics: sessionStartNs == nil ? nil : stats, samplingDurationNs: sessionStartNs.map { killAt - $0 },
+                    watchdogReport: watchdog?.stop())
                 hooks.killProcess(kind)
                 // Only a test's kill returns.
                 memorySource?.cancel()
@@ -436,7 +461,9 @@
             // The report reads the tallies under the analysis lock. If the control queue holds it and is itself
             // stuck behind the suspended main thread, this blocks, and the abort guard the watchdog triggered fires.
             noteEngineFault()
-            let statistics = engine.statistics
+            // No session ran (the engine off, or it never started): the report carries no statistics block. A scenario that
+            // drives the engine itself has its statistics either way.
+            let statistics = sessionStartNs != nil || scenario?.engineUse == .scenario ? engine.statistics : nil
             let samplingDurationNs = sessionStartNs.map { profharness_now_ns() - $0 }
             buildReport(kind: .deadlock, statistics: statistics, samplingDurationNs: samplingDurationNs, watchdogReport: watchdog?.report(now: profharness_now_ns()))
         }
@@ -497,6 +524,7 @@
             let incremental = self.incremental
             let retrieval = self.retrieval
             let stackCollector = self.stacks
+            let sampleTimes = self.sampleTimes
             analysisLock.unlock()
 
             let statisticsReport = statistics.map { Self.report($0, subWindows: subWindows.report) }
@@ -513,23 +541,24 @@
                 startBytes: footprintStart, endBytes: footprintEnd, peakBytes: max(footprintPeak, footprintEnd), memoryWarnings: memoryWarnings,
                 availableBytesAtEnd: HarnessEnvironment.availableMemoryBytes())
 
-            let collected = context?.collected ?? (details: [:], checks: [], log: InvariantLog(), errors: [])
-            var invariants = log
-            invariants.merge(collected.log)
-            var checks = collected.checks
             var watchdogReport = watchdogReport ?? Watchdog.notStarted(policy: policy)
             // Looked up here, not by the watchdog, whose loop must not lock or allocate.
             let thermalSnapshot = thermal?.snapshot()
             for index in watchdogReport.events.indices {
                 watchdogReport.events[index].thermalState = thermalSnapshot?.state(atSeconds: watchdogReport.events[index].startSeconds)
             }
+            // Before the scenario's details and checks are read, so its assessment can still record details.
+            var assessed: [ScenarioCheck] = []
             if let scenario, let context, let assess = scenario.assess {
-                checks.append(
-                    contentsOf: assess(
-                        ScenarioAssessment(
-                            statistics: statisticsReport, stackQuality: stackQuality, footprint: footprint, context: context, stacks: collectedStacks,
-                            watchdog: watchdogReport)))
+                assessed = assess(
+                    ScenarioAssessment(
+                        statistics: statisticsReport, stackQuality: stackQuality, footprint: footprint, context: context, stacks: collectedStacks,
+                        watchdog: watchdogReport, sampleTimes: sampleTimes))
             }
+            let collected = context?.collected ?? (details: [:], checks: [], log: InvariantLog(), errors: [])
+            var invariants = log
+            invariants.merge(collected.log)
+            let checks = collected.checks + assessed
             var allErrors = errors + collected.errors
             if !watchdogReport.stoppedCleanly {
                 allErrors.append(String(format: "the watchdog thread did not stop within %.0f s; its events are left out", Watchdog.stopTimeout))
@@ -543,12 +572,13 @@
                     durationNs: samplingDurationNs, intervalMs: configuration.samplingIntervalMs, actual: incremental.totalSamples)
             }
 
+            let engineOff = options.engine == .off && scenario?.engineUse == .runner
             let criteria = Criteria.evaluate(
                 Criteria.Inputs(
                     outcome: kind, engineFault: engineFault, errors: allErrors, statistics: statisticsReport, watchdog: watchdogReport,
                     invariants: invariantsReport, stackQuality: stackQuality, marker: scenario?.marker ?? .none,
-                    sampled: scenario?.engineUse != Scenario.EngineUse.none, budgetApplies: device.suspensionBudgetApplies,
-                    isSimulator: device.isSimulator))
+                    sampled: scenario?.engineUse != Scenario.EngineUse.none && !engineOff, budgetApplies: device.suspensionBudgetApplies,
+                    isSimulator: device.isSimulator, engineOff: engineOff))
             let verdict = Criteria.verdict(outcome: kind, criteria: criteria, checks: checks, errors: allErrors)
 
             let report = HarnessReport(
@@ -572,12 +602,14 @@
                     startedAt: HarnessClock.iso8601(runStartDate),
                     endedAt: HarnessClock.iso8601(end),
                     exitWhenDone: options.exitWhenDone,
-                    crashKind: scenario?.requiresFileStorage == true ? options.crashKind : nil,
+                    crashKind: scenario?.name == BuiltInScenarios.crashMidSession.name ? options.crashKind : nil,
                     seed: seed,
                     optionsSource: options.source,
                     workerPolicy: WorkerPolicyReport(
                         requested: options.resolvedWorkerPolicy,
-                        statistics: scenario?.engineUse == .scenario || (scenario?.engineUse == .runner && sessionStartNs != nil) ? statistics : nil)),
+                        statistics: scenario?.engineUse == .scenario || (scenario?.engineUse == .runner && sessionStartNs != nil) ? statistics : nil),
+                    engine: options.engine,
+                    scenarioOptions: options.scenarioOptions.isEmpty ? nil : options.scenarioOptions),
                 statistics: statisticsReport,
                 retrieval: incremental != nil && retrieval.retrieves + retrieval.skipped > 0 ? retrieval.report : nil,
                 watchdog: watchdogReport,
