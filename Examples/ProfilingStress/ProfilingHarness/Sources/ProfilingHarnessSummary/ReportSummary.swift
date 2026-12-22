@@ -128,6 +128,14 @@
         public var stalls: Int
         /// Stalls with the main thread suspended (README criterion 3).
         public var suspendedStalls: Int
+        /// The hottest thermal state any run reached, and the largest share of a run's time above nominal. Nil when
+        /// no run reports its thermal state over time.
+        public var hottestThermalState: ThermalStateName?
+        public var thermalAboveNominalShare: Double?
+        /// The F1 stalls, and the other stalls, that began in a state known and not nominal, by
+        /// ``ThermalStateName`` raw value. Nil when there are none.
+        public var suspendedStallThermalStates: [String: Int]?
+        public var otherStallThermalStates: [String: Int]?
         /// Every distinct failure reason, in the order first seen.
         public var failureReasons: [String]
         /// Runs whose report failed in a scenario given as a known finding: shown as they are, with
@@ -250,6 +258,10 @@
             var unreliableSplits = 0
             var stalls = 0
             var suspendedStalls = 0
+            var hottest: ThermalStateName?
+            var aboveNominal: Double?
+            var suspendedStallStates: [String: Int] = [:]
+            var otherStallStates: [String: Int] = [:]
             for run in runs {
                 statuses[run.status.rawValue, default: 0] += 1
                 for reason in run.reasons where !reasons.contains(reason) { reasons.append(reason) }
@@ -278,6 +290,23 @@
                 }
                 stalls += report.watchdog.stallCount
                 suspendedStalls += report.watchdog.suspendedStallCount
+                if let thermal = report.thermal {
+                    let seen = thermal.changes.map(\.state) + thermal.secondsInState.keys.compactMap(ThermalStateName.init(rawValue:))
+                    for state in seen where hottest.map({ heat(state) > heat($0) }) ?? true { hottest = state }
+                    let total = thermal.secondsInState.values.reduce(0, +)
+                    let above = thermal.secondsInState.reduce(0) { sum, entry in
+                        sum + (ThermalStateName(rawValue: entry.key).map(heat) ?? 0 > heat(.nominal) ? entry.value : 0)
+                    }
+                    if total > 0 { aboveNominal = max(aboveNominal ?? 0, above / total) }
+                }
+                for event in report.watchdog.events where event.kind == .stall {
+                    guard let state = event.thermalState, heat(state) > heat(.nominal) else { continue }
+                    if event.mainThreadSuspended {
+                        suspendedStallStates[state.rawValue, default: 0] += 1
+                    } else {
+                        otherStallStates[state.rawValue, default: 0] += 1
+                    }
+                }
             }
             let passed = statuses[RunStatus.pass.rawValue] ?? 0
             let known = runs.filter { isKnownFinding($0, knownFindings: knownFindings) }.count
@@ -295,7 +324,21 @@
                 markerHitRate: marker?.hit, markerDutyCycle: marker?.duty, reachesMainShare: reachesMain, asyncFramesPerSample: asyncPerSample,
                 asyncSampleShare: asyncShare, asyncReachesMainShare: asyncReach, syncReachesMainShare: syncReach,
                 asyncSplitUnreliableRuns: unreliableSplits, stalls: stalls, suspendedStalls: suspendedStalls,
+                hottestThermalState: hottest, thermalAboveNominalShare: aboveNominal,
+                suspendedStallThermalStates: suspendedStallStates.isEmpty ? nil : suspendedStallStates,
+                otherStallThermalStates: otherStallStates.isEmpty ? nil : otherStallStates,
                 failureReasons: reasons, knownFindingRuns: known)
+        }
+
+        /// How hot a state is; `unknown` ranks below nominal, so any known state wins over it.
+        static func heat(_ state: ThermalStateName) -> Int {
+            switch state {
+            case .unknown: return 0
+            case .nominal: return 1
+            case .fair: return 2
+            case .serious: return 3
+            case .critical: return 4
+            }
         }
 
         // MARK: Output
@@ -325,20 +368,25 @@
             }
 
             lines += ["", "### Details", ""]
-            lines.append(
-                Self.row([
-                    "Architecture", "Device", "Scenario", "Result", "Samples", "Suspension p99 / max", "Suspension p99.9", "Marker hit / duty", "Reaches main",
-                    "Async frames", "F1 stalls", "Failure reasons"
-                ]))
-            lines.append(Self.row(Array(repeating: "---", count: 12)))
+            // Only when some report has it, so older reports summarize as before.
+            let showsThermal = groups.contains { $0.hottestThermalState != nil }
+            var header = [
+                "Architecture", "Device", "Scenario", "Result", "Samples", "Suspension p99 / max", "Suspension p99.9", "Marker hit / duty", "Reaches main",
+                "Async frames", "F1 stalls"
+            ]
+            if showsThermal { header.append("Thermal") }
+            header.append("Failure reasons")
+            lines.append(Self.row(header))
+            lines.append(Self.row(Array(repeating: "---", count: header.count)))
             for group in groups {
-                lines.append(
-                    Self.row([
-                        group.architecture, group.device, group.scenario, group.cell, Self.samples(group), Self.suspension(group),
-                        group.suspensionP999Microseconds.map { String(format: "%.0f µs", $0) } ?? "-", Self.marker(group),
-                        group.reachesMainShare.map(Self.percent) ?? "-", Self.async(group), group.stalls == 0 ? "0" : "\(group.suspendedStalls) of \(group.stalls) stalls",
-                        group.failureReasons.isEmpty ? "" : group.failureReasons.map { Self.truncate($0, to: 160) }.joined(separator: "; ")
-                    ]))
+                var cells = [
+                    group.architecture, group.device, group.scenario, group.cell, Self.samples(group), Self.suspension(group),
+                    group.suspensionP999Microseconds.map { String(format: "%.0f µs", $0) } ?? "-", Self.marker(group),
+                    group.reachesMainShare.map(Self.percent) ?? "-", Self.async(group), Self.stalls(group)
+                ]
+                if showsThermal { cells.append(Self.thermal(group)) }
+                cells.append(group.failureReasons.isEmpty ? "" : group.failureReasons.map { Self.truncate($0, to: 160) }.joined(separator: "; "))
+                lines.append(Self.row(cells))
             }
             if !warnings.isEmpty {
                 lines += ["", "Skipped:", ""]
@@ -400,6 +448,32 @@
             }
             if group.asyncSplitUnreliableRuns > 0 { text += " (split unreliable in \(group.asyncSplitUnreliableRuns) of \(group.runs) runs)" }
             return text
+        }
+
+        /// `0`, `1 of 3 stalls`, and for stalls that began above nominal `(F1: 1 serious; other: 1 fair)`.
+        static func stalls(_ group: SummaryGroup) -> String {
+            guard group.stalls > 0 else { return "0" }
+            var hot: [String] = []
+            for (label, states) in [("F1", group.suspendedStallThermalStates), ("other", group.otherStallThermalStates)] {
+                guard let states else { continue }
+                let counts = states.sorted { stallHeat($0.key) < stallHeat($1.key) }.map { "\($0.value) \($0.key)" }
+                hot.append("\(label): \(counts.joined(separator: ", "))")
+            }
+            let text = "\(group.suspendedStalls) of \(group.stalls) stalls"
+            return hot.isEmpty ? text : "\(text) (\(hot.joined(separator: "; ")))"
+        }
+
+        /// A stall state's key by heat, coolest first; a key no state has sorts last.
+        static func stallHeat(_ key: String) -> Int {
+            ThermalStateName(rawValue: key).map(heat) ?? Int.max
+        }
+
+        /// The hottest state and, when it is above nominal, the share of time in any state above nominal:
+        /// `nominal`, `serious 38%`.
+        static func thermal(_ group: SummaryGroup) -> String {
+            guard let hottest = group.hottestThermalState else { return "-" }
+            guard heat(hottest) > heat(.nominal), let share = group.thermalAboveNominalShare else { return hottest.rawValue }
+            return share > 0 && share < 0.01 ? "\(hottest.rawValue) <1%" : "\(hottest.rawValue) \(String(format: "%.0f%%", share * 100))"
         }
 
         static func marker(_ group: SummaryGroup) -> String {

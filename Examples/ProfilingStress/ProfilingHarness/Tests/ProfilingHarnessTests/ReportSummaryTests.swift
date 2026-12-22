@@ -52,6 +52,8 @@
             report.stackQuality.asyncFrames = nil
             report.watchdog.stallCount = 0
             report.watchdog.suspendedStallCount = 0
+            report.thermal = nil
+            report.watchdog.events = []
             return report
         }
 
@@ -265,6 +267,62 @@
                     "native-swiftui-sample (worker default, applied interactive): 1", "native-swiftui-sample (worker interactive): 1",
                     "native-swiftui-sample (worker realtime, applied interactive): 1", "native-swiftui-sample: 3"
                 ])
+        }
+
+        private func thermal(_ seconds: [ThermalStateName: Double]) -> ThermalReport {
+            ThermalReport(
+                changes: [ThermalChangeReport(atSeconds: 0, state: .nominal)], changesDropped: 0,
+                secondsInState: Dictionary(uniqueKeysWithValues: seconds.map { ($0.key.rawValue, $0.value) }))
+        }
+
+        private func stall(_ state: ThermalStateName?, suspended: Bool) throws -> WatchdogEventReport {
+            var event = try XCTUnwrap(HarnessReport.example.watchdog.events.first)
+            event.thermalState = state
+            event.mainThreadSuspended = suspended
+            return event
+        }
+
+        func test_thermal_isTheHottestStateAndTheShareAboveNominal_withHotStalls() throws {
+            var cool = report(scenario: "idle")
+            cool.thermal = thermal([.nominal: 10])
+            var mild = report(scenario: "cpuContention", startedAt: "2026-12-17T12:00:00.000Z")
+            mild.thermal = thermal([.nominal: 9, .fair: 1])
+            var hot = report(scenario: "cpuContention", startedAt: "2026-12-17T12:01:00.000Z")
+            hot.thermal = thermal([.nominal: 62, .fair: 18, .serious: 20])
+            hot.watchdog.stallCount = 4
+            hot.watchdog.suspendedStallCount = 1
+            hot.watchdog.events = [
+                try stall(.serious, suspended: true), try stall(.fair, suspended: false), try stall(.nominal, suspended: false),
+                try stall(nil, suspended: false)
+            ]
+            try write(cool, to: "i.json")
+            try write(mild, to: "a.json")
+            try write(hot, to: "b.json")
+            try write(report(scenario: "marker"), to: "m.json")
+
+            let summary = try ReportSummary.load(directory: root)
+            let contention = try group(summary, "cpuContention")
+            XCTAssertEqual(contention.hottestThermalState, .serious)
+            XCTAssertEqual(try XCTUnwrap(contention.thermalAboveNominalShare), 0.38, accuracy: 1e-9, "the largest over the runs")
+            XCTAssertEqual(try group(summary, "idle").hottestThermalState, .nominal)
+            XCTAssertNil(try group(summary, "marker").hottestThermalState)
+
+            let markdown = summary.markdown()
+            XCTAssertTrue(markdown.contains("| F1 stalls | Thermal | Failure reasons |"), markdown)
+            XCTAssertTrue(markdown.contains("| 1 of 4 stalls (F1: 1 serious; other: 1 fair) | serious 38% |"), markdown)
+            XCTAssertTrue(markdown.contains("| 0 | nominal |"), markdown)
+            XCTAssertTrue(markdown.contains("| 0 | - |"), "a report without thermal: \(markdown)")
+
+            let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(summary.json().utf8)) as? [String: Any])
+            let groups = try XCTUnwrap(object["groups"] as? [[String: Any]])
+            XCTAssertEqual(groups.first { $0["scenario"] as? String == "cpuContention" }?["hottestThermalState"] as? String, "serious")
+            XCTAssertNil(groups.first { $0["scenario"] as? String == "marker" }?["hottestThermalState"])
+        }
+
+        func test_thermal_isLeftOutWhenNoReportHasIt() throws {
+            try write(report(scenario: "idle"), to: "i.json")
+            let markdown = try ReportSummary.load(directory: root).markdown()
+            XCTAssertFalse(markdown.contains("Thermal"), markdown)
         }
 
         func test_json_carriesTheGroups() throws {

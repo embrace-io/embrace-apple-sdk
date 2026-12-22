@@ -188,6 +188,11 @@ sub-window, how long the runner's once-a-second retrieves took, the watchdog's p
 don't, walk end reasons, and for a scenario that collects its stacks the async-frame split below), footprint, scenario
 checks, and a pass/fail for each README criterion.
 
+`thermal` is the thermal state over the run: `changes` (the state at the start, at 0, then each change, at most 256;
+`changesDropped` counts the rest), `secondsInState`, and, for a scenario whose one session the runner owns,
+`suspensionsByState`: the suspension histogram split by the state the suspensions happened in. Each watchdog event
+carries the `thermalState` at its start. Changes are seen by notification or by the once-a-second tick.
+
 How the harness judges them, where it differs from a plain reading of the plan:
 
 - **Errors fail the run.** Anything that kept the harness or a scenario from doing its job (an engine
@@ -434,7 +439,10 @@ column per scenario, each cell `pass`, `FAIL` (or another result), or `2/3 pass`
 table follows with the sample count, the suspension p99 and max, the suspension p99.9, the marker hit rate against
 its duty cycle, the share of walks reaching `main`, the async frames per sample (and, for scenarios that collect their
 stacks, the share of samples in async code and how many of those and of the rest reach `main`, with `split unreliable
-in n of m runs` where the symbols disagree with the engine's count), F1 stalls and the failure reasons. `--json` prints the same as JSON.
+in n of m runs` where the symbols disagree with the engine's count), F1 stalls, the thermal state and the failure reasons. `--json` prints the same as JSON.
+The thermal column is the hottest state any run of the cell reached and the largest share of a run's time above
+nominal (`nominal`, `serious 38%`), and the F1 stalls column counts by state the stalls that began above nominal. The
+column is left out when no report has `thermal`.
 A run that asked for a worker policy other than the engine's default (`--worker-policy interactive`), or didn't get
 the one it asked for, carries it in its architecture (`native-swiftui-sample (worker interactive)`,
 `... (worker realtime, applied interactive)`, or `(worker default, applied interactive)` when the engine's default
