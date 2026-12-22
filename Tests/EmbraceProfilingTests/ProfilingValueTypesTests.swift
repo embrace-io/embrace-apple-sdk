@@ -77,7 +77,7 @@
             XCTAssertEqual(try ProfilingConfiguration(workerPolicy: .realtime).workerPolicy, .realtime)
             XCTAssertNotEqual(interactive, ProfilingConfiguration.default)
             XCTAssertNotEqual(try ProfilingConfiguration(workerPolicy: .realtime), ProfilingConfiguration.default,
-                              "an explicit realtime is not the same request as the engine's default")
+                              "an explicit realtime is a different value from the default, though the engine runs both as one session")
         }
 
         /// Leaving `minSamplingIntervalMs` out derives it from the interval, so changing only the

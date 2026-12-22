@@ -55,6 +55,16 @@ void emb_sampler_set_worker_starting_hook_for_testing(void (*hook)(void));
 /// emb_sampler_reset_for_testing clears it. Read once as each worker starts.
 void emb_sampler_set_worker_realtime_refusal_for_testing(kern_return_t kr);
 
+/// TEST-ONLY: makes a realtime worker's scheduling checks (after each sample, and at exit) report `reading` (1
+/// still realtime, 2 demoted to timeshare) instead of asking the kernel, to drive the demotion path. 0 (the
+/// default) asks the kernel again. emb_sampler_reset_for_testing clears it.
+void emb_sampler_set_worker_realtime_reading_for_testing(int32_t reading);
+
+/// TEST-ONLY: the 32-bit mach_absolute_time ticks the worker would ask for, for `ns` at the timebase
+/// `numer`:`denom`; 0 when they don't fit (the worker then asks for period 0, aperiodic), and 0 for a zero
+/// `numer`.
+uint32_t emb_sampler_ns_to_ticks32_for_testing(uint64_t ns, uint32_t numer, uint32_t denom);
+
 /// TEST-ONLY: the realtime policy's period, computation and constraint (ns) the current or most recent
 /// session's worker asked for; zeros unless it asked for realtime. A period of 0 is aperiodic (an interval
 /// too long for 32-bit ticks). Any pointer may be NULL.

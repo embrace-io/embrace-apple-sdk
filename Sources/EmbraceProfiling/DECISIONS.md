@@ -631,8 +631,10 @@ period, a 0.5 ms computation and a 1 ms constraint, preemptible; or `QOS_CLASS_U
 (`EMB_SAMPLER_WORKER_POLICY_DEFAULT`, Swift `nil`) is realtime. The SDK is meant to set it from remote config.
 The worker sets `USER_INTERACTIVE` first and then asks for realtime, so when the kernel refuses realtime it
 runs at `USER_INTERACTIVE`, not at its creator's QoS, and logs it. `emb_sampler_stats_t` and
-`ProfilingEngine.Statistics` report the requested and applied policy, the kernel's answer, and demotions, with
-the counters' lifecycle (SA-16), so one read gives the server both. SA-1's `USER_INITIATED` is gone, and so is
+`ProfilingEngine.Statistics` report the requested and applied policy (`UNCHANGED` / `.unchanged` if the worker
+could set neither), the kernel's answer, and demotions, with the counters' lifecycle (SA-16), so one read gives
+the server both. Configs compare with `DEFAULT` taken as `REALTIME`, so a remote config that starts naming
+realtime explicitly doesn't turn an idempotent start into `CONFIG_MISMATCH`; the stats keep the raw request. SA-1's `USER_INITIATED` is gone, and so is
 the test-only switch an earlier commit on this branch had for `USER_INITIATED`, `USER_INTERACTIVE` and realtime.
 
 **Why.** The worker holds the main thread suspended while it walks, so when it is preempted inside that
@@ -656,9 +658,22 @@ the worker can lose a quantum while the main thread is suspended; nothing at a Q
 thread. The cost is small: realtime reserves 0.5 ms of CPU per period and a sample uses about 30 µs, about
 0.3% of a core at 10 ms, plus one `THREAD_BASIC_INFO` call per sample for the demotion check. The risk is that
 realtime is unusual for an SDK: Apple's guidance aims time-constraint policies at audio and video, it puts the
-worker beside an app's own realtime audio threads, and the kernel demotes a realtime thread that overruns its
-budget. That is why the choice is the caller's rather than a hidden default: remote config can switch the field
-to `USER_INTERACTIVE` as a kill switch, and the statistics show which policy ran and whether it was demoted.
+worker beside an app's own realtime audio threads, whose I/O deadlines are typically looser than its 1 ms
+constraint, and its energy cost on an idle app is unmeasured (section 8). That is why the choice is the
+caller's rather than a hidden default: remote config can switch the field to `USER_INTERACTIVE` as a kill
+switch, and the statistics show which policy ran and whether it was refused or demoted.
+
+**Demotion.** The kernel does not demote a time-constraint thread for overrunning its computation; that costs
+it the period's deadline. Its CPU failsafe demotes a realtime thread after about a second of continuous CPU
+(1.0 s on macOS, restored about 1.5 s later), which a worker that blocks every tick does not reach. The demotion
+the field will show is the throttle on a backgrounded (darwinbg) process: on macOS a backgrounded process's
+realtime thread ran timeshare at priority 4, and was realtime again once the state ended. So a demotion most
+likely means a sample taken, or a session stopped, while the app was in the background. The server should get
+the app's state with it, and should not flip the kill switch on demotion alone. A demoted worker has no QoS
+floor: a successful `thread_policy_set` removes the thread's QoS, and on macOS `pthread_set_qos_class_self_np`
+then fails with `EPERM` for good, while realtime, while demoted, and even after a switch back to
+`THREAD_STANDARD_POLICY`, so there is nothing to re-assert. While backgrounded that costs nothing (the throttle
+caps every thread of the app); after the failsafe the worker ran at priority 0 on macOS until it was restored.
 
 **How.** The worker applies its session's policy once, after naming itself and before its first sample,
 outside any suspend window. The policy is part of the config's identity (`sampler_configs_equal`), so a running
@@ -668,10 +683,14 @@ period is fixed per session; an interval too long for 32-bit ticks (about 179 s 
 period 0, aperiodic. A paused worker still wakes once per period and sleeps again after a few µs. Demotion is
 read from `THREAD_BASIC_INFO`'s policy (`POLICY_TIMESHARE`), since `thread_policy_get` reads a demoted thread's
 saved parameters back unchanged: after each unpaused sample, counted, and once as the worker exits normally.
-`emb_sampler_set_worker_realtime_refusal_for_testing` makes the worker report a refusal, to test the fallback.
+Test seams make the worker report a refusal (`emb_sampler_set_worker_realtime_refusal_for_testing`) or a
+demotion (`emb_sampler_set_worker_realtime_reading_for_testing`), and expose the tick conversion
+(`emb_sampler_ns_to_ticks32_for_testing`).
 
 **Status.** In effect; supersedes SA-1's `USER_INITIATED` and the `USER_INTERACTIVE` default of commit "Run the
-sampler worker at USER_INTERACTIVE". Source: that commit and "Run the sampler's worker at realtime by default".
+sampler worker at USER_INTERACTIVE". Source: that commit, "Run the sampler's worker at realtime by default" and
+"Report realtime demotion as backgrounding and harden its tests" (the macOS measurements above were taken for
+it).
 
 ## 4. Swift engine
 
@@ -1327,8 +1346,9 @@ recursion and entered the spin loop.
 ### TS-3. Test-only C hooks and a hermetic Swift extension
 
 **Decision.** `EmbraceProfilingTestSupport` declares `emb_sampler_reset_for_testing`,
-`emb_sampler_inject_fault_for_testing`, `emb_sampler_set_main_thread_for_testing`, the realtime-refusal
-injection and the realtime-parameters reader (SA-17), and, since the
+`emb_sampler_inject_fault_for_testing`, `emb_sampler_set_main_thread_for_testing`, the worker-scheduling
+seams (realtime refusal and demotion readings, the tick conversion and the realtime-parameters reader, SA-17),
+and, since the
 ring buffer became opaque (RB-10), accessors into it (`emb_ring_buffer_*_for_testing`) and
 `emb_profile_store_reset`, which the engine never calls.
 `ProfilingEngine+Testing.swift` exposes buffer and reset helpers. The injected fault reason is copied
@@ -1413,9 +1433,16 @@ Agreed but not done:
   [#538 r3158740021](https://github.com/embrace-io/embrace-apple-sdk/pull/538#discussion_r3158740021),
   [#538 r3162012424](https://github.com/embrace-io/embrace-apple-sdk/pull/538#discussion_r3162012424).
 - **Watch realtime in the field.** SA-17 made realtime the default on stress-harness evidence from one
-  phone. Send the worker-policy fields with the statistics; if they show demotions or refusals, or the
-  suspension statistics show stalls (for example in apps with their own realtime audio threads), switch
-  `workerPolicy` to `.interactive` through remote config.
+  phone. Send the worker-policy fields and the app's state with the statistics. If they show refusals, or
+  foreground suspension stalls (for example in apps with their own realtime audio threads), switch
+  `workerPolicy` to `.interactive` through remote config; a demotion while backgrounded is expected and is not
+  a reason to.
+- **Measure realtime's energy cost.** Compare idle and paused energy at realtime and at `USER_INTERACTIVE`
+  (SA-17). A realtime thread gets tight timer latency and runs on a performance core, so an idle or paused
+  app may wake the P cluster at the sampling rate, where a QoS thread's wake-ups can be coalesced.
+- **Run realtime in an app with a realtime audio thread** (SA-17). The worker's 1 ms constraint is tighter than
+  typical audio I/O deadlines, so the scheduler may favour it over the app's audio thread when both are
+  runnable. Check audio glitches and the suspension statistics with both running.
 - **Measure the statistics' cost.** The sampler's counters (SA-16) add two clock reads and about a
   dozen relaxed stores per sample, and a realtime worker one `THREAD_BASIC_INFO` call (SA-17). Run the existing benchmarks before and after to confirm that is lost
   in the noise against the walk.

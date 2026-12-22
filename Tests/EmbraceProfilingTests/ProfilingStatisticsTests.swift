@@ -82,9 +82,14 @@
             runSession(samples: 2)
             let first = engine.statistics
             XCTAssertNil(first.workerPolicyRequested, "the default configuration leaves it to the engine")
+            #if os(macOS) || targetEnvironment(simulator)
+                XCTAssertEqual(first.workerRealtimeKernReturn, KERN_SUCCESS, "the Mac's kernel grants realtime")
+            #endif
             if first.workerRealtimeKernReturn == KERN_SUCCESS {
                 XCTAssertEqual(first.workerPolicyApplied, .realtime)
-                XCTAssertNotNil(first.workerRealtimeAtExit)
+                XCTAssertEqual(first.workerRealtimeAtExit, true)
+                XCTAssertEqual(first.workerRealtimeDemotedSamples, 0)
+                XCTAssertFalse(first.workerWasDemoted)
             } else {
                 XCTAssertEqual(first.workerPolicyApplied, .interactive, "the fallback")
             }
@@ -99,6 +104,23 @@
             XCTAssertFalse(second.workerWasDemoted)
         }
 
+        /// Asking for realtime explicitly while a default session runs finds that session: the engine compares
+        /// the policy as it runs, though the two configurations are not equal values.
+        func test_start_explicitRealtimeOverADefaultSession_isAlreadyActive() throws {
+            XCTAssertEqual(engine.start(), .started)
+            XCTAssertTrue(waitUntil { sampleCount() >= 1 })
+            let explicit = try ProfilingConfiguration(workerPolicy: .realtime)
+            guard case .alreadyActive = engine.start(configuration: explicit) else {
+                return XCTFail("an explicit realtime over the default is the same session")
+            }
+            guard case .configMismatch = engine.start(configuration: try ProfilingConfiguration(workerPolicy: .interactive)) else {
+                return XCTFail("interactive over realtime is a different session")
+            }
+            engine.stop()
+            XCTAssertTrue(engine.waitUntilInactive(timeout: 5))
+            XCTAssertNil(engine.statistics.workerPolicyRequested, "the running session's request, as given")
+        }
+
         // MARK: - Mapping
 
         func test_workerPolicy_mapsBothWays() {
@@ -107,7 +129,14 @@
                 XCTAssertEqual(ProfilingConfiguration.WorkerPolicy(ProfilingConfiguration.WorkerPolicy.samplerValue(policy)), policy)
             }
             XCTAssertNil(ProfilingConfiguration.WorkerPolicy(EMB_SAMPLER_WORKER_POLICY_DEFAULT))
-            XCTAssertNil(ProfilingConfiguration.WorkerPolicy(emb_sampler_worker_policy_t(rawValue: 3)))
+            XCTAssertNil(ProfilingConfiguration.WorkerPolicy(EMB_SAMPLER_WORKER_POLICY_UNCHANGED), "never a request")
+            XCTAssertNil(ProfilingConfiguration.WorkerPolicy(emb_sampler_worker_policy_t(rawValue: 4)))
+
+            XCTAssertEqual(ProfilingEngine.AppliedWorkerPolicy(EMB_SAMPLER_WORKER_POLICY_REALTIME), .realtime)
+            XCTAssertEqual(ProfilingEngine.AppliedWorkerPolicy(EMB_SAMPLER_WORKER_POLICY_INTERACTIVE), .interactive)
+            XCTAssertEqual(ProfilingEngine.AppliedWorkerPolicy(EMB_SAMPLER_WORKER_POLICY_UNCHANGED), .unchanged, "could set neither")
+            XCTAssertNil(ProfilingEngine.AppliedWorkerPolicy(EMB_SAMPLER_WORKER_POLICY_DEFAULT), "nothing applied yet")
+            XCTAssertNil(ProfilingEngine.AppliedWorkerPolicy(emb_sampler_worker_policy_t(rawValue: 4)))
         }
 
         func test_walkEndReason_mapsEveryCValue() {

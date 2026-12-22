@@ -112,9 +112,13 @@ No thread at a QoS class can preempt it, and on a loaded iPhone it kept every su
 user-interactive threads can preempt it; under heavy load that cost suspensions of up to 19 ms. Realtime is
 unusual for an SDK, so the choice is the caller's: set it from remote config, and pick `.interactive` to turn
 realtime off in the field. If the kernel refuses realtime, the worker runs at `.interactive` and `statistics`
-says so. The policy is applied when a session starts; a running session keeps its own, and a `start` with a
-different policy while one runs returns `.configMismatch`. `nil` and an explicit `.realtime` run the same way
-but are different configurations ([DECISIONS.md](DECISIONS.md) SA-17).
+says so. While the app is in the background the kernel demotes a realtime worker to timeshare, as it throttles
+every thread of a backgrounded app, and restores realtime when the app returns; a demoted worker has no QoS
+floor, since a thread that takes a realtime policy can't take a QoS class again. The policy is applied when a
+session starts; a running session keeps its own, and a `start` with a different policy while one runs returns
+`.configMismatch`. `nil` and an explicit `.realtime` are different `ProfilingConfiguration` values, but the
+engine runs them as the same session: one started with either finds a running session of the other
+`.alreadyActive` ([DECISIONS.md](DECISIONS.md) SA-17).
 
 **Sizing the buffer.** Each record is a 16-byte header plus 8 bytes per frame, and the ring overwrites its
 oldest records when full. At the default 100 ms cadence and 1 MiB, a typical 40-frame stack (336 bytes)
@@ -380,15 +384,17 @@ print("""
 | `samplesExternallySuspended` | Samples with the `externallySuspended` flag: a GC, another profiler, a hang detector or a debugger already held the thread. |
 | `asyncFramesWalked` | Frames the walker followed through Swift async code. |
 | `workerPolicyRequested` | The session's `configuration.workerPolicy`: `nil` when it left the choice to the engine. |
-| `workerPolicyApplied` | What the worker runs: `.realtime`, or `.interactive` when asked for or when the kernel refused realtime. `nil` until the worker has applied one. |
+| `workerPolicyApplied` | What the worker runs (`AppliedWorkerPolicy`): `.realtime`; `.interactive` when asked for or when the kernel refused realtime; `.unchanged` when it could set neither (not expected). `nil` until the worker has applied one. |
 | `workerRealtimeKernReturn` | The kernel's `kern_return_t` for a realtime request: 0 unless it refused it (and 0 for `.interactive`). |
-| `workerRealtimeDemotedSamples` | Samples after which a realtime worker found the kernel had demoted it to timeshare scheduling (for using more CPU than realtime allows, or by its own policy). Checked once per sample, after the main thread is resumed. |
-| `workerRealtimeAtExit` | For a realtime worker that exited normally, whether it was still realtime then; `nil` when not known (no realtime, still running, or a fault). |
+| `workerRealtimeDemotedSamples` | Samples after which a realtime worker found the kernel had demoted it to timeshare scheduling. The kernel does that to a backgrounded app, so this most likely counts samples taken in the background: overrunning the computation budget costs a deadline, not the policy, and the kernel's CPU failsafe needs about a second of continuous CPU. Checked once per sample, after the main thread is resumed. |
+| `workerRealtimeAtExit` | For a realtime worker that exited normally, whether it was still realtime then; `false` most likely means the session stopped while the app was backgrounded. `nil` when not known (no realtime, still running, or a fault). |
 | `workerWasDemoted` | `workerRealtimeDemotedSamples > 0` or `workerRealtimeAtExit == false`. |
 
 The counters and the worker policy fields reset when a session starts and keep their values after it stops
 or faults, until the next start launches a worker. They are meant to go to the server together: one read
-gives the counters and the threading mode they were measured under. While a session runs, fields are read one at a time and may be a sample apart; read after the
+gives the counters and the threading mode they were measured under. Send the app's state (foreground or
+background) with them, and don't turn realtime off on a demotion alone: a demotion with the app in the
+background is expected. Suspension stalls with the app in the foreground, or refusals, are the signal. While a session runs, fields are read one at a time and may be a sample apart; read after the
 engine is inactive for exact values. On watchOS every counter is zero.
 
 ## 7. File-backed mode and recovery

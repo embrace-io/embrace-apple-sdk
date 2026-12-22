@@ -91,11 +91,13 @@ bool emb_profile_store_reset(emb_profile_store_t *store);
 // MARK: - Worker scheduling (TEST-ONLY)
 
 // The caller chooses the worker's policy in emb_sampler_config_t.worker_policy, and emb_sampler_stats_t reports
-// what it applied (DECISIONS.md SA-17). These let a test drive the realtime-refused fallback and read the
-// time-constraint parameters the worker asked for. Declared for the engine's tests in
+// what it applied (DECISIONS.md SA-17). These let a test drive the realtime-refused fallback and the demotion
+// path, check the tick conversion, and read the time-constraint parameters the worker asked for. Declared for the engine's tests in
 // Tests/EmbraceProfilingTestSupport/include/emb_sampler_testing.h; a harness outside the module declares them
 // the same way.
 void emb_sampler_set_worker_realtime_refusal_for_testing(kern_return_t kr);
+void emb_sampler_set_worker_realtime_reading_for_testing(int32_t reading);
+uint32_t emb_sampler_ns_to_ticks32_for_testing(uint64_t ns, uint32_t numer, uint32_t denom);
 void emb_sampler_get_worker_realtime_parameters_for_testing(uint64_t *period_ns, uint64_t *computation_ns,
                                                             uint64_t *constraint_ns);
 

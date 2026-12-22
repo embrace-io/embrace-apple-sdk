@@ -15,7 +15,8 @@ public struct ProfilingConfiguration: Hashable, Sendable {
         /// A realtime time-constraint policy: the sampling interval as its period, 0.5 ms of CPU per period, to be
         /// done within 1 ms of each wake-up. Nothing at a QoS class preempts it. If the kernel refuses it, the
         /// worker runs at ``interactive`` instead, and ``ProfilingEngine/Statistics/workerPolicyApplied`` says so.
-        /// The engine's default.
+        /// While the kernel has it demoted (most likely while the app is backgrounded) it runs timeshare with no
+        /// QoS floor, like the app's other throttled threads. The engine's default.
         case realtime
         /// `QOS_CLASS_USER_INTERACTIVE`, the main thread's own class: the app's other user-interactive threads can
         /// preempt it. The kill switch for ``realtime``.
@@ -88,6 +89,8 @@ public struct ProfilingConfiguration: Hashable, Sendable {
     /// How the worker thread is scheduled, or nil for the engine's default, ``WorkerPolicy/realtime``. Meant to be
     /// set from remote config, so realtime can be turned off in the field. Applied when a session starts; a
     /// running session keeps its own, and starting with a different policy while one runs is a config mismatch.
+    /// The engine treats nil and ``WorkerPolicy/realtime`` as the same running session (a start reports
+    /// `.alreadyActive`), though the two values are not equal here and the statistics report which was asked for.
     public let workerPolicy: WorkerPolicy?
 
     /// Minimum frame count before the C sampler would invoke a fallback stack walker: 3, or

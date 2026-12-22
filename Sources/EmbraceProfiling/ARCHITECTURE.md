@@ -242,9 +242,11 @@ interval as its period, a 0.5 ms computation and a 1 ms constraint, over `QOS_CL
 preempted inside that window stalls the main thread with it: on a loaded iPhone, `USER_INTERACTIVE` let
 suspensions reach 19 ms, where realtime stayed under 60 µs. Realtime is unusual for an SDK, so the caller
 chooses, from remote config, and `INTERACTIVE` is the kill switch. When the kernel refuses realtime the
-worker stays at `USER_INTERACTIVE` and logs it. It records the policy it applied, the kernel's answer, and
-whether the kernel demoted it to timeshare (a `THREAD_BASIC_INFO` check after each sample and at exit), in
-the stats below ([DECISIONS.md](DECISIONS.md) SA-17).
+worker stays at `USER_INTERACTIVE` (a failed `thread_policy_set` puts the QoS back) and logs it; a granted one
+removes the QoS for good, so while the kernel has the worker demoted (most likely the app is backgrounded) it
+runs timeshare with no QoS floor. It records the policy it applied (`UNCHANGED` if it could set none), the
+kernel's answer, and demotions to timeshare (a `THREAD_BASIC_INFO` check after each sample and at exit), in the
+stats below. Configs compare with `DEFAULT` taken as `REALTIME` ([DECISIONS.md](DECISIONS.md) SA-17).
 
 Per tick, while the state is `RUNNING`:
 
@@ -754,7 +756,8 @@ A short list. [DECISIONS.md](DECISIONS.md) has the reasoning, the alternatives a
   file-backed start, finalize, list, recover and delete.
 - `EmbraceProfilingTestSupport` declares test-only C functions defined in the sampler module:
   `emb_sampler_reset_for_testing`, `emb_sampler_inject_fault_for_testing`,
-  `emb_sampler_set_main_thread_for_testing`, `emb_sampler_set_worker_realtime_refusal_for_testing` and
+  `emb_sampler_set_main_thread_for_testing`, `emb_sampler_set_worker_realtime_refusal_for_testing`,
+  `emb_sampler_set_worker_realtime_reading_for_testing`, `emb_sampler_ns_to_ticks32_for_testing` and
   `emb_sampler_get_worker_realtime_parameters_for_testing` (in `emb_sampler.c`), accessors into the opaque ring buffer
   (`emb_ring_buffer_data_for_testing`, `emb_ring_buffer_next_seq_for_testing`,
   `emb_ring_buffer_set_write_pos_for_testing`, in `emb_ring_buffer.c`) and `emb_profile_store_reset`
