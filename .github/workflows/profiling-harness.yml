@@ -1,0 +1,179 @@
+name: Profiling Harness
+
+# Runs every built-in profiling harness scenario in the sample app (Examples/ProfilingStress) on an iOS
+# simulator, summarizes the reports and uploads them. Nightly, on demand, and on a pull request with the
+# `ci:stress` label. The verdict comes from `run.sh summarize` with the known findings left out (see the
+# "Run every built-in scenario" step).
+
+on:
+  schedule:
+    - cron: "30 6 * * *"
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: Seconds per scenario
+        required: false
+        default: "10"
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+
+permissions:
+  contents: read
+
+# A pull request's new push cancels its run in progress. Adding a label other than `ci:stress` starts a run whose
+# job is skipped; it gets a group of its own, so it doesn't cancel the run in progress either.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ (github.event.action == 'labeled' && github.event.label.name != 'ci:stress') && format('-{0}', github.run_id) || '' }}
+  cancel-in-progress: true
+
+jobs:
+  run-scenarios:
+    name: Run the sample app's scenarios on a simulator
+    # A pull request runs this only with the `ci:stress` label; only users with write or triage access can add it.
+    # Of the `labeled` events, only adding `ci:stress` itself starts it.
+    if: >-
+      github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'ci:stress')
+      && (github.event.action != 'labeled' || github.event.label.name == 'ci:stress'))
+    timeout-minutes: 45
+    runs-on: macos-26
+    env:
+      XCODE_VERSION: "26.6"
+      DEVICE: iPhone 17
+      DURATION: ${{ inputs.duration || '10' }}
+      SAMPLE_APP_DIR: ./Examples/ProfilingStress/SampleApp
+      # Scenarios whose failing report is a known finding, not a nightly failure. Space-separated; none today.
+      # cpuContention was one until the profiler's worker moved to realtime by default (the engine's
+      # DECISIONS.md SA-17), under which it passes.
+      KNOWN_FINDINGS: ""
+      # tuist.zip from https://github.com/tuist/tuist/releases, checked against its SHASUMS256.txt.
+      TUIST_VERSION: "4.220.0"
+      TUIST_SHA256: 3a045932a93aaf4e328e0bc0a5f6a3b475d76bb5736f8e7f86a5983bef83bfa0
+    steps:
+      - name: Select Xcode
+        # See https://github.com/actions/runner-images/blob/main/images/macos/macos-26-Readme.md
+        run: |
+          sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app"
+          xcodebuild -version
+
+      - name: Ensure the Platform is Downloaded
+        run: |
+          xcodebuild -runFirstLaunch
+          for i in 1 2 3; do
+            xcodebuild -downloadPlatform iOS && break
+            if [ "$i" -eq 3 ]; then
+              echo "::error title=downloadPlatform failed::all 3 attempts failed for iOS"
+              exit 1
+            fi
+            echo "::warning title=downloadPlatform retry::attempt $i failed for iOS; retrying in 15s"
+            sleep 15
+          done
+          xcodebuild -runFirstLaunch
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 2
+        with:
+          persist-credentials: false
+
+      - name: Install Tuist
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/tuist.zip" "https://github.com/tuist/tuist/releases/download/${TUIST_VERSION}/tuist.zip"
+          echo "${TUIST_SHA256}  $RUNNER_TEMP/tuist.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/tuist.zip" -d "$RUNNER_TEMP/tuist"
+          echo "$RUNNER_TEMP/tuist" >> "$GITHUB_PATH"
+
+      - name: Generate the sample app
+        working-directory: ${{ env.SAMPLE_APP_DIR }}
+        run: |
+          tuist install
+          tuist generate --no-open
+
+      # Into ./DerivedData, where run.sh looks for SampleApp.app.
+      - name: Build the sample app
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -workspace "$SAMPLE_APP_DIR/SampleApp.xcworkspace" -scheme SampleApp \
+            -destination 'generic/platform=iOS Simulator' -derivedDataPath DerivedData \
+            -skipPackagePluginValidation -skipMacroValidation \
+            CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO PROF_ENGINE_COMMIT="$GITHUB_SHA" 2>&1 \
+            | xcbeautify --renderer github-actions
+
+      - name: Boot a simulator
+        id: simulator
+        run: |
+          udid=$(xcrun simctl list devices available | grep -F "    $DEVICE (" | grep -Eo '[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}' | head -n 1 || true)
+          if [[ -z "$udid" ]]; then
+            echo "::error title=No simulator::no available '$DEVICE'"
+            xcrun simctl list devices available
+            exit 1
+          fi
+          xcrun simctl boot "$udid"
+          xcrun simctl bootstatus "$udid" -b
+          echo "udid=$udid" >> "$GITHUB_OUTPUT"
+
+      # The job's verdict comes from `run.sh summarize --known-finding <scenario>`, not from run.sh's exit status.
+      # A known finding's runs still report fail and show their numbers in the summary, but summarize leaves them
+      # out of its exit status; run.sh knows nothing of known findings and exits 1 for them. So the job fails when:
+      #   - run.sh exits 2: a usage or setup error (no simulator, an install that failed), so the runs didn't all
+      #     happen;
+      #   - summarize exits non-zero: a run failed other than as a known finding, or summarize itself failed (a
+      #     build error, no reports);
+      #   - run.sh and summarize disagree other than over known findings: the runs run.sh didn't pass must be just
+      #     the known-finding runs summarize counted, and summarize must count one run per run.json.
+      - name: Run every built-in scenario
+        id: run
+        env:
+          UDID: ${{ steps.simulator.outputs.udid }}
+        run: |
+          if ! [[ "$DURATION" =~ ^[0-9]+$ ]]; then
+            echo "::error title=Bad duration::'$DURATION' is not a whole number of seconds"
+            exit 1
+          fi
+          status=0
+          ./Examples/ProfilingStress/run.sh SampleApp all --sim "$UDID" --duration "$DURATION" --interval-ms 10 \
+            --out "$RUNNER_TEMP/profiling-reports" || status=$?
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          # 1 means a run didn't pass, which the summary judges; anything else is a setup failure.
+          if [[ $status -ne 0 && $status -ne 1 ]]; then
+            echo "::error title=Profiling harness::run.sh exited with status $status, a usage or setup error; see its output above"
+            exit 1
+          fi
+
+      - name: Summarize the reports
+        if: always() && steps.run.outputs.status != ''
+        env:
+          RUN_STATUS: ${{ steps.run.outputs.status }}
+        run: |
+          reports="$RUNNER_TEMP/profiling-reports"
+          known=()
+          for scenario in $KNOWN_FINDINGS; do known+=(--known-finding "$scenario"); done
+          status=0
+          # ${known[@]+...}: an empty list expands to nothing, even where bash treats an empty array as unset.
+          ./Examples/ProfilingStress/run.sh summarize "$reports" ${known[@]+"${known[@]}"} > "$RUNNER_TEMP/summary.md" || status=$?
+          cat "$RUNNER_TEMP/summary.md"
+          cat "$RUNNER_TEMP/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          cp "$RUNNER_TEMP/summary.md" "$reports/summary.md" || true
+          if [[ $status -ne 0 ]]; then
+            echo "::error title=Profiling harness::summarize exited with status $status: a run failed other than as a known finding (${KNOWN_FINDINGS:-none}), or summarize failed; see the summary and the uploaded reports"
+            exit 1
+          fi
+
+          ./Examples/ProfilingStress/run.sh summarize "$reports" --json ${known[@]+"${known[@]}"} > "$RUNNER_TEMP/summary.json"
+          records=$(find "$reports" -name run.json | wc -l | tr -d ' ')
+          passed=$(find "$reports" -name run.json -exec cat {} + | grep -c '"result": "pass"' || true)
+          runs=$(jq .runs "$RUNNER_TEMP/summary.json")
+          known_runs=$(jq .knownFindingRuns "$RUNNER_TEMP/summary.json")
+          echo "run.sh: exit $RUN_STATUS, $passed of $records run(s) passed; summarize: $runs run(s), $known_runs known finding(s)"
+          if [[ $runs != "$records" || $((records - passed)) != "$known_runs" ]]; then
+            echo "::error title=Profiling harness::run.sh and summarize disagree: run.sh passed $passed of $records run(s); summarize counted $runs run(s), $known_runs of them known findings"
+            exit 1
+          fi
+
+      - name: Upload the reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: profiling-harness-reports
+          path: ${{ runner.temp }}/profiling-reports
+          if-no-files-found: warn
+          retention-days: 14

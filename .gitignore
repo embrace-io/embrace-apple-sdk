@@ -62,6 +62,10 @@ binaries/
 ## Examples
 Examples/AppSizeTester/*.xcodeproj
 Examples/AppSizeTester/*.xcworkspace
+Examples/ProfilingStress/SampleApp/*.xcodeproj
+Examples/ProfilingStress/SampleApp/*.xcworkspace
+# run.sh's default output: run reports and build-xcframework's archives
+Examples/ProfilingStress/out/
 
 # Exception: Don't ignore Benchmarks project files
 !Examples/Benchmarks/*.xcworkspace
