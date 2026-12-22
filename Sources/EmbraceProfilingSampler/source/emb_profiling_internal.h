@@ -15,6 +15,7 @@
 #define emb_profiling_internal_h
 
 #include <TargetConditionals.h>
+#include <mach/kern_return.h>
 
 #if !TARGET_OS_WATCH
 
@@ -87,21 +88,14 @@ uint64_t emb_ring_buffer_next_seq_for_testing(const emb_ring_buffer_t *buf);
 void emb_ring_buffer_set_write_pos_for_testing(emb_ring_buffer_t *buf, uint64_t write_pos);
 bool emb_profile_store_reset(emb_profile_store_t *store);
 
-// MARK: - Worker scheduling (TEST-ONLY switch)
+// MARK: - Worker scheduling (TEST-ONLY)
 
-// How the sampler's worker thread is scheduled. Production always runs the default, USER_INTERACTIVE
-// (DECISIONS.md SA-17). A test may choose another policy before a start with
-// emb_sampler_set_worker_policy_for_testing, to compare them. Declared for the engine's tests in
-// Tests/EmbraceProfilingTestSupport/include/emb_sampler_testing.h; a harness outside the module declares
-// them the same way, with these values.
-#define EMB_SAMPLER_WORKER_POLICY_NONE (-1)      // No test override (the default runs); nothing applied yet.
-#define EMB_SAMPLER_WORKER_POLICY_INITIATED 0    // QOS_CLASS_USER_INITIATED, one tier below the main thread.
-#define EMB_SAMPLER_WORKER_POLICY_INTERACTIVE 1  // QOS_CLASS_USER_INTERACTIVE: the default, and the fallback.
-#define EMB_SAMPLER_WORKER_POLICY_REALTIME 2     // THREAD_TIME_CONSTRAINT_POLICY on the worker's Mach thread.
-
-bool emb_sampler_set_worker_policy_for_testing(int32_t policy);
-void emb_sampler_get_worker_policy_for_testing(int32_t *requested, int32_t *applied, int32_t *realtime_kr,
-                                               int32_t *realtime_at_exit);
+// The caller chooses the worker's policy in emb_sampler_config_t.worker_policy, and emb_sampler_stats_t reports
+// what it applied (DECISIONS.md SA-17). These let a test drive the realtime-refused fallback and read the
+// time-constraint parameters the worker asked for. Declared for the engine's tests in
+// Tests/EmbraceProfilingTestSupport/include/emb_sampler_testing.h; a harness outside the module declares them
+// the same way.
+void emb_sampler_set_worker_realtime_refusal_for_testing(kern_return_t kr);
 void emb_sampler_get_worker_realtime_parameters_for_testing(uint64_t *period_ns, uint64_t *computation_ns,
                                                             uint64_t *constraint_ns);
 

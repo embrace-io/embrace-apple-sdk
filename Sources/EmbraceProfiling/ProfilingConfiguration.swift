@@ -8,7 +8,21 @@
 /// throws ``ValidationError`` for the first one a value breaks. ``default`` suits most uses. Pass a
 /// custom configuration to ``ProfilingEngine/start(configuration:storage:paused:)`` to override it.
 public struct ProfilingConfiguration: Hashable, Sendable {
-    /// Why ``ProfilingConfiguration/init(samplingIntervalMs:minSamplingIntervalMs:maxFramesPerSample:bufferCapacityBytes:)``
+    /// How the sampler's worker thread is scheduled while it samples (`DECISIONS.md` SA-17). The worker holds the
+    /// main thread suspended while it walks its stack, so a worker preempted inside that window stalls the main
+    /// thread with it; the policy decides what can preempt it.
+    public enum WorkerPolicy: Hashable, Sendable, CaseIterable {
+        /// A realtime time-constraint policy: the sampling interval as its period, 0.5 ms of CPU per period, to be
+        /// done within 1 ms of each wake-up. Nothing at a QoS class preempts it. If the kernel refuses it, the
+        /// worker runs at ``interactive`` instead, and ``ProfilingEngine/Statistics/workerPolicyApplied`` says so.
+        /// The engine's default.
+        case realtime
+        /// `QOS_CLASS_USER_INTERACTIVE`, the main thread's own class: the app's other user-interactive threads can
+        /// preempt it. The kill switch for ``realtime``.
+        case interactive
+    }
+
+    /// Why ``ProfilingConfiguration/init(samplingIntervalMs:minSamplingIntervalMs:maxFramesPerSample:bufferCapacityBytes:workerPolicy:)``
     /// rejected its arguments. Each case names the field, the value it was given, and the values it accepts.
     public enum ValidationError: Error, Hashable, Sendable, CustomStringConvertible {
         /// `samplingIntervalMs` is below `minimum` (10 ms).
@@ -45,12 +59,13 @@ public struct ProfilingConfiguration: Hashable, Sendable {
     static let defaultMinFramesPerSample: UInt32 = 3
 
     /// The configuration every parameter's default gives: 100 ms (10 Hz), a 10 ms drift floor,
-    /// 500 frames per sample and a 1 MiB buffer.
+    /// 500 frames per sample, a 1 MiB buffer and the engine's default worker policy (realtime).
     public static let `default` = ProfilingConfiguration(
         validatedSamplingIntervalMs: 100,
         minSamplingIntervalMs: 10,
         maxFramesPerSample: 500,
-        bufferCapacityBytes: 1024 * 1024
+        bufferCapacityBytes: 1024 * 1024,
+        workerPolicy: nil
     )
 
     /// Sampling interval in milliseconds. At least 10. Recommend: 100.
@@ -69,6 +84,11 @@ public struct ProfilingConfiguration: Hashable, Sendable {
     /// rejected) and at most 10 MiB. In file-backed mode also the size of the session file's data region;
     /// the file adds a two-page footer. Recommend: 1-5 MB.
     public let bufferCapacityBytes: UInt32
+
+    /// How the worker thread is scheduled, or nil for the engine's default, ``WorkerPolicy/realtime``. Meant to be
+    /// set from remote config, so realtime can be turned off in the field. Applied when a session starts; a
+    /// running session keeps its own, and starting with a different policy while one runs is a config mismatch.
+    public let workerPolicy: WorkerPolicy?
 
     /// Minimum frame count before the C sampler would invoke a fallback stack walker: 3, or
     /// ``maxFramesPerSample`` when that is smaller, so the sampler's `min_frames <= max_frames` rule
@@ -90,12 +110,15 @@ public struct ProfilingConfiguration: Hashable, Sendable {
     ///     interval, so changing only the interval never makes the configuration invalid.
     ///   - maxFramesPerSample: 1 to 1024.
     ///   - bufferCapacityBytes: above 131,072 and at most 10,485,760.
+    ///   - workerPolicy: how the worker thread is scheduled; nil (the default) leaves it to the engine, which
+    ///     runs ``WorkerPolicy/realtime``. Every value is valid.
     /// - Throws: ``ValidationError`` for the first rule the values break, checked in parameter order.
     public init(
         samplingIntervalMs: UInt32 = 100,
         minSamplingIntervalMs: UInt32? = nil,
         maxFramesPerSample: UInt32 = 500,
-        bufferCapacityBytes: UInt32 = 1024 * 1024
+        bufferCapacityBytes: UInt32 = 1024 * 1024,
+        workerPolicy: WorkerPolicy? = nil
     ) throws {
         let minInterval = minSamplingIntervalMs ?? max(1, samplingIntervalMs / 10)
         // The first three rules are emb_sampler_config_validate's, in its order: the C sampler refuses a
@@ -118,15 +141,20 @@ public struct ProfilingConfiguration: Hashable, Sendable {
             validatedSamplingIntervalMs: samplingIntervalMs,
             minSamplingIntervalMs: minInterval,
             maxFramesPerSample: maxFramesPerSample,
-            bufferCapacityBytes: bufferCapacityBytes
+            bufferCapacityBytes: bufferCapacityBytes,
+            workerPolicy: workerPolicy
         )
     }
 
     /// Stores values already known to be valid.
-    private init(validatedSamplingIntervalMs: UInt32, minSamplingIntervalMs: UInt32, maxFramesPerSample: UInt32, bufferCapacityBytes: UInt32) {
+    private init(
+        validatedSamplingIntervalMs: UInt32, minSamplingIntervalMs: UInt32, maxFramesPerSample: UInt32, bufferCapacityBytes: UInt32,
+        workerPolicy: WorkerPolicy?
+    ) {
         self.samplingIntervalMs = validatedSamplingIntervalMs
         self.minSamplingIntervalMs = minSamplingIntervalMs
         self.maxFramesPerSample = maxFramesPerSample
         self.bufferCapacityBytes = bufferCapacityBytes
+        self.workerPolicy = workerPolicy
     }
 }

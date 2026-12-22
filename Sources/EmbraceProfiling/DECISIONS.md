@@ -355,8 +355,8 @@ allocation, locks, logs or Swift/ObjC). The worker ran at `QOS_CLASS_USER_INITIA
 async-safe, and the ring-buffer write happens after the thread is resumed. The QoS was one
 tier below the main thread: prompt enough to finish the window quickly without competing with it.
 
-**Status.** In effect, except the QoS: superseded by SA-17, which moved the worker to
-`QOS_CLASS_USER_INTERACTIVE`. Source: [#579 body](https://github.com/embrace-io/embrace-apple-sdk/pull/579),
+**Status.** In effect, except the QoS: superseded by SA-17, under which the caller chooses realtime (the
+default) or `QOS_CLASS_USER_INTERACTIVE`. Source: [#579 body](https://github.com/embrace-io/embrace-apple-sdk/pull/579),
 `emb_sampler.c` comments (the QoS rationale has no review thread).
 
 ### SA-2. Atomic state machine; `stop()` is fire-and-forget
@@ -601,8 +601,8 @@ samples".
 **Decision.** The worker keeps counters that `emb_sampler_get_stats` (C) and `ProfilingEngine.statistics`
 (Swift) report: attempts, written and dropped samples, truncated walks, why each walk stopped,
 suspension time (total, max and a 16-bucket log2 histogram in microseconds), interval overruns,
-externally suspended samples and Swift async frames walked. They reset whenever a start launches a
-worker and keep their values after a stop or fault. The worker names itself `com.embrace.profiling.sampler`
+externally suspended samples and Swift async frames walked, and, since SA-17, how the worker was
+scheduled. They reset whenever a start launches a worker and keep their values after a stop or fault. The worker names itself `com.embrace.profiling.sampler`
 before anything else.
 
 **Why.** The engine recorded nothing about its own cost, and the stress suites, device runs and later
@@ -623,56 +623,55 @@ per sample.
 
 **Status.** In effect. The cost is not yet measured (section 8).
 
-### SA-17. The worker runs at `USER_INTERACTIVE`, with a test-only switch to compare policies
+### SA-17. The caller chooses the worker's scheduling; realtime by default
 
-**Decision.** The worker sets `QOS_CLASS_USER_INTERACTIVE`, the main thread's own class, as it starts;
-SA-1 had it one tier lower, at `QOS_CLASS_USER_INITIATED`. A test-only switch,
-`emb_sampler_set_worker_policy_for_testing`, chooses another policy for the next start: `USER_INITIATED`,
-or realtime, `THREAD_TIME_CONSTRAINT_POLICY` with the sampling interval as its period, a 0.5 ms computation
-and a 1 ms constraint. A request the worker cannot apply, such as realtime refused by the kernel, falls back
-to the default; the worker logs that and records it. Production never calls the switch.
+**Decision.** `emb_sampler_config_t.worker_policy` (Swift `ProfilingConfiguration.workerPolicy`) chooses how
+a session's worker is scheduled: realtime, `THREAD_TIME_CONSTRAINT_POLICY` with the sampling interval as its
+period, a 0.5 ms computation and a 1 ms constraint, preemptible; or `QOS_CLASS_USER_INTERACTIVE`. Zero
+(`EMB_SAMPLER_WORKER_POLICY_DEFAULT`, Swift `nil`) is realtime. The SDK is meant to set it from remote config.
+The worker sets `USER_INTERACTIVE` first and then asks for realtime, so when the kernel refuses realtime it
+runs at `USER_INTERACTIVE`, not at its creator's QoS, and logs it. `emb_sampler_stats_t` and
+`ProfilingEngine.Statistics` report the requested and applied policy, the kernel's answer, and demotions, with
+the counters' lifecycle (SA-16), so one read gives the server both. SA-1's `USER_INITIATED` is gone, and so is
+the test-only switch an earlier commit on this branch had for `USER_INITIATED`, `USER_INTERACTIVE` and realtime.
 
 **Why.** The worker holds the main thread suspended while it walks, so when it is preempted inside that
-window, the main thread waits with it. At `USER_INITIATED` every runnable `USER_INTERACTIVE` thread
-outranks it, and an app's UI work, animations and render threads run there. The profiling stress harness
-(`Examples/ProfilingStress`, added in #917, the PR stacked on this change) measured this on an iPhone 17e (iPhone18,5, iOS 27.3, 6 cores), in its
-sample app at a 10 ms interval:
+window, the main thread waits with it. The profiling stress harness (`Examples/ProfilingStress`, #917) measured
+each policy on an iPhone 17e (iPhone18,5, iOS 27.3, 6 cores) at a 10 ms interval:
 
-- **cpuContention** (lockStorm plus 12 burner threads at `USER_INTERACTIVE`, 10 s), 3 runs per policy. At
-  `USER_INITIATED` the worker took 294 to 303 of about 1,000 samples, held the main thread suspended for
-  over 1 ms 15 to 30 times a run, and for at most 61 to 113 ms. At `USER_INTERACTIVE` it took 1,008 to
-  1,017 samples, with a max suspension of 125 µs and a p99.9 of 64 µs. Realtime took 1,007 to 1,013, with
-  a max of 33 µs. The scenario passed 3 of 3 runs at `USER_INTERACTIVE`.
-- **A long lockStorm** (1,000 s, 100,001 samples, off the charger, starting cool and reaching thermal
-  state serious). `USER_INITIATED`: a 6.03 ms max suspension, 2 suspensions over 2 ms and 1 interval
-  overrun. `USER_INTERACTIVE`: a 50 µs max, none over 2 ms and no overruns. Realtime: a 53 µs max and
-  none over 2 ms. An earlier, hot run at `USER_INITIATED` had 6 suspensions over 2 ms and the same
-  6.03 ms max, which suggests one scheduler quantum lost while the worker was descheduled.
+- **cpuContention** (lockStorm on the main thread while 12 threads, twice the core count, burn CPU at
+  `USER_INTERACTIVE`), 10 s, 3 runs each. `USER_INITIATED` took 294 to 303 of about 1,000 samples, with
+  suspensions of up to 61 to 113 ms. `USER_INTERACTIVE` took about 1,010, max 125 µs; realtime about 1,010,
+  max 33 µs.
+- **cpuContention, 30 s, 5 runs each.** `USER_INTERACTIVE` failed the suspension budget in 2 of 5 runs: 5
+  suspensions over 2 ms in 15,056 samples, up to 19.04 and 18.28 ms, in bursts (one run had four, p99.9
+  4.1 ms); an earlier single run had one of 15.06 ms. The phone stayed at thermal state nominal throughout, so
+  that tail is scheduling, not heat. Realtime had none over 2 ms in 15,060 samples, worst 54 µs (run maxima
+  28.7 to 53.6 µs), at thermal nominal, then fair.
+- **A long lockStorm** (1,000 s, off the charger): `USER_INTERACTIVE` max 50 µs, realtime 53 µs, none over
+  2 ms for either; `USER_INITIATED` max 6.03 ms.
 
-Competing with the main thread, SA-1's reason for the lower tier, costs nothing measurable: the main
-thread cannot run while it is suspended, and the worker sleeps between samples. The one cost seen is that
-the typical suspension is a few µs longer at the higher priority (more samples in the 16-32 µs bucket),
-with the p99 unchanged at 32 µs.
+At `USER_INTERACTIVE` the app's own user-interactive threads share the worker's priority band, so under load
+the worker can lose a quantum while the main thread is suspended; nothing at a QoS class preempts a realtime
+thread. The cost is small: realtime reserves 0.5 ms of CPU per period and a sample uses about 30 µs, about
+0.3% of a core at 10 ms, plus one `THREAD_BASIC_INFO` call per sample for the demotion check. The risk is that
+realtime is unusual for an SDK: Apple's guidance aims time-constraint policies at audio and video, it puts the
+worker beside an app's own realtime audio threads, and the kernel demotes a realtime thread that overruns its
+budget. That is why the choice is the caller's rather than a hidden default: remote config can switch the field
+to `USER_INTERACTIVE` as a kill switch, and the statistics show which policy ran and whether it was demoted.
 
-**Rejected.** Staying at `USER_INITIATED`, for the numbers above. Realtime by default: it applied on the
-phone (`kr` 0), but it did no better than
-`USER_INTERACTIVE` on the long run and was only somewhat better under contention, both far inside the
-budget, while it puts the worker above every QoS class and beside an app's own realtime audio threads,
-which it would then compete with, and the kernel demotes a realtime thread whose CPU use passes its safety
-limit. It stays behind the test switch
-as the documented fallback if field data shows stalls at `USER_INTERACTIVE`, for example in apps with
-realtime audio threads (section 8).
+**How.** The worker applies its session's policy once, after naming itself and before its first sample,
+outside any suspend window. The policy is part of the config's identity (`sampler_configs_equal`), so a running
+session keeps its own and a start with another returns `CONFIG_MISMATCH`; `emb_sampler_config_validate`
+rejects an unknown value (`EMB_SAMPLER_CONFIG_WORKER_POLICY_UNKNOWN`, so `start` returns `INVALID_ARGS`). The
+period is fixed per session; an interval too long for 32-bit ticks (about 179 s on Apple silicon) asks for
+period 0, aperiodic. A paused worker still wakes once per period and sleeps again after a few µs. Demotion is
+read from `THREAD_BASIC_INFO`'s policy (`POLICY_TIMESHARE`), since `thread_policy_get` reads a demoted thread's
+saved parameters back unchanged: after each unpaused sample, counted, and once as the worker exits normally.
+`emb_sampler_set_worker_realtime_refusal_for_testing` makes the worker report a refusal, to test the fallback.
 
-**How.** `emb_sampler_start` snapshots the requested policy before it resumes the worker, and the resume
-publishes it, as it does the config; a running session keeps the policy it started with. The worker
-applies it once, before its first sample and outside any suspend window, so the window itself is
-unchanged and still async-safe. `emb_sampler_get_worker_policy_for_testing` reports the session's request
-(none, for the default), what the worker applied, realtime's `kern_return_t`, and whether the worker was
-still scheduled as realtime when it exited (from `THREAD_BASIC_INFO`'s policy, since `thread_policy_get`
-reads a demoted thread's saved parameters back unchanged); `emb_sampler_reset_for_testing` clears the request.
-
-**Status.** In effect; supersedes SA-1's `USER_INITIATED`. Source: commit "Run the sampler worker at
-USER_INTERACTIVE", which settles the profiling stress plan's open question Q3 (the worker's priority).
+**Status.** In effect; supersedes SA-1's `USER_INITIATED` and the `USER_INTERACTIVE` default of commit "Run the
+sampler worker at USER_INTERACTIVE". Source: that commit and "Run the sampler's worker at realtime by default".
 
 ## 4. Swift engine
 
@@ -1328,8 +1327,8 @@ recursion and entered the spin loop.
 ### TS-3. Test-only C hooks and a hermetic Swift extension
 
 **Decision.** `EmbraceProfilingTestSupport` declares `emb_sampler_reset_for_testing`,
-`emb_sampler_inject_fault_for_testing`, `emb_sampler_set_main_thread_for_testing` and the worker-policy
-switch and its readers (SA-17), and, since the
+`emb_sampler_inject_fault_for_testing`, `emb_sampler_set_main_thread_for_testing`, the realtime-refusal
+injection and the realtime-parameters reader (SA-17), and, since the
 ring buffer became opaque (RB-10), accessors into it (`emb_ring_buffer_*_for_testing`) and
 `emb_profile_store_reset`, which the engine never calls.
 `ProfilingEngine+Testing.swift` exposes buffer and reset helpers. The injected fault reason is copied
@@ -1413,11 +1412,12 @@ Agreed but not done:
   [#579 r3189094123](https://github.com/embrace-io/embrace-apple-sdk/pull/579#discussion_r3189094123),
   [#538 r3158740021](https://github.com/embrace-io/embrace-apple-sdk/pull/538#discussion_r3158740021),
   [#538 r3162012424](https://github.com/embrace-io/embrace-apple-sdk/pull/538#discussion_r3162012424).
-- **Check the worker's QoS in the field.** SA-17 moved the worker to `USER_INTERACTIVE` on device
-  evidence from the stress harness. If field data (the suspension statistics, SA-16) shows stalls, for
-  example in apps with realtime audio threads, the realtime policy behind the test switch is the fallback.
+- **Watch realtime in the field.** SA-17 made realtime the default on stress-harness evidence from one
+  phone. Send the worker-policy fields with the statistics; if they show demotions or refusals, or the
+  suspension statistics show stalls (for example in apps with their own realtime audio threads), switch
+  `workerPolicy` to `.interactive` through remote config.
 - **Measure the statistics' cost.** The sampler's counters (SA-16) add two clock reads and about a
-  dozen relaxed stores per sample. Run the existing benchmarks before and after to confirm that is lost
+  dozen relaxed stores per sample, and a realtime worker one `THREAD_BASIC_INFO` call (SA-17). Run the existing benchmarks before and after to confirm that is lost
   in the noise against the walk.
 - **Sleep-free tests.** Resolved in the December 2026 review: the profiling tests poll for a condition,
   and the fixed waits left (pause "no growth" windows, the reset's settle) carry a `// timed-wait:`

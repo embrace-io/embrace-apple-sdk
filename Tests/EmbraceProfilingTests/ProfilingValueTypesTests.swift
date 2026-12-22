@@ -66,6 +66,18 @@
             XCTAssertEqual(config.maxFramesPerSample, 500)
             XCTAssertEqual(config.bufferCapacityBytes, 1024 * 1024)
             XCTAssertEqual(config.minFramesPerSample, 3)
+            XCTAssertNil(config.workerPolicy, "the engine's default, realtime")
+        }
+
+        /// The worker policy is part of the configuration's identity, so a session started with another policy is
+        /// a different configuration.
+        func test_configuration_workerPolicy_isStoredAndCompared() throws {
+            let interactive = try ProfilingConfiguration(workerPolicy: .interactive)
+            XCTAssertEqual(interactive.workerPolicy, .interactive)
+            XCTAssertEqual(try ProfilingConfiguration(workerPolicy: .realtime).workerPolicy, .realtime)
+            XCTAssertNotEqual(interactive, ProfilingConfiguration.default)
+            XCTAssertNotEqual(try ProfilingConfiguration(workerPolicy: .realtime), ProfilingConfiguration.default,
+                              "an explicit realtime is not the same request as the engine's default")
         }
 
         /// Leaving `minSamplingIntervalMs` out derives it from the interval, so changing only the
@@ -172,7 +184,7 @@
                 // min_frames as the engine derives it, so the C min_frames rule holds as it does there.
                 var cConfig = emb_sampler_config_t(
                     sampling_interval_ms: c.interval, min_sampling_interval_ms: c.min,
-                    max_frames: c.maxFrames, min_frames: min(3, c.maxFrames), fallback_walker: nil, start_paused: false)
+                    max_frames: c.maxFrames, min_frames: min(3, c.maxFrames), fallback_walker: nil, start_paused: false, worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT)
                 XCTAssertEqual(emb_sampler_config_validate(&cConfig), swiftRule, "\(c)")
             }
         }

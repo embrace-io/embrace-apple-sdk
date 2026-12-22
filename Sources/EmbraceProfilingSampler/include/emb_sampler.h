@@ -124,6 +124,18 @@ typedef int (*emb_fallback_stack_walker_fn)(thread_t thread,
                                             int max_frames,
                                             bool *is_truncated);
 
+/// How the worker thread is scheduled (DECISIONS.md SA-17). The caller chooses it per session in
+/// emb_sampler_config_t.worker_policy, so the SDK can set it from remote config and turn realtime off in
+/// the field. The values are fixed: new ones are appended.
+typedef enum {
+    EMB_SAMPLER_WORKER_POLICY_DEFAULT     = 0, // The engine's default, REALTIME. A zero-initialized config gets it.
+    EMB_SAMPLER_WORKER_POLICY_REALTIME    = 1, // THREAD_TIME_CONSTRAINT_POLICY (period: the sampling interval;
+                                               // computation 0.5 ms; constraint 1 ms; preemptible) over
+                                               // QOS_CLASS_USER_INTERACTIVE. If the kernel refuses it, the worker
+                                               // runs at USER_INTERACTIVE and says so in emb_sampler_stats_t.
+    EMB_SAMPLER_WORKER_POLICY_INTERACTIVE = 2, // QOS_CLASS_USER_INTERACTIVE, the main thread's own QoS class.
+} emb_sampler_worker_policy_t;
+
 /// Configuration for the profiling sampler.
 ///
 /// The sampler aims to sample at `sampling_interval_ms`. If a sample
@@ -154,6 +166,9 @@ typedef struct {
                                                   // samples until emb_sampler_resume() is called. The worker
                                                   // thread is alive and waking on cadence; only the
                                                   // suspend+walk+write block is gated.
+    emb_sampler_worker_policy_t worker_policy;    // How the worker is scheduled. 0 (DEFAULT) is the engine's
+                                                  // default, realtime. Applied once as the session's worker
+                                                  // starts; a running session keeps its own.
 } emb_sampler_config_t;
 
 /// Shortest sampling interval a config may ask for, in milliseconds.
@@ -167,6 +182,7 @@ typedef enum {
     EMB_SAMPLER_CONFIG_MIN_INTERVAL_OUT_OF_RANGE = 3, // Not 0 < min_sampling_interval_ms < sampling_interval_ms / 2.
     EMB_SAMPLER_CONFIG_MAX_FRAMES_OUT_OF_RANGE   = 4, // Not 1 <= max_frames <= EMB_MAX_STACK_FRAMES.
     EMB_SAMPLER_CONFIG_MIN_FRAMES_EXCEEDS_MAX    = 5, // min_frames > max_frames.
+    EMB_SAMPLER_CONFIG_WORKER_POLICY_UNKNOWN     = 6, // worker_policy is not an emb_sampler_worker_policy_t value.
 } emb_sampler_config_status_t;
 
 /// Check a config against the rules emb_sampler_start enforces. The interval division is integer
@@ -331,7 +347,8 @@ kern_return_t emb_sampler_get_fault_kern_return(void);
 #define EMB_SAMPLER_WORKER_THREAD_NAME "com.embrace.profiling.sampler"
 
 /// What the sampler has done since the last successful emb_sampler_start: counters for its own cost and
-/// for what it saw. Every field counts up from zero.
+/// for what it saw, and how its worker was scheduled. Every counter counts up from zero; the worker_*
+/// fields describe the session's scheduling and follow the counters' lifecycle.
 ///
 /// "Attempted" means a worker iteration that was not paused and so tried to suspend the main thread. Every
 /// attempt that resumes the thread ends in exactly one of: a written sample, or a dropped empty one
@@ -358,6 +375,20 @@ typedef struct {
                                            // thread was already suspended by someone else when sampled.
     uint64_t async_frames_walked;          // Frame records the walker followed through a Swift async frame
                                            // pointer (bit 60 set), summed over every attempt.
+    emb_sampler_worker_policy_t worker_policy_requested; // The session's config.worker_policy, as given
+                                           // (DEFAULT when the caller left it to the engine).
+    emb_sampler_worker_policy_t worker_policy_applied; // What the worker runs: REALTIME, or INTERACTIVE when
+                                           // asked for or when the kernel refused realtime. DEFAULT (0) until
+                                           // the worker has applied one, or if it could set neither.
+    int32_t worker_realtime_kern_return;   // thread_policy_set's kern_return_t for a realtime request:
+                                           // KERN_SUCCESS unless the kernel refused it (and for INTERACTIVE).
+    int32_t worker_realtime_at_exit;       // For an applied realtime policy, read as the worker exits normally:
+                                           // 1 still realtime, 2 timeshare (the kernel had demoted it). 0 when
+                                           // not known: no realtime, the session still running, or a fault.
+    uint64_t worker_realtime_demoted_samples; // Attempts after which a realtime worker found itself scheduled
+                                           // timeshare: the kernel had demoted it, for using more CPU than
+                                           // realtime allows or by its own policy. Checked once per attempt,
+                                           // after the main thread is resumed; paused ticks are not checked.
 } emb_sampler_stats_t;
 
 /// Copy the sampler's counters into `out`. Safe on any thread, at any time, in any state; never blocks.

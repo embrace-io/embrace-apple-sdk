@@ -98,8 +98,8 @@ extension ProfilingEngine {
     }
 
     /// What the sampler has done since the last successful ``start(configuration:storage:paused:)``: its own cost,
-    /// and what it saw. The counters reset when a session starts and keep their values after it stops or
-    /// faults, until the next start launches a worker.
+    /// what it saw, and how its worker was scheduled. The counters and the worker's scheduling reset when a
+    /// session starts and keep their values after it stops or faults, until the next start launches a worker.
     ///
     /// An attempt is a sampling tick taken while not paused. Every attempt either writes a sample or drops
     /// an empty one, so `samplesAttempted == samplesWritten + samplesDroppedEmpty` once the session has
@@ -128,6 +128,26 @@ extension ProfilingEngine {
         public let samplesExternallySuspended: UInt64
         /// Frame records the walker followed through a Swift async frame pointer, summed over every attempt.
         public let asyncFramesWalked: UInt64
+        /// The worker policy the session's configuration asked for (``ProfilingConfiguration/workerPolicy``); nil
+        /// when it left the choice to the engine, which runs ``ProfilingConfiguration/WorkerPolicy/realtime``.
+        public let workerPolicyRequested: ProfilingConfiguration.WorkerPolicy?
+        /// The policy the worker runs: ``ProfilingConfiguration/WorkerPolicy/realtime``, or
+        /// ``ProfilingConfiguration/WorkerPolicy/interactive`` when asked for or when the kernel refused realtime
+        /// (``workerRealtimeKernReturn`` says why). Nil until the session's worker has applied one.
+        public let workerPolicyApplied: ProfilingConfiguration.WorkerPolicy?
+        /// The `kern_return_t` the kernel gave the worker's realtime request: 0 (`KERN_SUCCESS`) unless it
+        /// refused it, and 0 when the session did not ask for realtime.
+        public let workerRealtimeKernReturn: Int32
+        /// Samples after which a realtime worker found the kernel had demoted it to timeshare scheduling, for
+        /// using more CPU than realtime allows or by its own policy. Checked once per attempt, after the main
+        /// thread is resumed; 0 when the worker did not run realtime.
+        public let workerRealtimeDemotedSamples: UInt64
+        /// For a realtime worker that has exited normally, whether it was still realtime as it exited: false
+        /// means the kernel had demoted it. Nil when not known: no realtime, a session still running, or a fault.
+        public let workerRealtimeAtExit: Bool?
+
+        /// Whether the kernel demoted the session's realtime worker at any check: during a sample or as it exited.
+        public var workerWasDemoted: Bool { workerRealtimeDemotedSamples > 0 || workerRealtimeAtExit == false }
 
         /// All zeros: what a never-started engine, and watchOS, report.
         static let zero = Statistics(
@@ -136,7 +156,9 @@ extension ProfilingEngine {
             suspension: SuspensionStatistics(
                 totalNanoseconds: 0, maxNanoseconds: 0,
                 histogram: [UInt64](repeating: 0, count: SuspensionStatistics.bucketCount)),
-            intervalOverruns: 0, samplesExternallySuspended: 0, asyncFramesWalked: 0)
+            intervalOverruns: 0, samplesExternallySuspended: 0, asyncFramesWalked: 0,
+            workerPolicyRequested: nil, workerPolicyApplied: nil, workerRealtimeKernReturn: 0,
+            workerRealtimeDemotedSamples: 0, workerRealtimeAtExit: nil)
     }
 
     /// The sampler's counters for the current or most recent session. Reads them directly, without the
@@ -156,6 +178,27 @@ extension ProfilingEngine {
 }
 
 #if !os(watchOS)
+    extension ProfilingConfiguration.WorkerPolicy {
+        /// The C `emb_sampler_worker_policy_t` for a configuration's policy; nil is the engine's default.
+        static func samplerValue(_ policy: Self?) -> emb_sampler_worker_policy_t {
+            switch policy {
+            case nil: return EMB_SAMPLER_WORKER_POLICY_DEFAULT
+            case .realtime?: return EMB_SAMPLER_WORKER_POLICY_REALTIME
+            case .interactive?: return EMB_SAMPLER_WORKER_POLICY_INTERACTIVE
+            }
+        }
+
+        /// The Swift case for a C `emb_sampler_worker_policy_t`; nil for DEFAULT and a value this version does
+        /// not know.
+        init?(_ policy: emb_sampler_worker_policy_t) {
+            switch policy {
+            case EMB_SAMPLER_WORKER_POLICY_REALTIME: self = .realtime
+            case EMB_SAMPLER_WORKER_POLICY_INTERACTIVE: self = .interactive
+            default: return nil
+            }
+        }
+    }
+
     extension ProfilingEngine.WalkEndReason {
         /// The Swift case for a C `emb_stack_walk_end_t`, or nil for a value this version does not know.
         init?(_ reason: emb_stack_walk_end_t) {
@@ -174,6 +217,15 @@ extension ProfilingEngine {
     }
 
     extension ProfilingEngine.Statistics {
+        /// `emb_sampler_stats_t.worker_realtime_at_exit`: 1 still realtime, 2 demoted, anything else not known.
+        static func realtimeAtExit(_ raw: Int32) -> Bool? {
+            switch raw {
+            case 1: return true
+            case 2: return false
+            default: return nil
+            }
+        }
+
         init(_ raw: emb_sampler_stats_t) {
             let endCounts = withUnsafeBytes(of: raw.walk_end_reason) { Array($0.bindMemory(to: UInt64.self)) }
             var reasons = ProfilingEngine.Statistics.zero.walkEndReasons
@@ -195,7 +247,12 @@ extension ProfilingEngine {
                     histogram: histogram),
                 intervalOverruns: raw.interval_overruns,
                 samplesExternallySuspended: raw.samples_externally_suspended,
-                asyncFramesWalked: raw.async_frames_walked)
+                asyncFramesWalked: raw.async_frames_walked,
+                workerPolicyRequested: ProfilingConfiguration.WorkerPolicy(raw.worker_policy_requested),
+                workerPolicyApplied: ProfilingConfiguration.WorkerPolicy(raw.worker_policy_applied),
+                workerRealtimeKernReturn: raw.worker_realtime_kern_return,
+                workerRealtimeDemotedSamples: raw.worker_realtime_demoted_samples,
+                workerRealtimeAtExit: Self.realtimeAtExit(raw.worker_realtime_at_exit))
         }
     }
 #endif

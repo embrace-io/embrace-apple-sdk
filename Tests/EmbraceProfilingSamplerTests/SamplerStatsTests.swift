@@ -16,7 +16,7 @@
 
         private let defaultConfig = emb_sampler_config_t(
             sampling_interval_ms: 50, min_sampling_interval_ms: 10,
-            max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false)
+            max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false, worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT)
 
         override func setUp() {
             super.setUp()

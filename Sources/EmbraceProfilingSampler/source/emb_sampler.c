@@ -68,6 +68,12 @@ typedef struct {
     _Atomic uint64_t interval_overruns;
     _Atomic uint64_t samples_externally_suspended;
     _Atomic uint64_t async_frames_walked;
+    // The worker's scheduling (SA-17): set by worker_policy_record_reset at start, then by the worker.
+    _Atomic uint32_t worker_policy_requested;
+    _Atomic uint32_t worker_policy_applied;
+    _Atomic int32_t worker_realtime_kern_return;
+    _Atomic int32_t worker_realtime_at_exit;
+    _Atomic uint64_t worker_realtime_demoted_samples;
 } sampler_stats_storage_t;
 
 static sampler_stats_storage_t g_stats;
@@ -88,7 +94,8 @@ static inline void stat_clear(_Atomic uint64_t *counter) {
 }
 
 /// Zero every counter. Called only while no worker runs (from emb_sampler_start before it resumes the new
-/// worker, and from reset_for_testing), so it races only with readers.
+/// worker, and from reset_for_testing), so it races only with readers. The scheduling fields are
+/// worker_policy_record_reset's, called beside it.
 static void sampler_stats_reset(void) {
     stat_clear(&g_stats.samples_attempted);
     stat_clear(&g_stats.samples_written);
@@ -101,6 +108,7 @@ static void sampler_stats_reset(void) {
     stat_clear(&g_stats.interval_overruns);
     stat_clear(&g_stats.samples_externally_suspended);
     stat_clear(&g_stats.async_frames_walked);
+    stat_clear(&g_stats.worker_realtime_demoted_samples);
 }
 
 /// The histogram bucket for a suspension of `ns`: [0] below 1 µs, then [k] for [2^(k-1), 2^k) µs, with
@@ -124,44 +132,40 @@ static void sampler_stats_record_suspension(uint64_t ticks) {
     stat_add(&g_stats.suspend_ns_histogram[suspend_histogram_bucket(ns)], 1);
 }
 
-// Worker scheduling (DECISIONS.md SA-17; the values are in emb_profiling_internal.h). Production never sets
-// g_worker_policy_requested, so every worker runs the default, USER_INTERACTIVE. The TEST-ONLY switch sets it
-// at any time; emb_sampler_start snapshots it into g_session_worker_policy before it resumes the worker (the
-// resume publishes it, as it does g_config), and the worker records what it applied. The rest are lock-free
-// atomics, read by emb_sampler_get_worker_policy_for_testing on any thread.
-static _Atomic int32_t g_worker_policy_requested = EMB_SAMPLER_WORKER_POLICY_NONE;  // NONE: the default
-static int32_t g_session_worker_policy = EMB_SAMPLER_WORKER_POLICY_NONE;
-static _Atomic int32_t g_worker_policy_session = EMB_SAMPLER_WORKER_POLICY_NONE;  // the session's override
-static _Atomic int32_t g_worker_policy_applied = EMB_SAMPLER_WORKER_POLICY_NONE;
-static _Atomic int32_t g_worker_policy_kr = KERN_SUCCESS;  // thread_policy_set's result for REALTIME
-static _Atomic int32_t g_worker_realtime_at_exit = -1;     // 1 scheduled realtime at exit, 0 not, -1 not known
+// Worker scheduling (DECISIONS.md SA-17). The caller chooses the policy in emb_sampler_config_t.worker_policy;
+// the worker applies g_config's once as it starts and records what it applied in g_stats, beside the counters.
+// The realtime parameters it asked for are kept for the TEST-ONLY reader.
 static _Atomic uint64_t g_worker_rt_period_ns = 0;
 static _Atomic uint64_t g_worker_rt_computation_ns = 0;
 static _Atomic uint64_t g_worker_rt_constraint_ns = 0;
+// TEST-ONLY: a kern_return_t to report in place of calling thread_policy_set, so a test can drive the
+// realtime-refused fallback. KERN_SUCCESS (the default) calls it; production pays one load per worker.
+static _Atomic int32_t g_test_realtime_refusal = KERN_SUCCESS;
 
 /// The realtime policy's computation budget and constraint (see sampler_apply_worker_policy).
 static const uint64_t WORKER_RT_COMPUTATION_NS = 500 * 1000ULL;
 static const uint64_t WORKER_RT_CONSTRAINT_NS = 1000 * 1000ULL;
 
-/// Clears what a previous session recorded about its worker's scheduling. Called while no worker runs, except
-/// from reset_for_testing after a fault, where a leaked worker may still be alive: it skips its exit record then
-/// (sampler_record_worker_policy_at_exit), so it can't overwrite this.
-static void worker_policy_record_reset(int32_t session_policy)
+/// Called with sampler_stats_reset, while no worker runs: the new session's requested policy, and nothing
+/// applied yet.
+static void worker_policy_record_reset(emb_sampler_worker_policy_t requested)
 {
-    atomic_store_explicit(&g_worker_policy_session, session_policy, memory_order_relaxed);
-    atomic_store_explicit(&g_worker_policy_applied, EMB_SAMPLER_WORKER_POLICY_NONE, memory_order_relaxed);
-    atomic_store_explicit(&g_worker_policy_kr, KERN_SUCCESS, memory_order_relaxed);
-    atomic_store_explicit(&g_worker_realtime_at_exit, -1, memory_order_relaxed);
+    atomic_store_explicit(&g_stats.worker_policy_requested, (uint32_t)requested, memory_order_relaxed);
+    atomic_store_explicit(&g_stats.worker_policy_applied, (uint32_t)EMB_SAMPLER_WORKER_POLICY_DEFAULT,
+                          memory_order_relaxed);
+    atomic_store_explicit(&g_stats.worker_realtime_kern_return, KERN_SUCCESS, memory_order_relaxed);
+    atomic_store_explicit(&g_stats.worker_realtime_at_exit, 0, memory_order_relaxed);
     atomic_store_explicit(&g_worker_rt_period_ns, 0, memory_order_relaxed);
     atomic_store_explicit(&g_worker_rt_computation_ns, 0, memory_order_relaxed);
     atomic_store_explicit(&g_worker_rt_constraint_ns, 0, memory_order_relaxed);
 }
 
-/// mach_absolute_time units for `ns`, with the timebase emb_sampler_start cached.
+/// mach_absolute_time units for `ns`, with the timebase emb_sampler_start cached; 0 when they don't fit in
+/// 32 bits (callers decide what that means).
 static inline uint32_t worker_ns_to_ticks(uint64_t ns)
 {
     const uint64_t ticks = ns * g_timebase_denom / g_timebase_numer;
-    return ticks > UINT32_MAX ? UINT32_MAX : (uint32_t)ticks;
+    return ticks > UINT32_MAX ? 0 : (uint32_t)ticks;
 }
 
 /// Nanoseconds for `ticks` mach_absolute_time units, the inverse of worker_ns_to_ticks.
@@ -170,37 +174,39 @@ static inline uint64_t worker_ticks_to_ns(uint32_t ticks)
     return (uint64_t)ticks * g_timebase_numer / g_timebase_denom;
 }
 
-/// Worker only, once at its start, outside any suspend window: schedules the worker as the session asked (NONE,
-/// no override, is the default) and records what it applied. A test's request that can't be applied leaves the
-/// default, USER_INTERACTIVE, and says so.
-static void sampler_apply_worker_policy(int32_t policy)
+/// Worker only, once at its start, outside any suspend window: schedules the worker as the session's config
+/// asks (DEFAULT is REALTIME) and records what it applied. Returns true when it applied realtime.
+static bool sampler_apply_worker_policy(emb_sampler_worker_policy_t policy)
 {
-    // USER_INTERACTIVE first, whatever was asked: it is the default, the fallback when a request fails, and the
-    // QoS left underneath a time-constraint policy (which takes precedence while it is set).
-    const int32_t wanted = policy == EMB_SAMPLER_WORKER_POLICY_NONE ? EMB_SAMPLER_WORKER_POLICY_INTERACTIVE : policy;
-    int32_t applied = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) == 0
-                          ? EMB_SAMPLER_WORKER_POLICY_INTERACTIVE
-                          : EMB_SAMPLER_WORKER_POLICY_NONE;
+    const bool realtime_wanted = policy != EMB_SAMPLER_WORKER_POLICY_INTERACTIVE;  // DEFAULT or REALTIME
+
+    // USER_INTERACTIVE first, whatever was asked: it is the INTERACTIVE policy, the fallback when the kernel
+    // refuses realtime, and the QoS underneath a time-constraint policy, which takes precedence while it is in
+    // effect. A realtime worker the kernel demotes runs at this QoS, not at the creating thread's.
+    emb_sampler_worker_policy_t applied = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) == 0
+                                              ? EMB_SAMPLER_WORKER_POLICY_INTERACTIVE
+                                              : EMB_SAMPLER_WORKER_POLICY_DEFAULT;
     kern_return_t kr = KERN_SUCCESS;
 
-    if (policy == EMB_SAMPLER_WORKER_POLICY_INITIATED) {
-        if (pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0) == 0) {
-            applied = EMB_SAMPLER_WORKER_POLICY_INITIATED;
-        }
-    } else if (policy == EMB_SAMPLER_WORKER_POLICY_REALTIME) {
+    if (realtime_wanted) {
         // The time-constraint parameters, from the sampling interval and what one sample costs:
         // - period: the sampling interval (at least EMB_SAMPLER_MIN_INTERVAL_MS, 10 ms). The worker wakes once
-        //   per interval from mach_wait_until, and the period tells the scheduler to expect it that often.
+        //   per interval from mach_wait_until, and the period tells the scheduler to expect it that often. It is
+        //   fixed for the session (a different interval is a new session, which applies its own). An interval
+        //   too long for 32-bit ticks (past about 179 s at Apple silicon's 125:3 timebase, 4.29 s at 1:1) asks
+        //   for period 0, which the kernel reads as aperiodic, rather than a wrong period.
         // - computation: 500 us of CPU per wake-up. One sample is the thread_info RPC (a few us), the suspend
         //   window (tens of us: about 10 us mean on the simulator, a p99 under 64 us on an iPhone) and the ring
         //   write (a few us), so typically 20-60 us; the budget also covers the rare 0.5 ms walk an iPhone
         //   shows (about 1 in 1,000). At 10 ms it is 5% of the period, far below the kernel's limit on realtime
-        //   CPU use, past which it demotes the thread.
+        //   CPU use, past which it demotes the thread (counted in worker_realtime_demoted_samples).
         // - constraint: 1 ms. The sample must be done within 1 ms of the wake-up, so the scheduler has to start
         //   the worker within 0.5 ms of it, ahead of any USER_INTERACTIVE thread. Capped at the period, and the
         //   computation at the constraint.
         // - preemptible: the worker may be preempted inside its computation as long as the constraint is met,
         //   so a slow sample can't hold a core.
+        // A paused worker still wakes once per period, reads the pause flag and sleeps again, a few us of its
+        // computation; it never spins.
         const uint64_t period_ns = (uint64_t)g_config.sampling_interval_ms * NS_PER_MS;
         const uint64_t constraint_ns = WORKER_RT_CONSTRAINT_NS < period_ns ? WORKER_RT_CONSTRAINT_NS : period_ns;
         const uint64_t computation_ns =
@@ -211,44 +217,60 @@ static void sampler_apply_worker_policy(int32_t policy)
             .constraint = worker_ns_to_ticks(constraint_ns),
             .preemptible = TRUE,
         };
-        // Record what was applied: worker_ns_to_ticks clamps to UINT32_MAX ticks (about 4.29 s at a 1:1 timebase,
-        // about 179 s at 125:3), so an interval past that applies a shorter period than it asks for.
         atomic_store_explicit(&g_worker_rt_period_ns, worker_ticks_to_ns(rt.period), memory_order_relaxed);
         atomic_store_explicit(&g_worker_rt_computation_ns, worker_ticks_to_ns(rt.computation), memory_order_relaxed);
         atomic_store_explicit(&g_worker_rt_constraint_ns, worker_ticks_to_ns(rt.constraint), memory_order_relaxed);
-        kr = thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY,
-                               (thread_policy_t)&rt, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+        const kern_return_t refusal = (kern_return_t)atomic_load_explicit(&g_test_realtime_refusal, memory_order_relaxed);
+        kr = refusal != KERN_SUCCESS
+                 ? refusal
+                 : thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY,
+                                     (thread_policy_t)&rt, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
         if (kr == KERN_SUCCESS) {
             applied = EMB_SAMPLER_WORKER_POLICY_REALTIME;
         }
     }
 
-    atomic_store_explicit(&g_worker_policy_kr, (int32_t)kr, memory_order_relaxed);
-    atomic_store_explicit(&g_worker_policy_applied, applied, memory_order_relaxed);
-    if (applied != wanted) {
+    atomic_store_explicit(&g_stats.worker_realtime_kern_return, (int32_t)kr, memory_order_relaxed);
+    atomic_store_explicit(&g_stats.worker_policy_applied, (uint32_t)applied, memory_order_relaxed);
+    if (realtime_wanted ? applied != EMB_SAMPLER_WORKER_POLICY_REALTIME
+                        : applied != EMB_SAMPLER_WORKER_POLICY_INTERACTIVE) {
         os_log_error(emb_profiling_log(), "worker policy %d could not be applied (kr %d); the worker runs policy %d",
-                     (int)wanted, (int)kr, (int)applied);
+                     (int)policy, (int)kr, (int)applied);
     }
+    return applied == EMB_SAMPLER_WORKER_POLICY_REALTIME;
 }
 
-/// Worker only, as it exits normally (state STOPPING; a worker leaving after a fault skips it, since a reset may
-/// already have cleared the record): whether a realtime policy it applied is still how it is scheduled.
-/// thread_policy_get can't tell: a thread the kernel demoted for using too much realtime CPU keeps its
-/// time-constraint parameters as its saved mode and reads them back unchanged. THREAD_BASIC_INFO's policy shows
-/// the mode it runs in now: POLICY_RR while realtime, POLICY_TIMESHARE once demoted (a QoS thread is timeshare).
-/// It is one reading at exit, so a demotion the kernel lifted before then doesn't show.
-static void sampler_record_worker_policy_at_exit(void)
+/// Worker only, outside any suspend window: whether a worker that applied realtime is still scheduled that way.
+/// thread_policy_get can't tell: a thread the kernel demoted (for using more realtime CPU than it allows, or by
+/// its own policy) keeps its time-constraint parameters as its saved mode and reads them back unchanged.
+/// THREAD_BASIC_INFO's policy shows the mode it runs in now: POLICY_RR while realtime, POLICY_TIMESHARE once
+/// demoted (a QoS thread is timeshare). One Mach call, like the main thread's thread_info each sample.
+/// 1 realtime, 2 demoted, 0 when the call failed (emb_sampler_stats_t.worker_realtime_at_exit's values).
+static int32_t sampler_worker_realtime_now(thread_t self)
 {
-    if (atomic_load_explicit(&g_worker_policy_applied, memory_order_relaxed) != EMB_SAMPLER_WORKER_POLICY_REALTIME ||
-        atomic_load_explicit(&g_state, memory_order_acquire) != EMB_SAMPLER_STOPPING) {
-        return;
-    }
     thread_basic_info_data_t info;
     mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
-    const kern_return_t kr =
-        thread_info(pthread_mach_thread_np(pthread_self()), THREAD_BASIC_INFO, (thread_info_t)&info, &count);
-    const int32_t realtime = (kr == KERN_SUCCESS && info.policy != POLICY_TIMESHARE) ? 1 : 0;
-    atomic_store_explicit(&g_worker_realtime_at_exit, kr == KERN_SUCCESS ? realtime : -1, memory_order_relaxed);
+    if (thread_info(self, THREAD_BASIC_INFO, (thread_info_t)&info, &count) != KERN_SUCCESS) {
+        return 0;
+    }
+    return info.policy != POLICY_TIMESHARE ? 1 : 2;
+}
+
+/// Worker only, as it exits normally (state STOPPING; a worker leaving after a fault skips it): records whether
+/// its realtime policy was still in effect, and logs a demotion. One reading at exit, so a demotion the kernel
+/// lifted before then shows only in worker_realtime_demoted_samples.
+static void sampler_record_worker_policy_at_exit(bool realtime, thread_t self)
+{
+    if (!realtime || atomic_load_explicit(&g_state, memory_order_acquire) != EMB_SAMPLER_STOPPING) {
+        return;
+    }
+    const int32_t at_exit = sampler_worker_realtime_now(self);
+    atomic_store_explicit(&g_stats.worker_realtime_at_exit, at_exit, memory_order_relaxed);
+    const uint64_t demoted = stat_load(&g_stats.worker_realtime_demoted_samples);
+    if (at_exit == 2 || demoted > 0) {
+        os_log_error(emb_profiling_log(), "realtime worker was demoted to timeshare (%llu samples; at exit: %d)",
+                     (unsigned long long)demoted, (int)at_exit);
+    }
 }
 
 static thread_t g_main_mach_thread_cached = MACH_PORT_NULL;
@@ -409,10 +431,12 @@ static inline bool sampler_configs_equal(const emb_sampler_config_t *a,
         && a->max_frames == b->max_frames
         && a->min_frames == b->min_frames
         && a->fallback_walker == b->fallback_walker
-        && a->start_paused == b->start_paused;
+        && a->start_paused == b->start_paused
+        && a->worker_policy == b->worker_policy;
 }
 
-// 4 + 4 + 4 + 4 + 8 (fn ptr) + 1 (bool) + 7 trailing padding = 32 on 64-bit.
+// 4 + 4 + 4 + 4 + 8 (fn ptr) + 1 (bool) + 3 padding + 4 (worker_policy) = 32 on 64-bit. worker_policy
+// took 4 of the 7 trailing padding bytes, so the size did not change; a field added after it will.
 // All target platforms (iOS/tvOS/macOS/watchOS) are 64-bit on supported
 // hardware. If a maintainer adds a field and the size changes, this assert
 // triggers a build break that must be addressed by updating
@@ -437,16 +461,15 @@ static void *sampler_thread_func(void *arg) {
         return NULL;
     }
 
-    // USER_INTERACTIVE, the main thread's own QoS (DECISIONS.md SA-17). The
-    // worker holds the main thread suspended during the stack walk, so
-    // whenever it is preempted inside that window the main thread stalls
-    // with it. One tier lower, at USER_INITIATED, every runnable
-    // USER_INTERACTIVE thread outranked it: on a phone under such load it
-    // lost most of its wake-ups and held the main thread suspended for up to
-    // 113 ms. Competing with the main thread costs nothing: the main thread
-    // can't run while it is suspended, and the worker sleeps between
-    // samples. A test may choose USER_INITIATED or a realtime policy instead.
-    sampler_apply_worker_policy(g_session_worker_policy);
+    // Realtime by default, USER_INTERACTIVE when the config asks for it or the
+    // kernel refuses realtime (DECISIONS.md SA-17). The worker holds the main
+    // thread suspended during the stack walk, so whenever it is preempted
+    // inside that window the main thread stalls with it: at USER_INITIATED a
+    // loaded phone held it suspended for up to 113 ms, and at USER_INTERACTIVE
+    // up to 19 ms, where realtime stayed under 60 us. Applied after the name,
+    // before the first sample and outside any suspend window.
+    const thread_t worker_self = pthread_mach_thread_np(pthread_self());
+    const bool realtime = sampler_apply_worker_policy(g_config.worker_policy);
 
     const emb_fallback_stack_walker_fn fallback_walker = g_config.fallback_walker;
 
@@ -600,6 +623,11 @@ static void *sampler_thread_func(void *arg) {
             } else {
                 stat_add(&g_stats.samples_dropped_empty, 1);
             }
+
+            // Whether the kernel demoted a realtime worker: one Mach call, after the resume and the write.
+            if (realtime && sampler_worker_realtime_now(worker_self) == 2) {
+                stat_add(&g_stats.worker_realtime_demoted_samples, 1);
+            }
         }
 
         if (sampler_get_state() != EMB_SAMPLER_RUNNING) {
@@ -621,7 +649,7 @@ static void *sampler_thread_func(void *arg) {
         mach_wait_until(next_deadline);
     }
 
-    sampler_record_worker_policy_at_exit();
+    sampler_record_worker_policy_at_exit(realtime, worker_self);
     sampler_checked_transition(EMB_SAMPLER_STOPPING, EMB_SAMPLER_ZOMBIE);
     return NULL;
 }
@@ -660,6 +688,11 @@ emb_sampler_config_status_t emb_sampler_config_validate(const emb_sampler_config
     }
     if (config->min_frames > config->max_frames) {
         return EMB_SAMPLER_CONFIG_MIN_FRAMES_EXCEEDS_MAX;
+    }
+    if (config->worker_policy != EMB_SAMPLER_WORKER_POLICY_DEFAULT &&
+        config->worker_policy != EMB_SAMPLER_WORKER_POLICY_REALTIME &&
+        config->worker_policy != EMB_SAMPLER_WORKER_POLICY_INTERACTIVE) {
+        return EMB_SAMPLER_CONFIG_WORKER_POLICY_UNKNOWN;
     }
     return EMB_SAMPLER_CONFIG_OK;
 }
@@ -812,9 +845,7 @@ emb_sampler_start_result_t emb_sampler_start(emb_ring_buffer_t *buffer, emb_samp
     // Zero the counters while no worker can write them: the previous session's was joined before STOPPED,
     // and this one cannot run until the resume below, which orders these stores before its first update.
     sampler_stats_reset();
-    // The worker's scheduling for this session (TEST-ONLY), published to it by the same resume.
-    g_session_worker_policy = atomic_load_explicit(&g_worker_policy_requested, memory_order_relaxed);
-    worker_policy_record_reset(g_session_worker_policy);
+    worker_policy_record_reset(config.worker_policy);
 
     const mach_port_t worker_port = pthread_mach_thread_np(worker);
     const kern_return_t resume_kr = worker_port == MACH_PORT_NULL ? KERN_INVALID_ARGUMENT : thread_resume(worker_port);
@@ -918,6 +949,13 @@ void emb_sampler_get_stats(emb_sampler_stats_t *out) {
     out->interval_overruns = stat_load(&g_stats.interval_overruns);
     out->samples_externally_suspended = stat_load(&g_stats.samples_externally_suspended);
     out->async_frames_walked = stat_load(&g_stats.async_frames_walked);
+    out->worker_policy_requested =
+        (emb_sampler_worker_policy_t)atomic_load_explicit(&g_stats.worker_policy_requested, memory_order_relaxed);
+    out->worker_policy_applied =
+        (emb_sampler_worker_policy_t)atomic_load_explicit(&g_stats.worker_policy_applied, memory_order_relaxed);
+    out->worker_realtime_kern_return = atomic_load_explicit(&g_stats.worker_realtime_kern_return, memory_order_relaxed);
+    out->worker_realtime_at_exit = atomic_load_explicit(&g_stats.worker_realtime_at_exit, memory_order_relaxed);
+    out->worker_realtime_demoted_samples = stat_load(&g_stats.worker_realtime_demoted_samples);
 }
 
 kern_return_t emb_sampler_get_fault_kern_return(void) {
@@ -946,8 +984,8 @@ bool emb_sampler_reset_for_testing(void) {
     atomic_store_explicit(&g_fault_kr, KERN_SUCCESS, memory_order_relaxed);
     atomic_store_explicit(&g_paused, false, memory_order_relaxed);
     sampler_stats_reset();
-    atomic_store_explicit(&g_worker_policy_requested, EMB_SAMPLER_WORKER_POLICY_NONE, memory_order_relaxed);
-    worker_policy_record_reset(EMB_SAMPLER_WORKER_POLICY_NONE);
+    worker_policy_record_reset(EMB_SAMPLER_WORKER_POLICY_DEFAULT);
+    atomic_store_explicit(&g_test_realtime_refusal, KERN_SUCCESS, memory_order_relaxed);
     atomic_store_explicit(&g_state, EMB_SAMPLER_STOPPED, memory_order_release);
     return true;
 }
@@ -982,32 +1020,9 @@ void emb_sampler_set_worker_starting_hook_for_testing(void (*hook)(void)) {
     atomic_store_explicit(&g_test_hook_worker_starting, hook, memory_order_release);
 }
 
-bool emb_sampler_set_worker_policy_for_testing(int32_t policy)
+void emb_sampler_set_worker_realtime_refusal_for_testing(kern_return_t kr)
 {
-    if (policy != EMB_SAMPLER_WORKER_POLICY_NONE && policy != EMB_SAMPLER_WORKER_POLICY_INITIATED &&
-        policy != EMB_SAMPLER_WORKER_POLICY_INTERACTIVE && policy != EMB_SAMPLER_WORKER_POLICY_REALTIME) {
-        return false;
-    }
-    // Takes effect at the next start; a session already running keeps the policy it started with.
-    atomic_store_explicit(&g_worker_policy_requested, policy, memory_order_relaxed);
-    return true;
-}
-
-void emb_sampler_get_worker_policy_for_testing(int32_t *requested, int32_t *applied, int32_t *realtime_kr,
-                                               int32_t *realtime_at_exit)
-{
-    if (requested != NULL) {
-        *requested = atomic_load_explicit(&g_worker_policy_session, memory_order_relaxed);
-    }
-    if (applied != NULL) {
-        *applied = atomic_load_explicit(&g_worker_policy_applied, memory_order_relaxed);
-    }
-    if (realtime_kr != NULL) {
-        *realtime_kr = atomic_load_explicit(&g_worker_policy_kr, memory_order_relaxed);
-    }
-    if (realtime_at_exit != NULL) {
-        *realtime_at_exit = atomic_load_explicit(&g_worker_realtime_at_exit, memory_order_relaxed);
-    }
+    atomic_store_explicit(&g_test_realtime_refusal, (int32_t)kr, memory_order_relaxed);
 }
 
 void emb_sampler_get_worker_realtime_parameters_for_testing(uint64_t *period_ns, uint64_t *computation_ns,

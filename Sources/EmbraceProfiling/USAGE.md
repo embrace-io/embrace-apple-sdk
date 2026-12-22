@@ -91,6 +91,7 @@ let config = try ProfilingConfiguration(samplingIntervalMs: 50)   // minSampling
 | `minSamplingIntervalMs` | `nil`: `max(1, samplingIntervalMs / 10)` | `> 0` and `< samplingIntervalMs / 2` (integer division) | Floor for the sleep when the worker is catching up after a slow tick. At a 10 ms interval the only valid values are 1 to 4. The derived default is valid for every valid interval, so changing only the interval never throws. |
 | `maxFramesPerSample` | 500 | `1 ... 1024` | A deeper stack is cut at this depth and the sample's `flags` contain `.truncated`. |
 | `bufferCapacityBytes` | 1 MiB | `> 131_072` and `<= 10_485_760` | Rounded up to a page. `131_072` itself is rejected. Also the size of the session file in file-backed mode. |
+| `workerPolicy` | `nil`: the engine's default, `.realtime` | `.realtime`, `.interactive` | How the worker thread is scheduled; see below. |
 
 | `ValidationError` | Rule broken |
 |---|---|
@@ -103,6 +104,18 @@ The rules are checked in that order and are the ones the C sampler enforces (`em
 plus the buffer bounds. The sampler's threshold for a fallback stack walker is not a parameter: it is fixed
 at 3 frames (or `maxFramesPerSample` if smaller) and has no effect until a fallback walker is wired in.
 
+**Worker policy.** The worker holds the main thread suspended while it walks, so a worker preempted inside
+that window stalls the main thread with it. `.realtime` (the default) runs it under a realtime time-constraint
+policy: the sampling interval as its period, 0.5 ms of CPU per period, to be done within 1 ms of each wake-up.
+No thread at a QoS class can preempt it, and on a loaded iPhone it kept every suspension under 60 µs.
+`.interactive` runs it at `QOS_CLASS_USER_INTERACTIVE`, the main thread's own class, where the app's other
+user-interactive threads can preempt it; under heavy load that cost suspensions of up to 19 ms. Realtime is
+unusual for an SDK, so the choice is the caller's: set it from remote config, and pick `.interactive` to turn
+realtime off in the field. If the kernel refuses realtime, the worker runs at `.interactive` and `statistics`
+says so. The policy is applied when a session starts; a running session keeps its own, and a `start` with a
+different policy while one runs returns `.configMismatch`. `nil` and an explicit `.realtime` run the same way
+but are different configurations ([DECISIONS.md](DECISIONS.md) SA-17).
+
 **Sizing the buffer.** Each record is a 16-byte header plus 8 bytes per frame, and the ring overwrites its
 oldest records when full. At the default 100 ms cadence and 1 MiB, a typical 40-frame stack (336 bytes)
 holds about 3,100 samples, around five minutes. A worst-case 500-frame stack (4,016 bytes) holds about 260
@@ -112,7 +125,9 @@ and up to twice that afterwards.
 
 **Cost.** Each tick suspends the main thread for the duration of one stack walk (microseconds). A smaller
 interval raises that cost and the sample rate proportionally; 10 ms is the floor. While paused the worker
-still wakes on the same cadence, it just skips the suspend, walk and write.
+still wakes on the same cadence, it just skips the suspend, walk and write. Under the realtime worker policy
+the worker reserves 0.5 ms of CPU per period from the scheduler and uses about 30 µs of it, about 0.3% of a
+core at 10 ms; a paused worker uses a few µs per wake-up.
 
 ## 4. In-memory lifecycle
 
@@ -364,9 +379,16 @@ print("""
 | `intervalOverruns` | Ticks so late that even the minimum interval could not keep the cadence. |
 | `samplesExternallySuspended` | Samples with the `externallySuspended` flag: a GC, another profiler, a hang detector or a debugger already held the thread. |
 | `asyncFramesWalked` | Frames the walker followed through Swift async code. |
+| `workerPolicyRequested` | The session's `configuration.workerPolicy`: `nil` when it left the choice to the engine. |
+| `workerPolicyApplied` | What the worker runs: `.realtime`, or `.interactive` when asked for or when the kernel refused realtime. `nil` until the worker has applied one. |
+| `workerRealtimeKernReturn` | The kernel's `kern_return_t` for a realtime request: 0 unless it refused it (and 0 for `.interactive`). |
+| `workerRealtimeDemotedSamples` | Samples after which a realtime worker found the kernel had demoted it to timeshare scheduling (for using more CPU than realtime allows, or by its own policy). Checked once per sample, after the main thread is resumed. |
+| `workerRealtimeAtExit` | For a realtime worker that exited normally, whether it was still realtime then; `nil` when not known (no realtime, still running, or a fault). |
+| `workerWasDemoted` | `workerRealtimeDemotedSamples > 0` or `workerRealtimeAtExit == false`. |
 
-The counters reset when a session starts and keep their values after it stops or faults, until the next
-start launches a worker. While a session runs, fields are read one at a time and may be a sample apart; read after the
+The counters and the worker policy fields reset when a session starts and keep their values after it stops
+or faults, until the next start launches a worker. They are meant to go to the server together: one read
+gives the counters and the threading mode they were measured under. While a session runs, fields are read one at a time and may be a sample apart; read after the
 engine is inactive for exact values. On watchOS every counter is zero.
 
 ## 7. File-backed mode and recovery

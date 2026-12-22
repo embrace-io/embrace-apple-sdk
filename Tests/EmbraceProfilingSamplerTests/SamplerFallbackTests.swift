@@ -57,7 +57,8 @@
                     framesOut[0] = gFallbackSentinel
                     return 1
                 },
-                start_paused: false
+                start_paused: false,
+                worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT
             )
 
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
@@ -94,7 +95,8 @@
                     emb_test_counter_increment()
                     return 0  // Zero frames → sampler skips the write.
                 },
-                start_paused: false
+                start_paused: false,
+                worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT
             )
 
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
@@ -126,7 +128,8 @@
                     emb_test_counter_increment()
                     return -1
                 },
-                start_paused: false
+                start_paused: false,
+                worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT
             )
 
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
@@ -159,7 +162,8 @@
                     emb_test_counter_increment()
                     return 0
                 },
-                start_paused: false
+                start_paused: false,
+                worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT
             )
 
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)

@@ -235,14 +235,16 @@ made from the main thread and returns `NO_MAIN_THREAD` until then, which the eng
 `.samplerStartFailed(.noMainThread)`.
 
 The worker names itself `com.embrace.profiling.sampler` (`pthread_setname_np`) as its first act, then
-runs at `QOS_CLASS_USER_INTERACTIVE`, the main thread's own class. It holds the main thread suspended
-while it walks, so a worker preempted inside that window stalls the main thread with it; one tier lower,
-at `USER_INITIATED`, any runnable user-interactive thread outranked it, and on a loaded iPhone it lost most
-of its wake-ups and held the main thread suspended for up to 113 ms. It costs the main thread nothing to
-compete with: the main thread can't run while suspended, and the worker sleeps between samples
-([DECISIONS.md](DECISIONS.md) SA-17). A test-only switch (`emb_sampler_set_worker_policy_for_testing`)
-chooses `USER_INITIATED` or a realtime time-constraint policy instead, for the next start, to compare them;
-a policy the worker can't apply falls back to the default, and the worker records what it applied.
+applies the scheduling its config's `worker_policy` asks for, once, before its first sample. The default
+(0, `EMB_SAMPLER_WORKER_POLICY_DEFAULT`) and `REALTIME` are a realtime time-constraint policy: the sampling
+interval as its period, a 0.5 ms computation and a 1 ms constraint, over `QOS_CLASS_USER_INTERACTIVE`;
+`INTERACTIVE` is that QoS alone. The worker holds the main thread suspended while it walks, so a worker
+preempted inside that window stalls the main thread with it: on a loaded iPhone, `USER_INTERACTIVE` let
+suspensions reach 19 ms, where realtime stayed under 60 µs. Realtime is unusual for an SDK, so the caller
+chooses, from remote config, and `INTERACTIVE` is the kill switch. When the kernel refuses realtime the
+worker stays at `USER_INTERACTIVE` and logs it. It records the policy it applied, the kernel's answer, and
+whether the kernel demoted it to timeshare (a `THREAD_BASIC_INFO` check after each sample and at exit), in
+the stats below ([DECISIONS.md](DECISIONS.md) SA-17).
 
 Per tick, while the state is `RUNNING`:
 
@@ -258,14 +260,15 @@ Per tick, while the state is `RUNNING`:
 6. `thread_resume(main)`, then read `mach_absolute_time` again: the suspension's length.
 7. Update the counters (below), then, if at least one frame was captured, `emb_ring_buffer_write` with
    the thread state and flags (`IDLE`, `SWAPPED`, `TRUNCATED`, `EXTERNALLY_SUSPENDED`).
-8. Sleep until the next deadline, clamped to `[min interval, 2 x interval]` from now (drift
+8. A realtime worker checks whether the kernel has demoted it.
+9. Sleep until the next deadline, clamped to `[min interval, 2 x interval]` from now (drift
    recovery with a floor so catching up never degenerates into back-to-back sampling).
 
 If `thread_suspend` or `thread_resume` fails, or the ring write returns anything but OK, the sampler
 faults (section 7). `max_frames` above 1024 (`EMB_MAX_STACK_FRAMES`) is clamped in
 `emb_sampler_start`, which then checks the whole config with `emb_sampler_config_validate` (interval of
 at least 10 ms, `0 < min_sampling_interval_ms < sampling_interval_ms / 2`, `1 <= max_frames <= 1024`,
-`min_frames <= max_frames`). `ProfilingConfiguration` enforces the same rules, so through the Swift API
+`min_frames <= max_frames`, a known `worker_policy`). `ProfilingConfiguration` enforces the same rules, so through the Swift API
 a start never fails them. `start` does not check that `max_frames` fits the buffer; through the Swift
 API this cannot occur, because the smallest accepted buffer (just over 128 KB) dwarfs the largest
 record (16 bytes of header plus 1024 frames).
@@ -273,7 +276,8 @@ record (16 bytes of header plus 1024 frames).
 The worker counts what it does in process-global counters that `emb_sampler_get_stats` copies out
 (`emb_sampler_stats_t`): attempts, written and dropped samples, truncated walks, walk end reasons,
 suspension time (total, max, log2 histogram), interval overruns (ticks the drift floor pushed back),
-externally suspended samples and async frames walked. The worker is the only writer, every update is a
+externally suspended samples and async frames walked, and the worker's scheduling (requested and applied
+policy, the realtime `kern_return_t`, demoted samples, realtime at exit). The worker is the only writer, every update is a
 relaxed load and store made after `thread_resume`, and `emb_sampler_start` zeroes them before it
 resumes a new worker. A reader on another thread may see fields a sample apart
 ([DECISIONS.md](DECISIONS.md) SA-16).
@@ -727,8 +731,8 @@ A short list. [DECISIONS.md](DECISIONS.md) has the reasoning, the alternatives a
 - **Terminal `FAULTED` with deliberate leaks.** `pthread_join` on a worker that may be stuck is worse
   than leaking a few KB.
 - **Thread state captured before the suspend**, to keep the suspended window short.
-- **A `USER_INTERACTIVE` worker**, so the app's own user-interactive work cannot preempt it while it holds
-  the main thread suspended.
+- **A realtime worker by default, chosen by the caller**, so nothing at a QoS class can preempt it while it
+  holds the main thread suspended, with `USER_INTERACTIVE` as the remote-config kill switch and the fallback.
 - **Flat-frame `ProfilingResult`**: samples view one shared frame array, with no per-sample allocation.
 - **`CLOCK_MONOTONIC_RAW` timestamps**, consistent with the rest of the SDK.
 - **A fallback-walker hook in C** with a signature matching KSCrash's
@@ -750,8 +754,8 @@ A short list. [DECISIONS.md](DECISIONS.md) has the reasoning, the alternatives a
   file-backed start, finalize, list, recover and delete.
 - `EmbraceProfilingTestSupport` declares test-only C functions defined in the sampler module:
   `emb_sampler_reset_for_testing`, `emb_sampler_inject_fault_for_testing`,
-  `emb_sampler_set_main_thread_for_testing`, and `emb_sampler_set_worker_policy_for_testing` with its two
-  readers (in `emb_sampler.c`), accessors into the opaque ring buffer
+  `emb_sampler_set_main_thread_for_testing`, `emb_sampler_set_worker_realtime_refusal_for_testing` and
+  `emb_sampler_get_worker_realtime_parameters_for_testing` (in `emb_sampler.c`), accessors into the opaque ring buffer
   (`emb_ring_buffer_data_for_testing`, `emb_ring_buffer_next_seq_for_testing`,
   `emb_ring_buffer_set_write_pos_for_testing`, in `emb_ring_buffer.c`) and `emb_profile_store_reset`
   (in `emb_profile_store.c`). It also provides a helper thread the walker tests sample in place of the real main

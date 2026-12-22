@@ -37,7 +37,7 @@
         func test_start_withNullBuffer_returnsInvalidArgs() {
             let config = emb_sampler_config_t(
                 sampling_interval_ms: 100, min_sampling_interval_ms: 10,
-                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false)
+                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false, worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT)
             XCTAssertEqual(emb_sampler_start(nil, config, nil), EMB_SAMPLER_START_INVALID_ARGS)
         }
 
@@ -47,7 +47,7 @@
 
             let config = emb_sampler_config_t(
                 sampling_interval_ms: 0, min_sampling_interval_ms: 0,
-                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false)
+                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false, worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT)
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_INVALID_ARGS)
         }
 
@@ -57,7 +57,7 @@
 
             let config = emb_sampler_config_t(
                 sampling_interval_ms: 100, min_sampling_interval_ms: 10,
-                max_frames: 0, min_frames: 0, fallback_walker: nil, start_paused: false)
+                max_frames: 0, min_frames: 0, fallback_walker: nil, start_paused: false, worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT)
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_INVALID_ARGS)
         }
 
@@ -67,7 +67,7 @@
 
             let config = emb_sampler_config_t(
                 sampling_interval_ms: 100, min_sampling_interval_ms: 200,
-                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false)
+                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false, worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT)
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_INVALID_ARGS)
         }
 
@@ -77,7 +77,7 @@
 
             let config = emb_sampler_config_t(
                 sampling_interval_ms: 100, min_sampling_interval_ms: 0,
-                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false)
+                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false, worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT)
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_INVALID_ARGS)
         }
 
@@ -87,7 +87,7 @@
                         maxFrames: UInt32 = 128, minFrames: UInt32 = 0) -> emb_sampler_config_status_t {
                 var config = emb_sampler_config_t(
                     sampling_interval_ms: interval, min_sampling_interval_ms: minInterval,
-                    max_frames: maxFrames, min_frames: minFrames, fallback_walker: nil, start_paused: false)
+                    max_frames: maxFrames, min_frames: minFrames, fallback_walker: nil, start_paused: false, worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT)
                 return emb_sampler_config_validate(&config)
             }
 
@@ -118,7 +118,7 @@
 
             let config = emb_sampler_config_t(
                 sampling_interval_ms: 100, min_sampling_interval_ms: 10,
-                max_frames: 8, min_frames: 9, fallback_walker: nil, start_paused: false)
+                max_frames: 8, min_frames: 9, fallback_walker: nil, start_paused: false, worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT)
             var err: Int32 = -1
             XCTAssertEqual(emb_sampler_start(buf, config, &err), EMB_SAMPLER_START_INVALID_ARGS)
             XCTAssertEqual(err, 0, "err_out is set only for THREAD_CREATE_FAILED")
@@ -133,7 +133,7 @@
             func config(maxFrames: UInt32) -> emb_sampler_config_t {
                 emb_sampler_config_t(
                     sampling_interval_ms: 100, min_sampling_interval_ms: 10,
-                    max_frames: maxFrames, min_frames: 0, fallback_walker: nil, start_paused: false)
+                    max_frames: maxFrames, min_frames: 0, fallback_walker: nil, start_paused: false, worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT)
             }
             XCTAssertEqual(emb_sampler_start(buf, config(maxFrames: 2000), nil), EMB_SAMPLER_START_OK)
             XCTAssertTrue(waitForSamplerRunning())
@@ -157,7 +157,7 @@
 
             let config = emb_sampler_config_t(
                 sampling_interval_ms: 100, min_sampling_interval_ms: 10,
-                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false)
+                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false, worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT)
 
             XCTAssertFalse(emb_sampler_is_active())
 
@@ -175,7 +175,7 @@
 
             let config = emb_sampler_config_t(
                 sampling_interval_ms: 100, min_sampling_interval_ms: 10,
-                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false)
+                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false, worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT)
 
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
             XCTAssertTrue(waitForSamplerRunning(),
@@ -196,7 +196,7 @@
 
             let config = emb_sampler_config_t(
                 sampling_interval_ms: 100, min_sampling_interval_ms: 10,
-                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false)
+                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false, worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT)
 
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
             XCTAssertTrue(waitForSamplerRunning(),
@@ -205,7 +205,7 @@
             // Different config returns CONFIG_MISMATCH.
             let otherConfig = emb_sampler_config_t(
                 sampling_interval_ms: 200, min_sampling_interval_ms: 20,
-                max_frames: 64, min_frames: 0, fallback_walker: nil, start_paused: false)
+                max_frames: 64, min_frames: 0, fallback_walker: nil, start_paused: false, worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT)
             XCTAssertEqual(emb_sampler_start(buf, otherConfig, nil), EMB_SAMPLER_START_CONFIG_MISMATCH)
 
             emb_sampler_stop()
@@ -220,7 +220,7 @@
 
             let config = emb_sampler_config_t(
                 sampling_interval_ms: 100, min_sampling_interval_ms: 10,
-                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false)
+                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false, worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT)
 
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
             XCTAssertTrue(waitForSamplerRunning(),
@@ -246,7 +246,7 @@
 
             let config = emb_sampler_config_t(
                 sampling_interval_ms: 1000, min_sampling_interval_ms: 10,
-                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: true)
+                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: true, worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT)
 
             var sawBusy = false
             for _ in 0..<5 where !sawBusy {
@@ -285,7 +285,7 @@
 
             let config = emb_sampler_config_t(
                 sampling_interval_ms: 50, min_sampling_interval_ms: 10,
-                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false)
+                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false, worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT)
 
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
             XCTAssertTrue(waitForSamplerRunning())
@@ -328,7 +328,7 @@
 
             let config = emb_sampler_config_t(
                 sampling_interval_ms: 100, min_sampling_interval_ms: 10,
-                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false)
+                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false, worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT)
 
             // Rapidly start then stop, trying to catch STARTING state.
             // The worker thread may be in STARTING when stop() is called,
@@ -364,7 +364,7 @@
 
             let config = emb_sampler_config_t(
                 sampling_interval_ms: 100, min_sampling_interval_ms: 10,
-                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false)
+                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false, worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT)
 
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
             XCTAssertTrue(waitForSamplerRunning())
@@ -409,7 +409,7 @@
 
             let config = emb_sampler_config_t(
                 sampling_interval_ms: 100, min_sampling_interval_ms: 10,
-                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false)
+                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false, worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT)
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_FAULTED)
         }
 
@@ -443,7 +443,7 @@
 
             let config = emb_sampler_config_t(
                 sampling_interval_ms: 50, min_sampling_interval_ms: 10,
-                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false)
+                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false, worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT)
 
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
 
@@ -487,7 +487,7 @@
 
             let config = emb_sampler_config_t(
                 sampling_interval_ms: 10, min_sampling_interval_ms: 1,
-                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false)
+                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false, worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT)
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
 
             XCTAssertTrue(waitUntil { emb_sampler_get_state() == EMB_SAMPLER_FAULTED })
@@ -524,7 +524,7 @@
 
             let config = emb_sampler_config_t(
                 sampling_interval_ms: 10, min_sampling_interval_ms: 1,
-                max_frames: UInt32(EMB_MAX_STACK_FRAMES), min_frames: 0, fallback_walker: nil, start_paused: false)
+                max_frames: UInt32(EMB_MAX_STACK_FRAMES), min_frames: 0, fallback_walker: nil, start_paused: false, worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT)
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
 
             XCTAssertTrue(waitUntil { emb_sampler_get_state() == EMB_SAMPLER_FAULTED })
@@ -549,7 +549,7 @@
 
             let config = emb_sampler_config_t(
                 sampling_interval_ms: 100, min_sampling_interval_ms: 10,
-                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false)
+                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false, worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT)
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
 
             // Stop before defer destroys the buffer while the worker is still running.
@@ -578,7 +578,7 @@
 
             let config = emb_sampler_config_t(
                 sampling_interval_ms: 100, min_sampling_interval_ms: 10,
-                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false)
+                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false, worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT)
 
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
             XCTAssertTrue(waitForSamplerRunning())
@@ -610,7 +610,7 @@
 
             let config = emb_sampler_config_t(
                 sampling_interval_ms: 50, min_sampling_interval_ms: 10,
-                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false)
+                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false, worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT)
 
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
             XCTAssertTrue(waitForRecords(buf, atLeast: 2))
@@ -649,7 +649,7 @@
             // The drift floor must stay under half the interval (emb_sampler_config_validate).
             let config = emb_sampler_config_t(
                 sampling_interval_ms: 50, min_sampling_interval_ms: 10,
-                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false)
+                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false, worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT)
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
             let gotRecords = waitForRecords(buf, atLeast: 3)
             emb_sampler_stop()
@@ -687,7 +687,7 @@
             let intervalNs: UInt64 = 100_000_000
             let config = emb_sampler_config_t(
                 sampling_interval_ms: 100, min_sampling_interval_ms: 10,
-                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false)
+                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false, worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT)
 
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
             XCTAssertTrue(waitForRecords(buf, atLeast: 6), "Expected six samples within the timeout")
@@ -717,7 +717,7 @@
 
             let config = emb_sampler_config_t(
                 sampling_interval_ms: 50, min_sampling_interval_ms: 10,
-                max_frames: 64, min_frames: 0, fallback_walker: nil, start_paused: false)
+                max_frames: 64, min_frames: 0, fallback_walker: nil, start_paused: false, worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT)
 
             for _ in 0..<50 {
                 // start() may return BUSY if the previous session is still
@@ -748,7 +748,7 @@
             // Run at 100 Hz until 100 samples are in, about a second.
             let config = emb_sampler_config_t(
                 sampling_interval_ms: 10, min_sampling_interval_ms: 4,
-                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false)
+                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false, worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT)
 
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
             XCTAssertTrue(waitForRecords(buf, atLeast: 100, timeout: 10))
@@ -787,7 +787,7 @@
 
             let config = emb_sampler_config_t(
                 sampling_interval_ms: 50, min_sampling_interval_ms: 10,
-                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false)
+                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false, worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT)
 
             for cycle in 0..<5 {
                 // Reset the ring buffer between cycles so each starts clean.
@@ -852,7 +852,7 @@
 
             let config = emb_sampler_config_t(
                 sampling_interval_ms: 100, min_sampling_interval_ms: 10,
-                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false)
+                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false, worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT)
 
             // Start from main thread should re-resolve and succeed.
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
@@ -877,7 +877,7 @@
 
             let config = emb_sampler_config_t(
                 sampling_interval_ms: 100, min_sampling_interval_ms: 10,
-                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false)
+                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false, worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT)
 
             // Start from a background thread without cache should fail.
             let group = DispatchGroup()
@@ -911,7 +911,7 @@
             let config = emb_sampler_config_t(
                 sampling_interval_ms: 50, min_sampling_interval_ms: 10,
                 max_frames: 128, min_frames: 0, fallback_walker: nil,
-                start_paused: false)
+                start_paused: false, worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT)
 
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
             XCTAssertTrue(waitForSamplerRunning())
@@ -934,7 +934,7 @@
             let config = emb_sampler_config_t(
                 sampling_interval_ms: 50, min_sampling_interval_ms: 10,
                 max_frames: 128, min_frames: 0, fallback_walker: nil,
-                start_paused: true)
+                start_paused: true, worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT)
 
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
             XCTAssertTrue(waitForSamplerRunning())
@@ -958,7 +958,7 @@
             let config = emb_sampler_config_t(
                 sampling_interval_ms: 50, min_sampling_interval_ms: 10,
                 max_frames: 128, min_frames: 0, fallback_walker: nil,
-                start_paused: false)
+                start_paused: false, worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT)
 
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
             XCTAssertTrue(waitForSamplerRunning())
@@ -987,7 +987,7 @@
             let config = emb_sampler_config_t(
                 sampling_interval_ms: 50, min_sampling_interval_ms: 10,
                 max_frames: 128, min_frames: 0, fallback_walker: nil,
-                start_paused: true)
+                start_paused: true, worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT)
 
             XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
             XCTAssertTrue(waitForSamplerRunning())
