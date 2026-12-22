@@ -178,7 +178,7 @@ on for at most 10 ms). With `.inMemory` storage it does no filesystem I/O.
 
 ### Stopping and restarting
 
-`stop()` only asks the worker to exit. The worker exits within one sampling interval, and the sampler is
+`stop()` only asks the worker to exit. The worker exits within two sampling intervals, and the sampler is
 reaped when something polls `isActive` (or calls `start`). `isCapturing` goes `false` as soon as stopping
 begins, which is **not** the same as the worker being gone: it may still write to the buffer until
 `isActive` returns `false`.

@@ -41,6 +41,8 @@ static uintptr_t *g_stack_frames;          // Pre-allocated frame buffer.
 static uint64_t g_interval_ticks;          // Target ticks between samples.
 static uint64_t g_min_interval_ticks;      // Floor: smallest gap when recovering from drift.
 static uint64_t g_max_interval_ticks;      // Ceiling: safeguard against huge sleeps.
+static uint64_t g_jitter_ticks;            // Width of each wake-up's random delay past its deadline:
+                                           // the interval (see the worker loop).
 static thread_t g_main_thread;             // Mach port, resolved once at start.
 static const char *g_fault_reason;         // Human-readable fault reason (static string, never freed).
 static _Atomic int g_fault_kr = KERN_SUCCESS; // kern_return_t of the failed thread_suspend/thread_resume
@@ -209,7 +211,8 @@ static bool sampler_apply_worker_policy(emb_sampler_worker_policy_t policy)
     if (realtime_wanted) {
         // The time-constraint parameters, from the sampling interval and what one sample costs:
         // - period: the sampling interval (at least EMB_SAMPLER_MIN_INTERVAL_MS, 10 ms). The worker wakes once
-        //   per interval from mach_wait_until, and the period tells the scheduler to expect it that often. It is
+        //   per interval on average from mach_wait_until (each wake-up a random delay of up to an interval
+        //   past its deadline, SA-18), and the period tells the scheduler to expect it that often. It is
         //   fixed for the session (a different interval is a new session, which applies its own). An interval
         //   too long for 32-bit ticks (past about 179 s at Apple silicon's 125:3 timebase, 4.29 s at 1:1) asks
         //   for period 0, which the kernel reads as aperiodic, rather than a wrong period.
@@ -223,8 +226,8 @@ static bool sampler_apply_worker_policy(emb_sampler_worker_policy_t policy)
         //   computation at the constraint.
         // - preemptible: the worker may be preempted inside its computation as long as the constraint is met,
         //   so a slow sample can't hold a core.
-        // A paused worker still wakes once per period, reads the pause flag and sleeps again, a few us of its
-        // computation; it never spins.
+        // A paused worker still wakes once per period on average, reads the pause flag and sleeps again, a
+        // few us of its computation; it never spins.
         const uint64_t period_ns = (uint64_t)g_config.sampling_interval_ms * NS_PER_MS;
         const uint64_t constraint_ns = WORKER_RT_CONSTRAINT_NS < period_ns ? WORKER_RT_CONSTRAINT_NS : period_ns;
         const uint64_t computation_ns =
@@ -433,10 +436,21 @@ static inline bool sampler_checked_transition(int valid_from_mask, emb_sampler_s
     return false;
 }
 
-static inline uint64_t clamp_u64(uint64_t val, uint64_t min, uint64_t max) {
-    if (val < min) return min;
-    if (val > max) return max;
-    return val;
+/// xorshift64*: the worker's source for its wake-up jitter. No lock, no system call, never zero once
+/// seeded non-zero. Statistical quality is ample for spreading wake-ups; nothing here needs to be
+/// unpredictable.
+static inline uint64_t sampler_next_random(uint64_t *state) {
+    uint64_t x = *state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    return x * 0x2545F4914F6CDD1DULL;
+}
+
+/// A uniform value in [0, bound), or 0 when bound is 0.
+static inline uint64_t sampler_random_below(uint64_t *state, uint64_t bound) {
+    return (uint64_t)(((__uint128_t)sampler_next_random(state) * bound) >> 64);
 }
 
 /// The policy a config's worker_policy runs: DEFAULT is REALTIME. Configs compare by it, so a caller (remote
@@ -504,7 +518,15 @@ static void *sampler_thread_func(void *arg) {
 
     const emb_fallback_stack_walker_fn fallback_walker = g_config.fallback_walker;
 
+    // The schedule: one deadline per interval, without jitter. The worker wakes a random delay past each
+    // one (see the end of the loop), so its wake-ups are never in step with work paced by a timer.
+    // `jitter` is the current iteration's delay past its own deadline: 0 for the first, immediate sample.
     uint64_t next_deadline = mach_absolute_time();
+    uint64_t jitter = 0;
+    uint64_t jitter_state = 0;
+    while (jitter_state == 0) {
+        arc4random_buf(&jitter_state, sizeof(jitter_state));
+    }
 
     while (sampler_get_state() == EMB_SAMPLER_RUNNING) {
         // Pause check: if paused, skip the suspend+walk+write block but
@@ -667,17 +689,30 @@ static void *sampler_thread_func(void *arg) {
 
         next_deadline += g_interval_ticks;
 
-        // Clamp the sleep to [min, max] interval from now. If the deadline
-        // is too low (e.g. from a slow fallback walker), we'd end up doing
-        // back-to-back samples, starving the main thread of runtime. If too
-        // high, we could effectively lock up this worker thread.
+        // An overrun: this iteration ended more than (interval - min interval) after the wake-up it was
+        // scheduled for (its deadline plus its jitter), so the next deadline, kept at the same offset,
+        // would come sooner than the min interval from now. Re-anchor the schedule there instead of
+        // catching up with back-to-back samples, which would starve the main thread of runtime. A
+        // deadline too far ahead (a miscalculation) is pulled back so the worker can't sleep for good.
         uint64_t now = mach_absolute_time();
-        if (next_deadline < now + g_min_interval_ticks) {
+        if (next_deadline + jitter < now + g_min_interval_ticks) {
             stat_add(&g_stats.interval_overruns, 1);
+            next_deadline = now + g_min_interval_ticks - jitter;  // > 0: now + min > next_deadline + jitter
         }
-        next_deadline = clamp_u64(next_deadline, now + g_min_interval_ticks, now + g_max_interval_ticks);
+        if (next_deadline > now + g_max_interval_ticks) { next_deadline = now + g_max_interval_ticks; }
 
-        mach_wait_until(next_deadline);
+        // Wake a uniform random delay in [0, interval) past the deadline (DECISIONS.md SA-18), but never
+        // sooner than the min interval from now. Without the delay a worker that wakes on time, as a
+        // realtime one does to within microseconds, samples work paced by a timer or the display at the
+        // same phase every time and can miss it altogether: A2's asyncStream consumer, 150 us of every
+        // 1 ms, was in 1-5 of 801 samples at realtime against 64-133 at USER_INTERACTIVE. A delay
+        // across the whole interval puts each sample at a uniform point of its own interval, whatever
+        // the work's period; the floor nudges the few that would land within the min interval of the
+        // last one later. The deadlines stay one interval apart, so the mean rate is the interval's.
+        jitter = sampler_random_below(&jitter_state, g_jitter_ticks);
+        uint64_t wake = next_deadline + jitter;
+        if (wake < now + g_min_interval_ticks) { wake = now + g_min_interval_ticks; }
+        mach_wait_until(wake);
     }
 
     sampler_record_worker_policy_at_exit(realtime, worker_self);
@@ -837,9 +872,10 @@ emb_sampler_start_result_t emb_sampler_start(emb_ring_buffer_t *buffer, emb_samp
     g_min_interval_ticks =
         ((uint64_t)config.min_sampling_interval_ms * NS_PER_MS * timebase.denom)
         / timebase.numer;
-    // Upper bound: 2x target interval. Purely a safeguard against a bad
-    // deadline miscalculation producing a huge sleep.
+    // Upper bound on a deadline: 2x target interval from now (so a sleep of at most 3x with the jitter).
+    // Purely a safeguard against a bad deadline miscalculation producing a huge sleep.
     g_max_interval_ticks = 2 * g_interval_ticks;
+    g_jitter_ticks = g_interval_ticks;
     g_timebase_numer = timebase.numer;
     g_timebase_denom = timebase.denom;
 

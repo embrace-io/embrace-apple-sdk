@@ -692,6 +692,33 @@ sampler worker at USER_INTERACTIVE". Source: that commit, "Run the sampler's wor
 "Report realtime demotion as backgrounding and harden its tests" (the macOS measurements above were taken for
 it).
 
+### SA-18. Each wake-up comes a random delay past its deadline
+
+**Decision.** The worker keeps one deadline per interval, as before, and sleeps until a uniform random delay in
+`[0, interval)` past each one, but never less than the min interval from now. The random source is a per-session
+xorshift64* the worker seeds from `arc4random_buf` before its first sample.
+
+**Why.** A sampler that wakes at exact multiples of its interval samples anything paced by a timer, the display
+or an audio callback at the same phase every time, so it can over- or under-count that work without limit. A
+realtime worker (SA-17) wakes on time to within microseconds, which made it real: A2's `asyncStream` scenario,
+whose `@MainActor` consumer spends about 150 µs of each 1 ms element on the main thread, had the consumer in 1-5
+of 801 samples at realtime and 64-133 at `USER_INTERACTIVE`, whose wake-up latency spread its phase by accident
+(iOS 27.3 simulator, same code, only the policy changed). With the delay, realtime had it in 123-138 of 800, the
+15% its duty cycle predicts. A delay across the whole interval puts each sample at a uniform point of its own
+interval, so a share of samples estimates a share of time whatever the work's period; only the floor, which moves
+a wake-up that would land within the min interval of the last one later, skews it, slightly.
+
+**How.** The deadlines advance one interval at a time, so the mean rate is the interval's. An overrun keeps its
+meaning: an iteration that ends more than `interval - min interval` after the wake-up it was scheduled for (its
+deadline plus its delay) counts, and the schedule is re-anchored so the next deadline, at the same offset, is the
+min interval from now, rather than catching up with back-to-back samples. A late wake-up alone no longer counts,
+as it would if the check compared the bare deadline with now. The floor on each wake-up keeps them at least the
+min interval apart (the promise `pause` makes). Consecutive gaps range over `[min interval, 2 x interval)`, so a
+stop or a pause is seen within two intervals, not one. The realtime period stays the interval, the average
+arrival rate.
+
+**Status.** In effect. Source: commit "Jitter the sampler's wake-ups so it can't lock to periodic work".
+
 ## 4. Swift engine
 
 ### EN-1. A CAS gate guards engine state, never `os_unfair_lock`

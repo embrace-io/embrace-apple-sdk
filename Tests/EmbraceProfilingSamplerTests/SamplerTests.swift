@@ -237,7 +237,8 @@
         /// the worker is reaped the next start is a fresh session and returns OK.
         ///
         /// A paused worker with a 1 s interval sleeps in mach_wait_until after its first tick and only
-        /// sees the stop when it wakes, which holds STOPPING open for about a second. A stop that lands in
+        /// sees the stop when it wakes, which holds STOPPING open for up to about two seconds (the wake-up
+        /// comes up to an interval past its deadline). A stop that lands in
         /// the microseconds between that first tick and the sleep ends STOPPING at once instead, and the
         /// start then wins a fresh session (OK); such a cycle is stopped and retried.
         func test_start_whileStopping_returnsBusy_thenOKOnceReaped() {
@@ -698,15 +699,47 @@
             guard timestamps.count >= 6 else {
                 return XCTFail("Expected at least 6 samples, got \(timestamps.count)")
             }
-            let gaps = zip(timestamps.dropFirst(), timestamps).map { $0.0 - $0.1 }.sorted()
-            let median = gaps[gaps.count / 2]
+            // The deadlines are one interval apart and each wake-up comes up to 100 ms past its own
+            // (SA-18), so single gaps range from 10 to 200 ms, but the first sample is immediate and
+            // the mean over the span is within 100 ms / (count - 1) above the interval; a loaded
+            // runner only lengthens it, hence the wide upper bound.
+            let mean = (timestamps.last! - timestamps.first!) / UInt64(timestamps.count - 1)
+            XCTAssertGreaterThanOrEqual(mean, intervalNs * 8 / 10,
+                "Mean gap \(mean) ns is well below the 100 ms interval")
+            XCTAssertLessThanOrEqual(mean, intervalNs * 3,
+                "Mean gap \(mean) ns is far above the 100 ms interval")
+        }
 
-            // The worker sleeps to a deadline one interval after the last, so the median gap is the
-            // interval; a loaded runner only lengthens it, hence the wide upper bound.
-            XCTAssertGreaterThanOrEqual(median, intervalNs * 8 / 10,
-                "Median gap \(median) ns is well below the 100 ms interval")
-            XCTAssertLessThanOrEqual(median, intervalNs * 3,
-                "Median gap \(median) ns is far above the 100 ms interval")
+        func test_wakeUpsAreJittered_andKeepTheFloor() {
+            let buf = makeBuffer()
+            defer { emb_ring_buffer_destroy(buf) }
+
+            // 10 ms with a 1 ms floor: each wake-up comes up to 10 ms past its deadline, so gaps
+            // spread over 1-20 ms with a standard deviation near 4 ms. A worker that wakes on time
+            // (realtime, the default) has one in the tens of microseconds, and never a gap far below
+            // the interval.
+            let config = emb_sampler_config_t(
+                sampling_interval_ms: 10, min_sampling_interval_ms: 1,
+                max_frames: 128, min_frames: 0, fallback_walker: nil, start_paused: false, worker_policy: EMB_SAMPLER_WORKER_POLICY_DEFAULT)
+
+            XCTAssertEqual(emb_sampler_start(buf, config, nil), EMB_SAMPLER_START_OK)
+            XCTAssertTrue(waitForRecords(buf, atLeast: 80), "Expected 80 samples within the timeout")
+            emb_sampler_stop()
+            _ = waitForSamplerToStop()
+
+            let timestamps = testReadRange(buf, 0, UInt64.max).map { Double($0.timestamp_ns) / 1e6 }
+            guard timestamps.count >= 80 else {
+                return XCTFail("Expected at least 80 samples, got \(timestamps.count)")
+            }
+            let gaps = zip(timestamps.dropFirst(), timestamps).map { $0.0 - $0.1 }
+            let mean = gaps.reduce(0, +) / Double(gaps.count)
+            let deviation = (gaps.map { ($0 - mean) * ($0 - mean) }.reduce(0, +) / Double(gaps.count)).squareRoot()
+            XCTAssertGreaterThan(deviation, 1.5, "gaps barely vary (sd \(deviation) ms): the wake-ups are not jittered")
+            // One gap in eight is under 5 ms, so 79 gaps all above it happen about once in 40,000 runs;
+            // without jitter, none would be under it.
+            XCTAssertLessThan(gaps.min() ?? .infinity, 5, "no gap is far below the 10 ms interval: the wake-ups are not jittered")
+            // Wake-ups are at least the floor apart; the sample's timestamp is read a few us after waking.
+            XCTAssertGreaterThanOrEqual(gaps.min() ?? 0, 0.9, "a gap of \(gaps.min() ?? 0) ms is below the 1 ms floor")
         }
 
         // MARK: - Stress / edge cases
