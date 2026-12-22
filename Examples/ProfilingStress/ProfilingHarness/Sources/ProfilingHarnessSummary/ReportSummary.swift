@@ -440,17 +440,19 @@
         }
 
         /// The engine's default worker policy (its DECISIONS.md SA-17), which a run gets when it asks for none.
-        static let engineDefaultWorkerPolicy = WorkerPolicy.interactive
+        static let engineDefaultWorkerPolicy = WorkerPolicy.realtime
 
         /// The architecture, with the engine worker's scheduling when the run asked for a policy other than the engine's
-        /// default or did not get the one it asked for, so runs under different policies get cells of their own. A run
-        /// at the engine's default, asked for or not, gets none.
+        /// default or did not get the one it asked for (realtime refused, so the worker ran `interactive`), so runs under
+        /// different policies get cells of their own. A run at the engine's default, asked for or not, gets none.
         static func architectureLabel(_ report: HarnessReport) -> String {
-            guard let policy = report.run.workerPolicy, let requested = policy.requested else { return report.app.architecture }
-            if let applied = policy.applied, applied != requested {
-                return "\(report.app.architecture) (worker \(requested.rawValue), applied \(applied.rawValue))"
+            guard let policy = report.run.workerPolicy else { return report.app.architecture }
+            let expected = policy.requested ?? engineDefaultWorkerPolicy
+            if let applied = policy.applied, applied.rawValue != expected.rawValue {
+                let asked = policy.requested?.rawValue ?? "default"
+                return "\(report.app.architecture) (worker \(asked), applied \(applied.rawValue))"
             }
-            return requested == engineDefaultWorkerPolicy ? report.app.architecture : "\(report.app.architecture) (worker \(requested.rawValue))"
+            return expected == engineDefaultWorkerPolicy ? report.app.architecture : "\(report.app.architecture) (worker \(expected.rawValue))"
         }
 
         static func deviceLabel(_ device: DeviceInfo) -> String {

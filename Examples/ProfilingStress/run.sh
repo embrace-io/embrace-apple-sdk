@@ -8,7 +8,7 @@
 #
 #   run.sh <app> <scenario|all> [--sim <udid> | --device <udid>] [--repeat n] [--duration s] [--interval-ms n]
 #          [--storage memory|file] [--config <json>] [--crash-kind sigkill|abort] [--seed n]
-#          [--worker-policy initiated|interactive|realtime] [--timeout s] [--out <dir>]
+#          [--worker-policy realtime|interactive] [--timeout s] [--out <dir>]
 #   run.sh build-xcframework [--out <dir>] [--platforms ios,ios-simulator,tvos,tvos-simulator,macos]
 #   run.sh summarize <dir> [--json] [--known-finding <scenario>]...
 #   run.sh scenarios
@@ -68,8 +68,8 @@ Run options:
   --config <json>       -ProfConfig, any ProfilingConfiguration field
   --crash-kind <kind>   -ProfCrashKind sigkill|abort, for crashMidSession
   --seed <n>            -ProfSeed
-  --worker-policy <p>   -ProfWorkerPolicy initiated|interactive|realtime: how the engine's worker is scheduled,
-                        to compare policies (default: none, so the engine runs its default, interactive)
+  --worker-policy <p>   -ProfWorkerPolicy realtime|interactive: how the engine's worker is scheduled, to compare
+                        policies (default: none, so the engine runs its default, realtime)
   --timeout <s>         stop a run after this many seconds (default: the duration plus 120, for the launch and the
                         teardown, which don't grow with the duration)
   --out <dir>           where runs go (default: Examples/ProfilingStress/out/<UTC time>); one directory per run
@@ -776,7 +776,7 @@ run_app() {
             --config) check_value "$1" $# "${2:-}" any; OPT_CONFIG=$2; shift 2 ;;
             --crash-kind) check_value "$1" $# "${2:-}" "sigkill|abort"; OPT_CRASH_KIND=$2; shift 2 ;;
             --seed) check_value "$1" $# "${2:-}" uint; OPT_SEED=$(decimal "$2"); shift 2 ;;
-            --worker-policy) check_value "$1" $# "${2:-}" "initiated|interactive|realtime"; OPT_WORKER_POLICY=$2; shift 2 ;;
+            --worker-policy) check_value "$1" $# "${2:-}" "realtime|interactive"; OPT_WORKER_POLICY=$2; shift 2 ;;
             --timeout) check_value "$1" $# "${2:-}" positive; OPT_TIMEOUT=$(decimal "$2"); shift 2 ;;
             --out) check_value "$1" $# "${2:-}" any; out=$2; shift 2 ;;
             -h | --help) usage; exit 0 ;;

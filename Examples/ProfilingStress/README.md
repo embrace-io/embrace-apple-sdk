@@ -267,7 +267,7 @@ Examples/ProfilingStress/run.sh SampleApp crashMidSession --repeat 20
 Examples/ProfilingStress/run.sh path/to/Other.app lockStorm --device <udid>
 Examples/ProfilingStress/run.sh path/to/MacApp.app idle          # macOS: runs the executable
 Examples/ProfilingStress/run.sh SampleApp idle --device <udid> --duration 1000 --interval-ms 10   # a long run
-Examples/ProfilingStress/run.sh SampleApp cpuContention --repeat 3 --worker-policy initiated      # another worker policy
+Examples/ProfilingStress/run.sh SampleApp cpuContention --repeat 3 --worker-policy interactive    # another worker policy
 ```
 
 A **long run** (`--duration 1000 --interval-ms 10`, about 100,000 samples) is for the suspension tail: the report's
@@ -275,8 +275,9 @@ p99.9, and the histogram's counts over 1 ms and 16 ms. The default timeout, the 
 launch and the teardown take seconds whatever the duration, and the runner's memory and its report stay bounded
 (the harness's own long runs, `RealRunTests.test_longRun_*`, check both).
 
-**`--worker-policy initiated|interactive|realtime`** passes `-ProfWorkerPolicy`, so the engine's worker runs under
-that policy instead of the engine's default, `interactive`, to compare them. Without it run.sh asks for none.
+**`--worker-policy realtime|interactive`** passes `-ProfWorkerPolicy`, so the engine's worker runs under that policy
+(`ProfilingConfiguration.workerPolicy`) instead of the engine's default, `realtime`, to compare them. Without it
+run.sh asks for none.
 
 - **The app** is `SampleApp`, which run.sh finds in `DerivedData/Build/Products` at the repository root (or in
   `$PROFHARNESS_DERIVED_DATA`), or a path: an iOS or tvOS `.app` for `--sim` and `--device`, a macOS `.app`,
@@ -337,9 +338,10 @@ the directory, counts each run once, and prints a Markdown table: one row per ar
 column per scenario, each cell `pass`, `FAIL` (or another result), or `2/3 pass` for repeated runs. A details
 table follows with the sample count, the suspension p99 and max, the suspension p99.9, the marker hit rate against
 its duty cycle, the share of walks reaching `main`, F1 stalls and the failure reasons. `--json` prints the same as JSON.
-A run that asked for a worker policy other than the engine's default (`--worker-policy initiated` or `realtime`), or
-didn't get the one it asked for, carries it in its architecture (`native-swiftui-sample (worker initiated)`,
-`... (worker realtime, applied interactive)`), so runs under different policies get cells of their own; a run at the
+A run that asked for a worker policy other than the engine's default (`--worker-policy interactive`), or didn't get
+the one it asked for, carries it in its architecture (`native-swiftui-sample (worker interactive)`,
+`... (worker realtime, applied interactive)`, or `(worker default, applied interactive)` when the engine's default
+realtime was refused), so runs under different policies get cells of their own; a run at the
 engine's default carries none. A run
 is counted once: every report under a run's directory is that run's, and when the report its `run.json` names
 doesn't decode, the newest decodable report of its scenario there stands in for it.
@@ -379,7 +381,7 @@ it.
   the `profiling-harness-reports` artifact. Its verdict is summarize's, with the scenarios in the workflow's
   `KNOWN_FINDINGS` passed as `--known-finding`. The list is empty today. cpuContention was on it while the
   profiler's worker ran at `USER_INITIATED` and its `USER_INTERACTIVE` burners starved it; since the worker runs
-  at `USER_INTERACTIVE` (the engine's DECISIONS.md SA-17) it passes, and a failure of it fails the job.
+  realtime by default (the engine's DECISIONS.md SA-17) it passes, and a failure of it fails the job.
   The job fails when run.sh exits 2 (a setup error), when summarize exits non-zero (a run failed other than as
   a known finding, or summarize itself failed), or when run.sh and summarize disagree other than over known
   findings: the runs run.sh didn't pass must be just the known-finding runs summarize counted, one run per

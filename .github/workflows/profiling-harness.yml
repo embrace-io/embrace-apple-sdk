@@ -42,8 +42,8 @@ jobs:
       DURATION: ${{ inputs.duration || '10' }}
       SAMPLE_APP_DIR: ./Examples/ProfilingStress/SampleApp
       # Scenarios whose failing report is a known finding, not a nightly failure. Space-separated; none today.
-      # cpuContention was one until the profiler's worker moved to USER_INTERACTIVE (the engine's DECISIONS.md
-      # SA-17), under which it passes.
+      # cpuContention was one until the profiler's worker moved to realtime by default (the engine's
+      # DECISIONS.md SA-17), under which it passes.
       KNOWN_FINDINGS: ""
       # tuist.zip from https://github.com/tuist/tuist/releases, checked against its SHASUMS256.txt.
       TUIST_VERSION: "4.220.0"
