@@ -18,19 +18,17 @@
         case abort
     }
 
-    /// How the engine's worker thread is scheduled: the `-ProfWorkerPolicy` launch argument, through the engine's
-    /// test-only switch, to compare policies. Without one, a run leaves the engine at its own default, `interactive`
-    /// (the engine's DECISIONS.md SA-17).
+    /// How the engine's worker thread is scheduled: the `-ProfWorkerPolicy` launch argument, passed to the engine as
+    /// `ProfilingConfiguration.workerPolicy`, to compare policies. Without one, a run leaves the choice to the engine,
+    /// whose default is `realtime` (the engine's DECISIONS.md SA-17); `interactive` is no longer the default.
     public enum WorkerPolicy: String, Codable, CaseIterable, Sendable, SchemaEnum {
-        /// `QOS_CLASS_USER_INITIATED`, one tier below the main thread.
-        case initiated
-        /// `QOS_CLASS_USER_INTERACTIVE`, the main thread's QoS and the engine's default.
-        case interactive
-        /// A time-constraint (realtime) policy on the worker's Mach thread.
+        /// A time-constraint (realtime) policy on the worker's Mach thread, the engine's default.
         case realtime
+        /// `QOS_CLASS_USER_INTERACTIVE`, the main thread's QoS: the engine's kill switch for realtime.
+        case interactive
     }
 
-    /// The fields of `-ProfConfig <json>`: any `ProfilingConfiguration` field, by its Swift name, and `workerPolicy`.
+    /// The fields of `-ProfConfig <json>`: any `ProfilingConfiguration` field, by its Swift name.
     public struct ConfigurationOverrides: Codable, Equatable, Sendable {
         /// The keys `-ProfConfig` accepts; any other is an error, not silently ignored.
         public static let keys: Set<String> = ["samplingIntervalMs", "minSamplingIntervalMs", "maxFramesPerSample", "bufferCapacityBytes", "workerPolicy"]
@@ -39,7 +37,7 @@
         public var minSamplingIntervalMs: UInt32?
         public var maxFramesPerSample: UInt32?
         public var bufferCapacityBytes: UInt32?
-        /// Not a `ProfilingConfiguration` field: the engine's test-only worker scheduling (``WorkerPolicy``).
+        /// `ProfilingConfiguration.workerPolicy` (``WorkerPolicy``); nil leaves it to the engine (realtime).
         public var workerPolicy: WorkerPolicy?
 
         public init(
@@ -137,7 +135,7 @@
         public static let defaultDurationSeconds: Double = 10
 
         /// The worker policy the run asks for: `-ProfWorkerPolicy`, then `-ProfConfig`'s. Nil asks for none, so the
-        /// engine runs its own default.
+        /// engine runs its own default, realtime.
         public var resolvedWorkerPolicy: WorkerPolicy? { workerPolicy ?? configOverrides.workerPolicy }
 
         public init(
@@ -158,14 +156,16 @@
             self.workerPolicy = workerPolicy
         }
 
-        /// The engine configuration: the engine's defaults, then `-ProfConfig`, then `-ProfIntervalMs`.
+        /// The engine configuration: the engine's defaults, then `-ProfConfig`, then `-ProfIntervalMs` and
+        /// `-ProfWorkerPolicy`. No worker policy leaves `workerPolicy` nil, the engine's default (realtime).
         public func configuration() throws -> ProfilingConfiguration {
             let interval = samplingIntervalMs ?? configOverrides.samplingIntervalMs ?? ProfilingConfiguration.default.samplingIntervalMs
             return try ProfilingConfiguration(
                 samplingIntervalMs: interval,
                 minSamplingIntervalMs: configOverrides.minSamplingIntervalMs,
                 maxFramesPerSample: configOverrides.maxFramesPerSample ?? ProfilingConfiguration.default.maxFramesPerSample,
-                bufferCapacityBytes: configOverrides.bufferCapacityBytes ?? ProfilingConfiguration.default.bufferCapacityBytes)
+                bufferCapacityBytes: configOverrides.bufferCapacityBytes ?? ProfilingConfiguration.default.bufferCapacityBytes,
+                workerPolicy: resolvedWorkerPolicy?.engineValue)
         }
 
         // MARK: Parsing

@@ -188,33 +188,51 @@
         public var workerPolicy: WorkerPolicyReport?
     }
 
-    /// The engine worker's scheduling for the run: what the run asked for through the engine's test-only switch, and
-    /// what the worker applied.
+    /// The scheduling the engine's worker ran under (the engine's `ProfilingEngine.AppliedWorkerPolicy`).
+    public enum AppliedWorkerPolicy: String, Codable, CaseIterable, Sendable, SchemaEnum {
+        /// The realtime time-constraint policy.
+        case realtime
+        /// `QOS_CLASS_USER_INTERACTIVE`: asked for, or what the worker fell back to when the kernel refused realtime.
+        case interactive
+        /// The worker could set neither, so it ran with the scheduling it was created with. Not expected.
+        case unchanged
+    }
+
+    /// The engine worker's scheduling for the run: what the run asked for through `ProfilingConfiguration.workerPolicy`,
+    /// and what the worker applied, read from the engine's statistics. The engine's default is realtime, not
+    /// interactive.
     public struct WorkerPolicyReport: Codable, Equatable, Sendable {
-        /// The policy the run asked for. Absent when it asked for none, so the engine ran its own default.
+        /// The policy the run asked for. Absent when it asked for none, so the engine ran its own default, realtime.
         public var requested: WorkerPolicy?
-        /// What the worker applied: the request, the engine's default for no request, or the default when the engine
-        /// could not apply the request. Absent when no worker of this run applied one (the engine never started).
-        public var applied: WorkerPolicy?
-        /// `thread_policy_set`'s `kern_return_t` for a realtime request (0 is `KERN_SUCCESS`).
+        /// What the worker applied: the request (realtime for no request), `interactive` when the kernel refused
+        /// realtime (``realtimeKernReturn`` says why), or `unchanged` when the worker could set neither. Absent when no
+        /// worker of this run applied one (the engine never started).
+        public var applied: AppliedWorkerPolicy?
+        /// `thread_policy_set`'s `kern_return_t` for a realtime request, explicit or the default (0 is `KERN_SUCCESS`).
         public var realtimeKernReturn: Int?
         /// For an applied realtime policy, whether the worker was still scheduled as realtime when it exited; false
-        /// means it ran timeshare then (the kernel had demoted it). One reading at exit, so a demotion the kernel
-        /// lifted before then doesn't show. Absent when not known.
+        /// means it ran timeshare then (the kernel had demoted it, most likely because the app was in the
+        /// background). One reading at exit, so a demotion the kernel lifted before then doesn't show. Absent when
+        /// not known.
         public var realtimeAtExit: Bool?
+        /// For an applied realtime policy, the samples after which the worker found the kernel had demoted it to
+        /// timeshare (the engine's `workerRealtimeDemotedSamples`). Most likely the app was in the background.
+        public var realtimeDemotedSamples: UInt64?
         /// The time-constraint parameters the worker asked for, for a realtime request.
         public var realtimePeriodNanoseconds: UInt64?
         public var realtimeComputationNanoseconds: UInt64?
         public var realtimeConstraintNanoseconds: UInt64?
 
         public init(
-            requested: WorkerPolicy? = nil, applied: WorkerPolicy? = nil, realtimeKernReturn: Int? = nil, realtimeAtExit: Bool? = nil,
-            realtimePeriodNanoseconds: UInt64? = nil, realtimeComputationNanoseconds: UInt64? = nil, realtimeConstraintNanoseconds: UInt64? = nil
+            requested: WorkerPolicy? = nil, applied: AppliedWorkerPolicy? = nil, realtimeKernReturn: Int? = nil, realtimeAtExit: Bool? = nil,
+            realtimeDemotedSamples: UInt64? = nil, realtimePeriodNanoseconds: UInt64? = nil, realtimeComputationNanoseconds: UInt64? = nil,
+            realtimeConstraintNanoseconds: UInt64? = nil
         ) {
             self.requested = requested
             self.applied = applied
             self.realtimeKernReturn = realtimeKernReturn
             self.realtimeAtExit = realtimeAtExit
+            self.realtimeDemotedSamples = realtimeDemotedSamples
             self.realtimePeriodNanoseconds = realtimePeriodNanoseconds
             self.realtimeComputationNanoseconds = realtimeComputationNanoseconds
             self.realtimeConstraintNanoseconds = realtimeConstraintNanoseconds
@@ -533,8 +551,8 @@
                 startedAt: "2026-12-17T11:59:49.600Z", endedAt: "2026-12-17T12:00:00.000Z", exitWhenDone: true,
                 crashKind: .sigkill, seed: 42, optionsSource: "arguments",
                 workerPolicy: WorkerPolicyReport(
-                    requested: .realtime, applied: .realtime, realtimeKernReturn: 0, realtimeAtExit: true, realtimePeriodNanoseconds: 10_000_000,
-                    realtimeComputationNanoseconds: 500_000, realtimeConstraintNanoseconds: 1_000_000)),
+                    requested: .realtime, applied: .realtime, realtimeKernReturn: 0, realtimeAtExit: true, realtimeDemotedSamples: 0,
+                    realtimePeriodNanoseconds: 10_000_000, realtimeComputationNanoseconds: 500_000, realtimeConstraintNanoseconds: 1_000_000)),
             statistics: EngineStatisticsReport(
                 samplesAttempted: 1000, samplesWritten: 1000, samplesDroppedEmpty: 0, walksTruncated: 0,
                 walkEndReasons: ["nullFramePointer": 1000],

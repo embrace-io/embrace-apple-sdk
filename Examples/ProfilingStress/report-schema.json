@@ -416,9 +416,9 @@
           "properties" : {
             "applied" : {
               "enum" : [
-                "initiated",
+                "realtime",
                 "interactive",
-                "realtime"
+                "unchanged"
               ],
               "type" : "string"
             },
@@ -431,6 +431,9 @@
             "realtimeConstraintNanoseconds" : {
               "type" : "integer"
             },
+            "realtimeDemotedSamples" : {
+              "type" : "integer"
+            },
             "realtimeKernReturn" : {
               "type" : "integer"
             },
@@ -439,9 +442,8 @@
             },
             "requested" : {
               "enum" : [
-                "initiated",
-                "interactive",
-                "realtime"
+                "realtime",
+                "interactive"
               ],
               "type" : "string"
             }

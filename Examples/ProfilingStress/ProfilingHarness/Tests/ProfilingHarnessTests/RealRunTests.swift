@@ -168,7 +168,7 @@
             XCTAssertEqual(report.scenarioChecks.map(\.name), ["idleMainThread"])
             XCTAssertEqual(report.failureReasons, [])
             XCTAssertTrue(report.passed)
-            XCTAssertEqual(report.run.workerPolicy, WorkerPolicyReport(requested: nil, applied: .interactive), "no request: the engine's default")
+            try assertRealtimeReported(report.run.workerPolicy, requested: nil)
             // 3 s at 10 ms: the invariants already hold the count to 150...332.
             XCTAssertGreaterThanOrEqual(report.statistics?.samplesWritten ?? 0, 150)
             XCTAssertFalse(report.statistics?.externallySuspendedSubWindows.isEmpty ?? true)
@@ -179,26 +179,40 @@
             XCTAssertEqual(try JSONDecoder().decode(HarnessReport.self, from: Data(contentsOf: url)), report)
         }
 
-        /// Each worker policy reaches the engine before it starts, and the report says what the worker applied. Realtime
-        /// may be refused (then the worker runs the default, USER_INTERACTIVE, and the report says why).
+        /// A realtime worker policy, asked for or the engine's default, as the report records it. The kernel may refuse
+        /// realtime; the worker then runs USER_INTERACTIVE, and the report says why.
+        private func assertRealtimeReported(_ report: WorkerPolicyReport?, requested: WorkerPolicy?, file: StaticString = #filePath, line: UInt = #line) throws {
+            let policy = try XCTUnwrap(report, file: file, line: line)
+            print("PROFHARNESS_TEST_WORKER_POLICY \(policy)")
+            XCTAssertEqual(policy.requested, requested, file: file, line: line)
+            XCTAssertEqual(policy.applied, policy.realtimeKernReturn == 0 ? .realtime : .interactive, file: file, line: line)
+            XCTAssertEqual(policy.realtimePeriodNanoseconds, 10_000_000, file: file, line: line)
+            XCTAssertEqual(policy.realtimeComputationNanoseconds, 500_000, file: file, line: line)
+            XCTAssertEqual(policy.realtimeConstraintNanoseconds, 1_000_000, file: file, line: line)
+            if policy.applied == .realtime {
+                XCTAssertNotNil(policy.realtimeAtExit, file: file, line: line)
+                XCTAssertNotNil(policy.realtimeDemotedSamples, file: file, line: line)
+            } else {
+                XCTAssertNil(policy.realtimeDemotedSamples, file: file, line: line)
+            }
+        }
+
+        /// Each worker policy reaches the engine in the configuration it starts with, and the report says what the
+        /// worker applied. Without a request the engine runs realtime, its default; interactive is no longer the
+        /// default.
         func test_workerPolicy_isAppliedAndReported() throws {
-            let initiated = try run("idle", seconds: 2, workerPolicy: .initiated).report
-            try assertSane(initiated)
-            XCTAssertEqual(initiated.run.workerPolicy, WorkerPolicyReport(requested: .initiated, applied: .initiated))
+            let interactive = try run("idle", seconds: 2, workerPolicy: .interactive).report
+            try assertSane(interactive)
+            XCTAssertEqual(interactive.run.workerPolicy, WorkerPolicyReport(requested: .interactive, applied: .interactive))
+
+            // The next run without a policy is back to the engine's default, whatever the run before it asked for.
+            let standard = try run("idle", seconds: 2).report
+            try assertSane(standard)
+            try assertRealtimeReported(standard.run.workerPolicy, requested: nil)
 
             let realtime = try run("idle", seconds: 2, workerPolicy: .realtime).report
             try assertSane(realtime)
-            let policy = try XCTUnwrap(realtime.run.workerPolicy)
-            print("PROFHARNESS_TEST_WORKER_POLICY \(policy)")
-            XCTAssertEqual(policy.requested, .realtime)
-            XCTAssertEqual(policy.applied, policy.realtimeKernReturn == 0 ? .realtime : .interactive)
-            XCTAssertEqual(policy.realtimePeriodNanoseconds, 10_000_000)
-            XCTAssertEqual(policy.realtimeComputationNanoseconds, 500_000)
-            XCTAssertEqual(policy.realtimeConstraintNanoseconds, 1_000_000)
-            if policy.applied == .realtime { XCTAssertNotNil(policy.realtimeAtExit) }
-
-            // The next run without a policy is back to the engine's default, whatever the run before it asked for.
-            XCTAssertEqual(try run("idle", seconds: 1).report.run.workerPolicy, WorkerPolicyReport(requested: nil, applied: .interactive))
+            try assertRealtimeReported(realtime.run.workerPolicy, requested: .realtime)
         }
 
         func test_marker_hitRateMeetsTheBudget() throws {
@@ -689,10 +703,11 @@
             print(
                 String(
                     format:
-                        "PROFHARNESS_POLICY_COMPARISON %@ requested=%@ applied=%@ kr=%@ atExit=%@ samples=%llu nominal=%.0f meanUs=%.1f p99Us=%.0f p999Us=%.0f "
+                        "PROFHARNESS_POLICY_COMPARISON %@ requested=%@ applied=%@ kr=%@ atExit=%@ demoted=%@ samples=%llu nominal=%.0f meanUs=%.1f p99Us=%.0f p999Us=%.0f "
                         + "maxUs=%.1f over1ms=%llu over16ms=%llu suspensions=%llu overruns=%llu maxReplyMs=%.1f stalls=%d f1=%d passed=%@",
                     report.run.scenario, policy?.requested?.rawValue ?? "default", policy?.applied?.rawValue ?? "-",
                     policy?.realtimeKernReturn.map { "\($0)" } ?? "-", policy?.realtimeAtExit.map { "\($0)" } ?? "-",
+                    policy?.realtimeDemotedSamples.map { "\($0)" } ?? "-",
                     statistics?.samplesWritten ?? 0, report.invariants.expectedSampleCount?.nominal ?? 0,
                     Double(suspension?.meanNanoseconds ?? 0) / 1000, Double(suspension?.p99Nanoseconds ?? 0) / 1000,
                     Double(suspension?.p999Nanoseconds ?? 0) / 1000, Double(suspension?.maxNanoseconds ?? 0) / 1000, over1ms, over16ms,
@@ -700,13 +715,13 @@
                     report.watchdog.suspendedStallCount, report.passed ? "yes" : "no"))
         }
 
-        /// cpuContention for 10 s at 10 ms at the engine's default (no request) and under each other worker policy,
+        /// cpuContention for 10 s at 10 ms at the engine's default (no request, realtime) and under each worker policy,
         /// `PROFHARNESS_POLICY_COMPARISON_REPEATS` times (default 2). Only what must hold whatever the policy is
         /// asserted; the numbers are the result.
         func test_policyComparison_cpuContention_underEachPolicy() throws {
             try XCTSkipUnless(Self.policyComparisonEnabled, Self.policyComparisonSkip)
             let repeats = ProcessInfo.processInfo.environment["PROFHARNESS_POLICY_COMPARISON_REPEATS"].flatMap(Int.init) ?? 2
-            for policy in [WorkerPolicy?.none, .initiated, .realtime] {
+            for policy in [WorkerPolicy?.none, .interactive, .realtime] {
                 for _ in 0..<repeats {
                     let report = try run("cpuContention", seconds: 10, workerPolicy: policy).report
                     Self.printPolicyComparison(report)
@@ -719,11 +734,12 @@
             }
         }
 
-        /// idle and lockStorm under realtime, beside the engine's default: no fault, no deadlock, every invariant.
+        /// idle and lockStorm under realtime (the engine's default) and under interactive: no fault, no deadlock, every
+        /// invariant.
         func test_policyComparison_realtime_idleAndLockStorm() throws {
             try XCTSkipUnless(Self.policyComparisonEnabled, Self.policyComparisonSkip)
             for scenario in ["idle", "lockStorm"] {
-                for policy in [WorkerPolicy?.none, .realtime] {
+                for policy in [WorkerPolicy.interactive, .realtime] {
                     let report = try run(scenario, seconds: 10, workerPolicy: policy).report
                     Self.printPolicyComparison(report)
                     try assertSane(report)

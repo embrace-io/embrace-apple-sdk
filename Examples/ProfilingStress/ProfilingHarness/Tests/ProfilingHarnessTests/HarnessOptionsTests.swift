@@ -49,26 +49,39 @@
             XCTAssertEqual(HarnessOptionKey.workerPolicy.argument, "-ProfWorkerPolicy")
             XCTAssertEqual(HarnessOptionKey.workerPolicy.environmentVariable, "PROF_WORKER_POLICY")
             XCTAssertEqual(HarnessOptionKey.workerPolicy.jsonKey, "workerPolicy")
-            XCTAssertNil(try HarnessOptions.parse(arguments: [], environment: [:]).resolvedWorkerPolicy, "none: the engine's default")
-            XCTAssertEqual(try HarnessOptions.parse(arguments: ["-ProfWorkerPolicy", "initiated"], environment: [:]).resolvedWorkerPolicy, .initiated)
-            XCTAssertEqual(try HarnessOptions.parse(arguments: ["-ProfWorkerPolicy", "realtime"], environment: [:]).resolvedWorkerPolicy, .realtime)
+            let none = try HarnessOptions.parse(arguments: [], environment: [:])
+            XCTAssertNil(none.resolvedWorkerPolicy, "none: the engine's default")
+            XCTAssertNil(try none.configuration().workerPolicy, "none: the engine's default, realtime")
+            XCTAssertEqual(try none.configuration(), ProfilingConfiguration.default)
+            let realtime = try HarnessOptions.parse(arguments: ["-ProfWorkerPolicy", "realtime"], environment: [:])
+            XCTAssertEqual(realtime.resolvedWorkerPolicy, .realtime)
+            XCTAssertEqual(try realtime.configuration().workerPolicy, .realtime)
             XCTAssertEqual(try HarnessOptions.parse(arguments: [], environment: ["PROF_WORKER_POLICY": "Interactive"]).resolvedWorkerPolicy, .interactive)
             let config = try HarnessOptions.parse(arguments: ["-ProfConfig", #"{"workerPolicy": "realtime"}"#], environment: [:])
             XCTAssertEqual(config.configOverrides.workerPolicy, .realtime)
             XCTAssertNil(config.workerPolicy)
             XCTAssertEqual(config.resolvedWorkerPolicy, .realtime)
-            XCTAssertEqual(try config.configuration(), ProfilingConfiguration.default, "not a ProfilingConfiguration field")
+            XCTAssertEqual(try config.configuration().workerPolicy, .realtime)
             let both = try HarnessOptions.parse(
                 arguments: ["-ProfConfig", #"{"workerPolicy": "realtime"}"#, "-ProfWorkerPolicy", "interactive"], environment: [:])
             XCTAssertEqual(both.resolvedWorkerPolicy, .interactive)
+            XCTAssertEqual(try both.configuration().workerPolicy, .interactive)
             XCTAssertEqual(try HarnessOptions.parse(json: #"{"scenario": "idle", "workerPolicy": "realtime"}"#).options.resolvedWorkerPolicy, .realtime)
             XCTAssertEqual(
                 try HarnessOptions.parse(json: #"{"scenario": "idle", "config": {"workerPolicy": "interactive"}}"#).options.resolvedWorkerPolicy, .interactive)
             XCTAssertThrowsError(try HarnessOptions.parse(arguments: ["-ProfWorkerPolicy", "fifo"], environment: [:])) { error in
                 XCTAssertEqual(
-                    error as? HarnessOptionsError, .invalidValue(key: "-ProfWorkerPolicy", value: "fifo", expected: "initiated or interactive or realtime"))
+                    error as? HarnessOptionsError, .invalidValue(key: "-ProfWorkerPolicy", value: "fifo", expected: "realtime or interactive"))
             }
             XCTAssertThrowsError(try HarnessOptions.parse(arguments: ["-ProfConfig", #"{"workerPolicy": "fifo"}"#], environment: [:]))
+            XCTAssertThrowsError(try HarnessOptions.parse(arguments: ["-ProfWorkerPolicy", "initiated"], environment: [:]), "no longer a policy")
+        }
+
+        /// Every harness policy is an engine policy and every policy the engine reports applying has a report value, so a
+        /// policy the engine adds fails here until the harness maps it.
+        func test_workerPolicy_mapsOntoTheEngine() {
+            XCTAssertEqual(WorkerPolicy.allCases.map(\.engineValue), ProfilingConfiguration.WorkerPolicy.allCases)
+            XCTAssertEqual(ProfilingEngine.AppliedWorkerPolicy.allCases.map(AppliedWorkerPolicy.init), AppliedWorkerPolicy.allCases)
         }
 
         func test_parse_noScenario_isTheManualMenu() throws {

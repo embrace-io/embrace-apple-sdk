@@ -49,9 +49,10 @@ xcodebuild test ... -only-testing:ProfilingHarnessTests/RealRunTests/test_longRu
 ```
 
 The `test_policyComparison_*` tests compare the engine's worker policies: cpuContention for 10 s at the engine's
-default, under `initiated` and under `realtime` (`PROFHARNESS_POLICY_COMPARISON_REPEATS` times each, default 2), and
-idle and lockStorm under realtime beside the default, each printing one `PROFHARNESS_POLICY_COMPARISON` line of numbers. They skip unless
-`PROFHARNESS_POLICY_COMPARISON=1` is set or the tests are built with `-DPROFHARNESS_POLICY_COMPARISON`.
+default (realtime), under `interactive` and under `realtime` (`PROFHARNESS_POLICY_COMPARISON_REPEATS` times each,
+default 2), and idle and lockStorm under `interactive` and `realtime`, each printing one `PROFHARNESS_POLICY_COMPARISON`
+line of numbers. They skip unless `PROFHARNESS_POLICY_COMPARISON=1` is set or the tests are built with
+`-DPROFHARNESS_POLICY_COMPARISON`.
 
 ## The app contract
 
@@ -72,7 +73,7 @@ Every app does the same, so one driver can run all of them.
    | `-ProfCrashKind sigkill\|abort` | `PROF_CRASH_KIND` | `ProfCrashKind` | `crashKind` | How crashMidSession dies. |
    | `-ProfSeed <n>` | `PROF_SEED` | `ProfSeed` | `seed` | Repeats a run's random choices; the report records the seed. |
    | `-ProfReportDir <path>` | `PROF_REPORT_DIR` | `ProfReportDir` | `reportDir` | Overrides the writable root (tests, macOS tools). |
-   | `-ProfWorkerPolicy initiated\|interactive\|realtime` | `PROF_WORKER_POLICY` | `ProfWorkerPolicy` | `workerPolicy` | How the engine's worker is scheduled, through its test-only switch, to compare policies. None: the engine's default (`interactive`, its DECISIONS.md SA-17). Also a `-ProfConfig` key, which this overrides. The report's `run.workerPolicy` records what was asked for and what the worker applied. |
+   | `-ProfWorkerPolicy realtime\|interactive` | `PROF_WORKER_POLICY` | `ProfWorkerPolicy` | `workerPolicy` | How the engine's worker is scheduled, passed as `ProfilingConfiguration.workerPolicy`, to compare policies. None: the engine's default, `realtime` (its DECISIONS.md SA-17); `interactive` is no longer the default. Also a `-ProfConfig` key, which this overrides. The report's `run.workerPolicy` records what was asked for and, from the engine's statistics, what the worker applied (`realtime`, `interactive` or `unchanged`), the realtime request's `kern_return_t`, and any demotion: the samples after which the kernel had demoted a realtime worker and whether it was still realtime as it exited. |
 
    A `-Prof` argument with no value, an unknown `-Prof` argument, an unknown `-ProfConfig` field and a
    value of the wrong type are errors, never ignored.

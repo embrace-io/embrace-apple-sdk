@@ -203,28 +203,13 @@ void profharness_burners_stop(profharness_burners_t *burners);
 
 // MARK: - The engine's worker scheduling
 
-// The engine's TEST-ONLY switch for how its worker thread is scheduled (USER_INTERACTIVE unless a test asks
-// otherwise), defined in EmbraceProfilingSampler's emb_sampler.c. Its prototypes are in emb_profiling_internal.h,
-// which isn't a public header, so the harness declares them here, as the engine's tests do in
-// emb_sampler_testing.h; the values match.
-#define PROFHARNESS_WORKER_POLICY_NONE (-1)  // No request (the engine's default); nothing applied yet.
-#define PROFHARNESS_WORKER_POLICY_INITIATED 0
-#define PROFHARNESS_WORKER_POLICY_INTERACTIVE 1
-#define PROFHARNESS_WORKER_POLICY_REALTIME 2
+// The harness passes the worker policy in ProfilingConfiguration.workerPolicy and reads what the worker applied from
+// the engine's statistics. The realtime parameters the worker asked for are only in the engine's TEST-ONLY reader,
+// defined in EmbraceProfilingSampler's emb_sampler.c. Its prototype is in emb_profiling_internal.h, which isn't a
+// public header, so the harness declares it here, as the engine's tests do in emb_sampler_testing.h.
 
-/// How the worker of the engine's next start is scheduled; NONE clears the request, so the default runs. False for
-/// a value that is not a policy.
-bool emb_sampler_set_worker_policy_for_testing(int32_t policy);
-
-/// The current or most recent session's worker scheduling: what it asked for (NONE for no request), what it
-/// applied (NONE until then), thread_policy_set's kern_return_t for a realtime request, and whether a worker that
-/// applied realtime was still scheduled as realtime as it exited (1; 0 once demoted; -1 when not known). Any
-/// pointer may be NULL.
-void emb_sampler_get_worker_policy_for_testing(int32_t *requested, int32_t *applied, int32_t *realtime_kr,
-                                               int32_t *realtime_at_exit);
-
-/// The realtime period, computation and constraint (ns) the most recent session's worker asked for; zeros
-/// unless it asked for realtime. Any pointer may be NULL.
+/// The realtime period, computation and constraint (ns) the current or most recent session's worker asked for;
+/// zeros unless it asked for realtime (explicitly or as the engine's default). Any pointer may be NULL.
 void emb_sampler_get_worker_realtime_parameters_for_testing(uint64_t *period_ns, uint64_t *computation_ns,
                                                             uint64_t *constraint_ns);
 
