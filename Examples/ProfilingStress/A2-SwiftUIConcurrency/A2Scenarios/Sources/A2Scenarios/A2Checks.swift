@@ -105,16 +105,27 @@ enum A2Checks {
         return (frames, samples)
     }
 
-    /// The spec's "zero watchdog events" for asyncBody, taskGroup and actorHop: no stall at all, suspended or not.
+    /// The spec's "zero watchdog events" for asyncBody, taskGroup and actorHop: no stall, suspended or not, except the
+    /// app's own launch. A run starts as soon as the app is up, so on a simulator its first SwiftUI render shows as one
+    /// stall a few milliseconds in (about 300-700 ms, in every scenario, built-ins included, and with the main thread
+    /// not suspended); a device shows none. That one stall is reported, not judged: a stall starting within
+    /// `launchWindowSeconds` with the main thread never suspended. Every other stall fails the check.
+    static let launchWindowSeconds = 0.05
+
     static func noWatchdogEvents(_ assessment: ScenarioAssessment) -> ScenarioCheck {
         guard let watchdog = assessment.watchdog, watchdog.pingsSent > 0 else {
             return ScenarioCheck(name: "noWatchdogEvents", status: .fail, detail: "the watchdog did not ping, so its events are unknown")
         }
+        // With events dropped, the list is incomplete, so nothing is excused.
+        let launch = watchdog.eventsDropped == 0
+            ? watchdog.events.filter { $0.kind == .stall && !$0.mainThreadSuspended && $0.startSeconds < launchWindowSeconds } : []
+        let judged = watchdog.stallCount - launch.count
+        let launchNote = launch.first.map { String(format: "; launch stall %.1f ms (not judged)", $0.durationMs) } ?? ""
         return ScenarioCheck(
-            name: "noWatchdogEvents", status: watchdog.stallCount == 0 ? .pass : .fail,
+            name: "noWatchdogEvents", status: judged == 0 ? .pass : .fail,
             detail: String(
-                format: "%d stall(s), %d with the main thread suspended; max reply latency %.1f ms", watchdog.stallCount, watchdog.suspendedStallCount,
-                watchdog.maxReplyLatencyMs))
+                format: "%d stall(s) after launch, %d with the main thread suspended; max reply latency %.1f ms%@", judged,
+                watchdog.suspendedStallCount, watchdog.maxReplyLatencyMs, launchNote))
     }
 
     /// The async-frame numbers in words: how much of the run was in async code and whether those samples reached main
