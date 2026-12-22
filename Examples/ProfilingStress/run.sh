@@ -11,7 +11,7 @@
 #          [--worker-policy realtime|interactive] [--timeout s] [--out <dir>]
 #   run.sh build-xcframework [--out <dir>] [--platforms ios,ios-simulator,tvos,tvos-simulator,macos]
 #   run.sh summarize <dir> [--json] [--known-finding <scenario>]...
-#   run.sh scenarios
+#   run.sh scenarios [A2]
 #
 # Run `run.sh --help` for the details.
 
@@ -25,6 +25,10 @@ HARNESS_WORKSPACE="$HARNESS_DIR/.swiftpm/xcode/package.xcworkspace"
 # The harness's built-in scenarios, in BuiltInScenarios.all's order (ReportSummaryTests checks they match). `all`
 # runs them in this order, so crashMidSession is followed by the recoverCheck that recovers its session.
 BUILTIN_SCENARIOS=(idle marker runtimeMarker lockStorm cpuContention lifecycle crashMidSession recoverCheck memoryPressure)
+
+# A2's own scenarios, in A2Scenarios.all's order (A2ScenariosTests checks they match). `run.sh A2 all` runs them after
+# the built-in ones.
+A2_SCENARIOS=(asyncMarker asyncLongSync asyncBody taskGroup asyncStream actorHop viewGraph observation observationFallback realistic)
 
 # Seconds a run may take beyond its duration before run.sh stops it, and then to stop on SIGTERM before SIGKILL.
 TIMEOUT_MARGIN=120
@@ -47,15 +51,17 @@ usage:
                                           one table of every report under <dir>: architecture x scenario x device;
                                           a failing report of a --known-finding scenario doesn't count against
                                           its exit status
-  run.sh scenarios                        list the built-in scenarios
+  run.sh scenarios [A2]                   list the built-in scenarios, and with A2 then A2's own
 
 <app> is one of:
   SampleApp           the sample app in SampleApp/, built into $PROFHARNESS_DERIVED_DATA (default <repo>/DerivedData)
                       as the README says (Debug or Release, iphonesimulator or iphoneos)
+  A2                  stress app A2 (SwiftUI and Swift concurrency) in A2-SwiftUIConcurrency/, built the same way
   path/to/Some.app    an app bundle: iOS or tvOS for --sim and --device, a macOS app otherwise
   path/to/executable  a macOS executable, run directly
 
-<scenario> is a scenario name (built-in or the app's own), or `all` for every built-in scenario in order.
+<scenario> is a scenario name (built-in or the app's own), or `all` for every built-in scenario in order, followed
+for A2 by A2's own.
 
 Run options:
   --sim <udid>          run on this simulator, booting it if needed (default: the booted one, for an iOS or tvOS app)
@@ -80,6 +86,7 @@ build-xcframework options:
 
 Examples:
   run.sh SampleApp all --sim <udid> --duration 10 --interval-ms 10
+  run.sh A2 realistic --sim <udid> --duration 30 --interval-ms 10
   run.sh SampleApp idle --device <udid> --duration 1000 --interval-ms 10
                         a long run: about 100,000 samples, for the suspension tail (the report's p99.9); stopped
                         if still going after 1,121 s
@@ -207,8 +214,9 @@ summarize() {
     exec swift run --quiet --package-path "$HARNESS_DIR" profharness-summarize "$@"
 }
 
-list_scenarios() {
+list_scenarios() { # [app]
     printf '%s\n' "${BUILTIN_SCENARIOS[@]}"
+    if [[ ${1:-} == A2 ]]; then printf '%s\n' "${A2_SCENARIOS[@]}"; fi
 }
 
 # MARK: build-xcframework
@@ -348,8 +356,8 @@ macos_app_is_sandboxed() { # app
 resolve_app() { # app target
     local app=$1 target=$2
     case $app in
-        SampleApp) APP_PATH=$(resolve_known_app SampleApp "$target") ;;
-        *) [[ -e $app ]] || die "no app at '$app' (and it is not a known name: SampleApp)"; APP_PATH=$app ;;
+        SampleApp | A2) APP_PATH=$(resolve_known_app "$app" "$target") ;;
+        *) [[ -e $app ]] || die "no app at '$app' (and it is not a known name: SampleApp, A2)"; APP_PATH=$app ;;
     esac
     APP_PATH=$(cd "$(dirname "$APP_PATH")" && pwd)/$(basename "$APP_PATH")
     if [[ -d $APP_PATH/Contents/MacOS ]]; then
@@ -786,12 +794,13 @@ run_app() {
 
     # An app bundle with no --sim or --device runs on the booted simulator, a macOS app on this Mac.
     if [[ -z $target ]]; then
-        if [[ $OPT_APP == SampleApp || (-d $OPT_APP && ! -d $OPT_APP/Contents/MacOS) ]]; then target=simulator; else target=macos; fi
+        if [[ $OPT_APP == SampleApp || $OPT_APP == A2 || (-d $OPT_APP && ! -d $OPT_APP/Contents/MacOS) ]]; then target=simulator; else target=macos; fi
     fi
     resolve_app "$OPT_APP" "$target"
 
     local -a base=() scenarios=()
     if [[ $scenario == all ]]; then base=("${BUILTIN_SCENARIOS[@]}"); else base=("$scenario"); fi
+    if [[ $scenario == all && $OPT_APP == A2 ]]; then base+=("${A2_SCENARIOS[@]}"); fi
     local round name
     for ((round = 0; round < repeat; round++)); do
         for name in "${base[@]}"; do
@@ -899,7 +908,7 @@ run_app() {
 case ${1:-} in
     build-xcframework) shift; build_xcframework "$@" ;;
     summarize) shift; summarize "$@" ;;
-    scenarios) list_scenarios ;;
+    scenarios) shift; list_scenarios "$@" ;;
     -h | --help | help) usage ;;
     "") usage >&2; exit 2 ;;
     *) run_app "$@" ;;

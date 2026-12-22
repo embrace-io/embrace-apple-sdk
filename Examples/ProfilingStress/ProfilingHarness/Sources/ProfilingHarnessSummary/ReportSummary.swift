@@ -115,6 +115,16 @@
         public var markerDutyCycle: Double?
         /// The lowest share of walks reaching main.
         public var reachesMainShare: Double?
+        /// The most async frames per sample over the runs (the engine's `asyncFramesWalked ÷ samplesWritten`).
+        public var asyncFramesPerSample: Double?
+        /// From the runs that collect their stacks: the largest share of samples with an async frame, and the lowest
+        /// share of async and of other samples reaching main.
+        public var asyncSampleShare: Double?
+        public var asyncReachesMainShare: Double?
+        public var syncReachesMainShare: Double?
+        /// The runs whose symbol split is unreliable (``AsyncFramesReport/symbolSplitReliable`` false): the symbols
+        /// found far fewer, or more, async frames than the engine counted, so their split is not to be read as is.
+        public var asyncSplitUnreliableRuns: Int
         public var stalls: Int
         /// Stalls with the main thread suspended (README criterion 3).
         public var suspendedStalls: Int
@@ -233,6 +243,11 @@
             var maxSuspension: Double?
             var marker: (hit: Double, duty: Double?)?
             var reachesMain: Double?
+            var asyncPerSample: Double?
+            var asyncShare: Double?
+            var asyncReach: Double?
+            var syncReach: Double?
+            var unreliableSplits = 0
             var stalls = 0
             var suspendedStalls = 0
             for run in runs {
@@ -245,12 +260,22 @@
                     if let value = statistics.suspension.p999Nanoseconds.map({ Double($0) / 1000 }) { p999 = max(p999 ?? value, value) }
                     let value = Double(statistics.suspension.maxNanoseconds) / 1000
                     maxSuspension = max(maxSuspension ?? value, value)
+                    if statistics.samplesWritten > 0 {
+                        let perSample = Double(statistics.asyncFramesWalked) / Double(statistics.samplesWritten)
+                        asyncPerSample = max(asyncPerSample ?? perSample, perSample)
+                    }
                 }
                 let quality = report.stackQuality
                 if quality.markerSamples > 0, let hit = quality.markerHitRate, hit < (marker?.hit ?? .infinity) {
                     marker = (hit, quality.markerDutyCycle)
                 }
                 if let share = quality.reachesMainShare { reachesMain = min(reachesMain ?? share, share) }
+                if let async = quality.asyncFrames {
+                    if let share = async.asyncSampleShare { asyncShare = max(asyncShare ?? share, share) }
+                    if let share = async.asyncReachesMainShare { asyncReach = min(asyncReach ?? share, share) }
+                    if let share = async.syncReachesMainShare { syncReach = min(syncReach ?? share, share) }
+                    if async.symbolSplitReliable == false { unreliableSplits += 1 }
+                }
                 stalls += report.watchdog.stallCount
                 suspendedStalls += report.watchdog.suspendedStallCount
             }
@@ -267,7 +292,9 @@
                 architecture: architecture, device: device, scenario: scenario, runs: runs.count, passed: passed, statuses: statuses, cell: cell,
                 samplesMin: samples.min(), samplesMax: samples.max(), suspensionP99Microseconds: p99, suspensionMaxMicroseconds: maxSuspension,
                 suspensionP999Microseconds: p999,
-                markerHitRate: marker?.hit, markerDutyCycle: marker?.duty, reachesMainShare: reachesMain, stalls: stalls, suspendedStalls: suspendedStalls,
+                markerHitRate: marker?.hit, markerDutyCycle: marker?.duty, reachesMainShare: reachesMain, asyncFramesPerSample: asyncPerSample,
+                asyncSampleShare: asyncShare, asyncReachesMainShare: asyncReach, syncReachesMainShare: syncReach,
+                asyncSplitUnreliableRuns: unreliableSplits, stalls: stalls, suspendedStalls: suspendedStalls,
                 failureReasons: reasons, knownFindingRuns: known)
         }
 
@@ -301,15 +328,15 @@
             lines.append(
                 Self.row([
                     "Architecture", "Device", "Scenario", "Result", "Samples", "Suspension p99 / max", "Suspension p99.9", "Marker hit / duty", "Reaches main",
-                    "F1 stalls", "Failure reasons"
+                    "Async frames", "F1 stalls", "Failure reasons"
                 ]))
-            lines.append(Self.row(Array(repeating: "---", count: 11)))
+            lines.append(Self.row(Array(repeating: "---", count: 12)))
             for group in groups {
                 lines.append(
                     Self.row([
                         group.architecture, group.device, group.scenario, group.cell, Self.samples(group), Self.suspension(group),
                         group.suspensionP999Microseconds.map { String(format: "%.0f µs", $0) } ?? "-", Self.marker(group),
-                        group.reachesMainShare.map(Self.percent) ?? "-", group.stalls == 0 ? "0" : "\(group.suspendedStalls) of \(group.stalls) stalls",
+                        group.reachesMainShare.map(Self.percent) ?? "-", Self.async(group), group.stalls == 0 ? "0" : "\(group.suspendedStalls) of \(group.stalls) stalls",
                         group.failureReasons.isEmpty ? "" : group.failureReasons.map { Self.truncate($0, to: 160) }.joined(separator: "; ")
                     ]))
             }
@@ -361,6 +388,18 @@
             guard let maxValue = group.suspensionMaxMicroseconds else { return "-" }
             let p99 = group.suspensionP99Microseconds.map { String(format: "%.0f", $0) } ?? "-"
             return "\(p99) / \(String(format: "%.0f", maxValue)) µs"
+        }
+
+        /// `0.98/sample`, and from runs that collect their stacks `; 98.0% of samples, main 99.9% async / 100.0% other`,
+        /// followed by `(split unreliable in 1 of 2 runs)` when the symbols disagree with the engine's count.
+        static func async(_ group: SummaryGroup) -> String {
+            guard let perSample = group.asyncFramesPerSample else { return "-" }
+            var text = String(format: "%.2f/sample", perSample)
+            if let share = group.asyncSampleShare {
+                text += "; \(percent(share)) of samples, main \(group.asyncReachesMainShare.map(percent) ?? "-") async / \(group.syncReachesMainShare.map(percent) ?? "-") other"
+            }
+            if group.asyncSplitUnreliableRuns > 0 { text += " (split unreliable in \(group.asyncSplitUnreliableRuns) of \(group.runs) runs)" }
+            return text
         }
 
         static func marker(_ group: SummaryGroup) -> String {

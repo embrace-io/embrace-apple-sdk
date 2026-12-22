@@ -43,6 +43,9 @@
         public var appDriven: Bool
         /// Always file-backed, whatever `-ProfStorage` says (crashMidSession).
         public var requiresFileStorage: Bool
+        /// The runner keeps every distinct stack of the run (``StackCollector``), so the report gets the async-frame
+        /// split (``AsyncFramesReport``) and ``assess`` can read whole stacks (``ScenarioAssessment/stacks``).
+        public var collectsStacks: Bool
         /// Called once on the main thread when the run starts (after the engine started, for `.runner`).
         public var run: (ScenarioContext) -> Void
         /// Called after the run, off the main thread, to add scenario-specific checks from the run's numbers.
@@ -50,7 +53,8 @@
 
         public init(
             name: String, summary: String, engineUse: EngineUse = .runner, marker: MarkerExpectation = .none, appDriven: Bool = false,
-            requiresFileStorage: Bool = false, assess: ((ScenarioAssessment) -> [ScenarioCheck])? = nil, run: @escaping (ScenarioContext) -> Void
+            requiresFileStorage: Bool = false, collectsStacks: Bool = false, assess: ((ScenarioAssessment) -> [ScenarioCheck])? = nil,
+            run: @escaping (ScenarioContext) -> Void
         ) {
             self.name = name
             self.summary = summary
@@ -58,6 +62,7 @@
             self.marker = marker
             self.appDriven = appDriven
             self.requiresFileStorage = requiresFileStorage
+            self.collectsStacks = collectsStacks
             self.assess = assess
             self.run = run
         }
@@ -69,10 +74,15 @@
         public let stackQuality: StackQualityReport
         public let footprint: FootprintReport
         public let context: ScenarioContext
+        /// The run's distinct stacks, when the scenario collects them (``Scenario/collectsStacks``).
+        public var stacks: CollectedStacks?
+        /// The watchdog's pings and events, as the report has them.
+        public var watchdog: WatchdogReport?
     }
 
-    /// What a scenario can use while it runs. Thread-safe.
-    public final class ScenarioContext {
+    /// What a scenario can use while it runs. Thread-safe: its state is behind a lock or atomic, so Swift 6 code may
+    /// share it across isolation domains.
+    public final class ScenarioContext: @unchecked Sendable {
         /// The longest a main-thread slice may run before returning to the run loop.
         public static let maximumMainSlice: TimeInterval = 0.008
 
