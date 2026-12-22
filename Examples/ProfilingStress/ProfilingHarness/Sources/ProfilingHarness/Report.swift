@@ -38,6 +38,8 @@
         public var invariants: InvariantsReport
         public var stackQuality: StackQualityReport
         public var footprint: FootprintReport
+        /// The thermal state over the run. Absent when the run never started, and in reports from before the field.
+        public var thermal: ThermalReport?
         /// README pass criteria 1-6.
         public var criteria: [CriterionResult]
         /// Checks specific to the scenario (idle's idle share, lifecycle's call results, ...).
@@ -337,6 +339,9 @@
         public var maxConsecutiveSuspendedReads: Int
         /// The engine's state at detection (`running`, `stopping`, ...).
         public var engineState: String
+        /// The thermal state at ``startSeconds``, from ``HarnessReport/thermal``. Absent when the timeline can't say,
+        /// and in reports from before the field.
+        public var thermalState: ThermalStateName?
     }
 
     /// The watchdog's pings, replies and events.
@@ -534,6 +539,52 @@
         public var availableBytesAtEnd: UInt64?
     }
 
+    // MARK: - Thermal
+
+    /// A thermal state and when it began.
+    public struct ThermalChangeReport: Codable, Equatable, Sendable {
+        /// Seconds from the run's start.
+        public var atSeconds: Double
+        public var state: ThermalStateName
+
+        public init(atSeconds: Double, state: ThermalStateName) {
+            self.atSeconds = atSeconds
+            self.state = state
+        }
+    }
+
+    /// The suspensions of the runner's session while the device was in one thermal state.
+    public struct ThermalSuspensionReport: Codable, Equatable, Sendable {
+        public var count: UInt64
+        /// The buckets of ``SuspensionReport/histogram``.
+        public var histogram: [UInt64]
+        /// The lower bound of the highest bucket with a suspension: the longest one took at least this long, and,
+        /// below the open-ended last bucket (16384), less than twice it (less than 1 µs for 0). Absent with no
+        /// suspensions.
+        public var maxBucketLowerMicroseconds: UInt64?
+
+        public init(histogram: [UInt64]) {
+            self.count = histogram.reduce(0, +)
+            self.histogram = histogram
+            self.maxBucketLowerMicroseconds = histogram.lastIndex { $0 > 0 }.map { $0 == 0 ? 0 : UInt64(1) << UInt64($0 - 1) }
+        }
+    }
+
+    /// The thermal state over the run, to tell whether long suspensions and stalls happen while the device is hot.
+    public struct ThermalReport: Codable, Equatable, Sendable {
+        /// The state at the run's start (at 0), then each change, at most 256 entries.
+        public var changes: [ThermalChangeReport]
+        /// Changes past those listed, still counted in ``secondsInState`` and ``suspensionsByState``.
+        public var changesDropped: Int
+        /// Seconds in each state the run was in, keyed by ``ThermalStateName`` raw value.
+        public var secondsInState: [String: Double]
+        /// The session's suspensions by the state they happened in, keyed by ``ThermalStateName`` raw value. A change
+        /// is seen by notification or within a second, so suspensions right at it may count for the state before.
+        /// Absent unless the runner sampled with one session of its own: a scenario that restarts sessions resets the
+        /// engine's statistics.
+        public var suspensionsByState: [String: ThermalSuspensionReport]?
+    }
+
     // MARK: - Criteria
 
     public enum CheckStatus: String, Codable, CaseIterable, Sendable, SchemaEnum {
@@ -616,7 +667,7 @@
                 events: [
                     WatchdogEventReport(
                         kind: .stall, startSeconds: 3.2, durationMs: 300, ongoing: false, suspendCountAtDetection: 0, mainThreadSuspended: false,
-                        suspendCountReads: 6, suspendedReads: 0, maxConsecutiveSuspendedReads: 0, engineState: "running")
+                        suspendCountReads: 6, suspendedReads: 0, maxConsecutiveSuspendedReads: 0, engineState: "running", thermalState: .nominal)
                 ]),
             invariants: InvariantsReport(
                 resultsChecked: 11, samplesChecked: 1000, violationCount: 1,
@@ -634,6 +685,14 @@
                     syncReachesMain: 20, syncReachesMainShare: 1, asyncTerminalImages: ["libswift_Concurrency.dylib": 1],
                     topAsyncSymbols: ["A2`$s11A2Scenarios17a2AsyncMarkerLoopyyYaFTY1_": 980], rule: SwiftAsyncSymbols.rule)),
             footprint: FootprintReport(startBytes: 20_000_000, endBytes: 22_000_000, peakBytes: 23_000_000, memoryWarnings: 0, availableBytesAtEnd: 2_000_000_000),
+            thermal: ThermalReport(
+                changes: [ThermalChangeReport(atSeconds: 0, state: .nominal), ThermalChangeReport(atSeconds: 8, state: .fair)],
+                changesDropped: 0,
+                secondsInState: ["nominal": 8, "fair": 2.4],
+                suspensionsByState: [
+                    "nominal": ThermalSuspensionReport(histogram: [0, 0, 0, 0, 80, 640, 79, 1, 0, 0, 0, 0, 0, 0, 0, 0]),
+                    "fair": ThermalSuspensionReport(histogram: [0, 0, 0, 0, 20, 160, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+                ]),
             criteria: [CriterionResult(number: 1, name: "No crash, engine fault or deadlock", status: .pass, detail: "no fault")],
             scenarioChecks: [ScenarioCheck(name: "markerHitRate", status: .pass, detail: "99.0% of samples contain the marker")],
             scenarioDetails: ["markerSlices": "1666"],

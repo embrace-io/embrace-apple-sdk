@@ -39,6 +39,8 @@
         var waitUntilInactive: (TimeInterval) -> Bool = { ProfilingEngine.shared.waitUntilInactive(timeout: $0) }
         /// How long the runner waits for the scenario's threads at the end.
         var threadJoinTimeout: TimeInterval = 10
+        /// `HarnessEnvironment.thermalState`, which a test can't raise.
+        var thermalState: () -> ThermalStateName = { HarnessEnvironment.thermalState }
         /// crashMidSession's way of dying. When a test's returns, the runner delivers the report as for any run.
         var killProcess: (CrashKind) -> Void = { kind in
             switch kind {
@@ -81,6 +83,8 @@
         private var runStartNs: UInt64 = 0
         private var runStartDate = Date()
         private var device: DeviceInfo?
+        /// Set before the watchdog starts; it has a lock of its own.
+        private var thermal: ThermalTimeline?
         private var footprintStart: UInt64 = 0
         private var markerBaseline = profharness_marker_totals_t()
         private var configuration = ProfilingConfiguration.default
@@ -167,7 +171,9 @@
             self.completion = completion
             runStartNs = profharness_now_ns()
             runStartDate = Date()
-            device = HarnessEnvironment.deviceInfo(lowPowerAtStart: HarnessEnvironment.isLowPowerModeEnabled, thermalAtStart: HarnessEnvironment.thermalState)
+            let thermal = ThermalTimeline(runStartNs: runStartNs, sources: ThermalTimeline.Sources(state: hooks.thermalState))
+            self.thermal = thermal
+            device = HarnessEnvironment.deviceInfo(lowPowerAtStart: HarnessEnvironment.isLowPowerModeEnabled, thermalAtStart: thermal.initialState)
             footprintStart = HarnessEnvironment.footprintBytes()
             footprintPeak = footprintStart
             profharness_marker_totals(&markerBaseline)
@@ -259,6 +265,7 @@
                 sessionStartNs = start
                 incremental = IncrementalRetrieveChecker(sessionStart: start, maxFrames: Int(configuration.maxFramesPerSample))
                 subWindows = SubWindowAccumulator(sessionStart: start)
+                thermal?.startSuspensions { [engine] in engine.statistics.suspension.histogram }
                 return true
             case let .faulted(reason):
                 withAnalysis { $0.engineFault = reason }
@@ -269,8 +276,9 @@
             return false
         }
 
-        /// Once a second on controlQueue: the footprint, and an incremental retrieve.
+        /// Once a second on controlQueue: the footprint, the thermal state, and an incremental retrieve.
         private func tick() {
+            thermal?.poll()
             let footprint = HarnessEnvironment.footprintBytes()
             withAnalysis { $0.footprintPeak = max($0.footprintPeak, footprint) }
             if scenario?.engineUse == .runner { retrieveIncrementally(source: "tick") }
@@ -355,6 +363,7 @@
             default:
                 break
             }
+            thermal?.stop()
             noteEngineFault()
 
             let outcome = buildReport(
@@ -396,6 +405,8 @@
                 timer = nil
                 retrieveIncrementally(source: "before kill")
                 let stats = engine.statistics
+                // Right after the statistics, so the suspensions by state add up to their count.
+                thermal?.stop()
                 let killAt = profharness_now_ns()
                 if case let .file(directory, sessionId) = storage, let start = sessionStartNs {
                     let expectation = CrashExpectation(
@@ -467,7 +478,7 @@
             let end = Date()
             var device = self.device ?? HarnessEnvironment.deviceInfo(lowPowerAtStart: false, thermalAtStart: .unknown)
             device.lowPowerModeAtEnd = HarnessEnvironment.isLowPowerModeEnabled
-            device.thermalStateAtEnd = HarnessEnvironment.thermalState
+            device.thermalStateAtEnd = hooks.thermalState()
 
             var markerNow = profharness_marker_totals_t()
             profharness_marker_totals(&markerNow)
@@ -506,7 +517,12 @@
             var invariants = log
             invariants.merge(collected.log)
             var checks = collected.checks
-            let watchdogReport = watchdogReport ?? Watchdog.notStarted(policy: policy)
+            var watchdogReport = watchdogReport ?? Watchdog.notStarted(policy: policy)
+            // Looked up here, not by the watchdog, whose loop must not lock or allocate.
+            let thermalSnapshot = thermal?.snapshot()
+            for index in watchdogReport.events.indices {
+                watchdogReport.events[index].thermalState = thermalSnapshot?.state(atSeconds: watchdogReport.events[index].startSeconds)
+            }
             if let scenario, let context, let assess = scenario.assess {
                 checks.append(
                     contentsOf: assess(
@@ -568,6 +584,7 @@
                 invariants: invariantsReport,
                 stackQuality: stackQuality,
                 footprint: footprint,
+                thermal: thermalSnapshot?.report,
                 criteria: criteria,
                 scenarioChecks: checks,
                 scenarioDetails: collected.details,

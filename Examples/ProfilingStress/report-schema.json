@@ -780,6 +780,77 @@
       ],
       "type" : "object"
     },
+    "thermal" : {
+      "additionalProperties" : false,
+      "properties" : {
+        "changes" : {
+          "items" : {
+            "additionalProperties" : false,
+            "properties" : {
+              "atSeconds" : {
+                "type" : "number"
+              },
+              "state" : {
+                "enum" : [
+                  "nominal",
+                  "fair",
+                  "serious",
+                  "critical",
+                  "unknown"
+                ],
+                "type" : "string"
+              }
+            },
+            "required" : [
+              "atSeconds",
+              "state"
+            ],
+            "type" : "object"
+          },
+          "type" : "array"
+        },
+        "changesDropped" : {
+          "type" : "integer"
+        },
+        "secondsInState" : {
+          "additionalProperties" : {
+            "type" : "number"
+          },
+          "type" : "object"
+        },
+        "suspensionsByState" : {
+          "additionalProperties" : {
+            "additionalProperties" : false,
+            "properties" : {
+              "count" : {
+                "type" : "integer"
+              },
+              "histogram" : {
+                "items" : {
+                  "type" : "integer"
+                },
+                "type" : "array"
+              },
+              "maxBucketLowerMicroseconds" : {
+                "type" : "integer"
+              }
+            },
+            "required" : [
+              "count",
+              "histogram"
+            ],
+            "type" : "object"
+          },
+          "type" : "object"
+        }
+      },
+      "required" : [
+        "changes",
+        "changesDropped",
+        "secondsInState"
+      ],
+      "type" : "object"
+    },
     "watchdog" : {
       "additionalProperties" : false,
       "properties" : {
@@ -826,6 +897,16 @@
               },
               "suspendedReads" : {
                 "type" : "integer"
+              },
+              "thermalState" : {
+                "enum" : [
+                  "nominal",
+                  "fair",
+                  "serious",
+                  "critical",
+                  "unknown"
+                ],
+                "type" : "string"
               }
             },
             "required" : [

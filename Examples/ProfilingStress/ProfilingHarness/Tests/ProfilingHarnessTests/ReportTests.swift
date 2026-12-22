@@ -51,6 +51,20 @@
             XCTAssertEqual(SchemaValidator.validate(object, against: try SchemaValidator.committedSchema()), [], "the schema doesn't require it")
         }
 
+        func test_thermal_isOptional_soEarlierReportsStillDecode() throws {
+            var object = try XCTUnwrap(JSONSerialization.jsonObject(with: try ReportOutput.encode(HarnessReport.example, pretty: false)) as? [String: Any])
+            object.removeValue(forKey: "thermal")
+            var watchdog = try XCTUnwrap(object["watchdog"] as? [String: Any])
+            var events = try XCTUnwrap(watchdog["events"] as? [[String: Any]])
+            XCTAssertEqual(events[0].removeValue(forKey: "thermalState") as? String, "nominal")
+            watchdog["events"] = events
+            object["watchdog"] = watchdog
+            let decoded = try JSONDecoder().decode(HarnessReport.self, from: JSONSerialization.data(withJSONObject: object))
+            XCTAssertNil(decoded.thermal)
+            XCTAssertNil(decoded.watchdog.events.first?.thermalState)
+            XCTAssertEqual(SchemaValidator.validate(object, against: try SchemaValidator.committedSchema()), [], "the schema doesn't require them")
+        }
+
         func test_schema_isStrict() throws {
             let schema = try SchemaValidator.committedSchema()
             var object = try XCTUnwrap(JSONSerialization.jsonObject(with: try ReportOutput.encode(HarnessReport.example, pretty: false)) as? [String: Any])

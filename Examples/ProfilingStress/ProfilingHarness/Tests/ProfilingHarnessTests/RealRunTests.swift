@@ -88,6 +88,11 @@
             XCTAssertEqual(expected.actual, Int(statistics.samplesWritten), file: file, line: line)
             XCTAssertEqual(expected.minimum, Int((expected.nominal * 0.5).rounded(.down)), "the 50% floor", file: file, line: line)
 
+            let thermal = try XCTUnwrap(report.thermal, file: file, line: line)
+            XCTAssertEqual(thermal.changes.first, ThermalChangeReport(atSeconds: 0, state: report.device.thermalStateAtStart), file: file, line: line)
+            let byState = try XCTUnwrap(thermal.suspensionsByState, file: file, line: line)
+            XCTAssertEqual(byState.values.reduce(0) { $0 + $1.count }, statistics.suspension.count, file: file, line: line)
+
             let data = try ReportOutput.encode(report, pretty: false)
             let problems = SchemaValidator.validate(try JSONSerialization.jsonObject(with: data), against: try SchemaValidator.committedSchema())
             XCTAssertEqual(problems, [], file: file, line: line)
@@ -157,12 +162,19 @@
         // MARK: Through the runner
 
         func test_idle_runsAndReports() throws {
-            let outcome = try run("idle")
+            // Pinned, so the thermal assertions don't depend on how warm the host is.
+            var hooks = RunnerHooks()
+            hooks.thermalState = { .nominal }
+            let outcome = try run("idle", hooks: hooks)
             let report = outcome.report
             try assertSane(report)
             XCTAssertEqual(report.run.scenario, "idle")
             XCTAssertEqual(report.run.configuration.samplingIntervalMs, 10)
             XCTAssertEqual(report.run.seed, 1)
+            XCTAssertEqual(report.thermal?.changes, [ThermalChangeReport(atSeconds: 0, state: .nominal)])
+            XCTAssertEqual(report.thermal?.changesDropped, 0)
+            XCTAssertEqual(report.thermal?.secondsInState.keys.sorted(), ["nominal"])
+            XCTAssertEqual(report.thermal?.suspensionsByState?.keys.sorted(), ["nominal"])
             XCTAssertNil(report.stackQuality.markerHitRate)
             XCTAssertEqual(criterion(5, report)?.status, .informational)
             XCTAssertEqual(report.scenarioChecks.map(\.name), ["idleMainThread"])
@@ -213,6 +225,30 @@
             let realtime = try run("idle", seconds: 2, workerPolicy: .realtime).report
             try assertSane(realtime)
             try assertRealtimeReported(realtime.run.workerPolicy, requested: .realtime)
+        }
+
+        /// The state turns serious mid-run, then the main thread stalls: the tick records the change, the session's
+        /// suspensions split at it, and the stall carries the state.
+        func test_injectedThermalChange_splitsTheSuspensions_andLabelsTheStall() throws {
+            let hot = profharness_atomic_create(0)!
+            defer { profharness_atomic_destroy(hot) }
+            var hooks = RunnerHooks()
+            hooks.thermalState = { profharness_atomic_load(hot) == 0 ? .nominal : .serious }
+            let heating = Scenario(name: "heating", summary: "Turns serious, then stalls.") { _ in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { profharness_atomic_store(hot, 1) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { Thread.sleep(forTimeInterval: 0.6) }
+            }
+            let report = try run("heating", scenarios: [heating], hooks: hooks).report
+            let thermal = try XCTUnwrap(report.thermal)
+            XCTAssertEqual(thermal.changes.map(\.state), [.nominal, .serious])
+            XCTAssertEqual(thermal.secondsInState.keys.sorted(), ["nominal", "serious"])
+            XCTAssertGreaterThan(thermal.suspensionsByState?["nominal"]?.count ?? 0, 0)
+            XCTAssertGreaterThan(thermal.suspensionsByState?["serious"]?.count ?? 0, 0)
+            // The stall starts at 2 s; an unrelated stall before the change can be nominal.
+            let late = report.watchdog.events.filter { $0.startSeconds >= 1.5 }
+            XCTAssertFalse(late.isEmpty, "\(report.watchdog.events)")
+            XCTAssertTrue(late.allSatisfy { $0.thermalState == .serious }, "\(report.watchdog.events)")
+            XCTAssertEqual(report.device.thermalStateAtEnd, .serious)
         }
 
         func test_marker_hitRateMeetsTheBudget() throws {
