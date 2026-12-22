@@ -263,8 +263,10 @@ Per tick, while the state is `RUNNING`:
 7. Update the counters (below), then, if at least one frame was captured, `emb_ring_buffer_write` with
    the thread state and flags (`IDLE`, `SWAPPED`, `TRUNCATED`, `EXTERNALLY_SUSPENDED`).
 8. A realtime worker checks whether the kernel has demoted it.
-9. Sleep until the next deadline, clamped to `[min interval, 2 x interval]` from now (drift
-   recovery with a floor so catching up never degenerates into back-to-back sampling).
+9. Sleep until the next deadline plus a random delay in `[0, interval)`, so the wake-ups never
+   fall in step with periodic work, and never less than the min interval from now (DECISIONS.md
+   SA-18). An iteration that overran re-anchors the schedule instead of catching up with
+   back-to-back samples; a deadline more than 2 x interval ahead is pulled back.
 
 If `thread_suspend` or `thread_resume` fails, or the ring write returns anything but OK, the sampler
 faults (section 7). `max_frames` above 1024 (`EMB_MAX_STACK_FRAMES`) is clamped in
@@ -545,7 +547,7 @@ caller wins a `start` and exactly one wins the reap.
   this call (removing the session file of a file-backed one), and returns.
 - **Stop.** `stop()` CASes `RUNNING` or `STARTING` to `STOPPING` and returns at once (it retries if the
   worker's own `STARTING -> RUNNING` step lands between its two attempts). The worker sees
-  the new state at the top of its loop (within one interval), and moves `STOPPING -> ZOMBIE`.
+  the new state at the top of its loop (within two intervals), and moves `STOPPING -> ZOMBIE`.
   `STARTING` exists so that a `stop` racing a `start` is visible: the worker finds `STOPPING`
   instead of `STARTING`, skips straight to `ZOMBIE` and never samples.
 - **Reap.** The `ZOMBIE -> REAPING -> STOPPED` step joins the worker and frees the frame buffer. It

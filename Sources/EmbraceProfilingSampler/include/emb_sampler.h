@@ -146,6 +146,10 @@ typedef enum {
 /// to catch up, but never below `min_sampling_interval_ms`. The min floor
 /// exists to prevent pathological cases where drift recovery degenerates
 /// into back-to-back sampling, starving the main thread of runtime.
+/// Each wake-up comes a uniform random delay in `[0, sampling_interval_ms)`
+/// past its deadline, but never sooner than `min_sampling_interval_ms`
+/// after the last iteration, so samples never fall in step with periodic
+/// work; the mean rate stays one sample per interval.
 ///
 /// **Maintenance note**: when adding, removing, or reordering fields here,
 /// you MUST update `sampler_configs_equal` in `emb_sampler.c`. A
@@ -270,7 +274,8 @@ emb_sampler_start_result_t emb_sampler_start(emb_ring_buffer_t *buffer, emb_samp
 ///
 /// This is non-blocking and fire-and-forget: it signals the worker thread
 /// to exit and returns immediately with no feedback. The worker thread
-/// will stop on its next iteration (within one sampling interval). Poll
+/// will stop on its next iteration (within two sampling intervals, since
+/// each wake-up comes up to an interval past its deadline). Poll
 /// emb_sampler_is_active() to determine when the worker has actually exited.
 ///
 /// Idempotent: safe to call when already stopped or already stopping.
@@ -289,9 +294,10 @@ void emb_sampler_stop(void);
 /// dedicated bool (separate from the state machine). They are safe to call
 /// from any thread at high frequency.
 ///
-/// Observation latency: up to one sampling interval. The worker observes the
+/// Observation latency: up to two sampling intervals. The worker observes the
 /// pause flag at the top of each loop iteration, so a pause request mid-sleep
-/// will not take effect until the current `mach_wait_until` deadline fires.
+/// will not take effect until the current `mach_wait_until` wake-up, which
+/// comes up to an interval past its deadline.
 /// The wake cadence does not depend on the flag, so pause/resume cycles cannot
 /// raise the sampling rate: the worker suspends the main thread at most once per
 /// wake-up, and wake-ups are at least min_sampling_interval_ms apart.

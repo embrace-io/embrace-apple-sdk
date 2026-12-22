@@ -297,8 +297,8 @@ public final class ProfilingEngine: @unchecked Sendable {
     /// finalize or to retrieve a finished session. A `start` right after may still return
     /// ``StartResult/previousSessionStopping`` if another thread has not finished that reap.
     ///
-    /// - Important: This blocks. Do not call it on the main thread: a stopping worker can take up to one
-    ///   sampling interval to exit.
+    /// - Important: This blocks. Do not call it on the main thread: a stopping worker can take up to two
+    ///   sampling intervals to exit.
     /// - Returns: `true` once the sampler is inactive (at once if it already is), `false` on timeout.
     public func waitUntilInactive(timeout: TimeInterval) -> Bool {
         #if os(watchOS)
@@ -771,7 +771,7 @@ public final class ProfilingEngine: @unchecked Sendable {
     /// frequency (e.g. from span boundaries). The cost is a single relaxed
     /// atomic store per call.
     ///
-    /// Observation latency is bounded by the sampling interval: the worker
+    /// Observation latency is bounded by two sampling intervals: the worker
     /// observes the pause flag at the top of each loop iteration. A pause
     /// request mid-sleep takes effect at the next wake-up. The wake cadence does not depend on the
     /// flag, so pause/resume cycles cannot raise the sampling rate: the worker suspends the main thread
