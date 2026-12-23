@@ -91,6 +91,8 @@ Run options:
   --load <percent>      A3: the frame loop's load, above 0 and up to 200, as {"loadPercent": "<percent>"} in
                         -ProfScenarioOptions
   --rate <hz>           A3: the frame rate asked for, as {"rateHz": <hz>} in -ProfScenarioOptions
+  --warmup <s>          A3: seconds of warm-up, run but not measured, during which the load is calibrated against the
+                        running clock, as {"warmupSeconds": "<s>"} in -ProfScenarioOptions (on a device: 5 or more)
                         (scenario options go to every scenario of the invocation, and the built-in ones take none,
                         so pass them with one of A3's scenarios rather than `all`)
   --timeout <s>         stop a run after this many seconds (default: the duration plus 120, for the launch and the
@@ -801,7 +803,7 @@ remove_root() { # host path
 run_app() {
     [[ $# -ge 2 ]] || { usage >&2; exit 2; }
     OPT_APP=$1
-    local scenario=$2 target="" repeat=1 repeat_given=0 out="" load="" rate=""
+    local scenario=$2 target="" repeat=1 repeat_given=0 out="" load="" rate="" warmup=""
     shift 2
     while [[ $# -gt 0 ]]; do
         case $1 in
@@ -824,6 +826,7 @@ run_app() {
                 shift 2
                 ;;
             --rate) check_value "$1" $# "${2:-}" positive; rate=$(decimal "$2"); shift 2 ;;
+            --warmup) check_value "$1" $# "${2:-}" number; warmup=$2; shift 2 ;;
             --timeout) check_value "$1" $# "${2:-}" positive; OPT_TIMEOUT=$(decimal "$2"); shift 2 ;;
             --out) check_value "$1" $# "${2:-}" any; out=$2; shift 2 ;;
             -h | --help) usage; exit 0 ;;
@@ -831,15 +834,17 @@ run_app() {
         esac
     done
 
-    # --load and --rate are shorthands for -ProfScenarioOptions keys; the JSON itself carries any others.
-    if [[ -n $load || -n $rate ]]; then
-        [[ -z $OPT_SCENARIO_OPTIONS ]] || die "pass --load and --rate as keys of --scenario-options when you pass that too"
-        OPT_SCENARIO_OPTIONS="{"
-        # As a JSON string, which the harness keeps as text: a load like 085 is no JSON number.
-        if [[ -n $load ]]; then OPT_SCENARIO_OPTIONS+="\"loadPercent\": $(json_string "$load")"; fi
-        if [[ -n $load && -n $rate ]]; then OPT_SCENARIO_OPTIONS+=", "; fi
-        if [[ -n $rate ]]; then OPT_SCENARIO_OPTIONS+="\"rateHz\": $rate"; fi
-        OPT_SCENARIO_OPTIONS+="}"
+    # --load, --rate and --warmup are shorthands for -ProfScenarioOptions keys; the JSON itself carries any others. Load
+    # and warm-up go as JSON strings, which the harness keeps as text: a value like 085 is no JSON number.
+    if [[ -n $load || -n $rate || -n $warmup ]]; then
+        [[ -z $OPT_SCENARIO_OPTIONS ]] || die "pass --load, --rate and --warmup as keys of --scenario-options when you pass that too"
+        local -a keys=()
+        if [[ -n $load ]]; then keys+=("\"loadPercent\": $(json_string "$load")"); fi
+        if [[ -n $rate ]]; then keys+=("\"rateHz\": $rate"); fi
+        if [[ -n $warmup ]]; then keys+=("\"warmupSeconds\": $(json_string "$warmup")"); fi
+        local joined
+        joined=$(printf ', %s' "${keys[@]}")
+        OPT_SCENARIO_OPTIONS="{${joined:2}}"
     fi
 
     # With the engine off there is no session to kill, recover or drive: refuse those scenarios up front, and leave them

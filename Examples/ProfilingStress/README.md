@@ -384,12 +384,35 @@ of it; at 60 Hz and below, exactly the rate. Each callback reads `mach_absolute_
 quad, 256 by default) into the layer's next drawable, presents it and commits, and writes one record into storage
 allocated before the run. The callback allocates nothing, logs nothing and takes no lock.
 
-The load is a number of iterations, calibrated once before the first callback (`loadWorkIterationsPerUs`, the fastest
-of several trials after a warm-up), not a spin to a deadline as `profharness_marker_leaf` does: a deadline spin ends on
+The load is a number of iterations, not a spin to a deadline as `profharness_marker_leaf` does: a deadline spin ends on
 time however long the sampler kept the thread suspended inside it, which would hide the suspension from the callback's
 length and the engine's cost from the frame timing. Fixed work takes as much longer as the thread was off the CPU, as a
-game's update does. Spinning to a thread-CPU-time deadline would do too, at a Mach call per check. `updateP50Ms` is the
-median time the work took; a core slower than at calibration (thermal throttling) makes it longer than the load asked. The shader (`Shaders/Sprites.metal`) ships as
+game's update does. Spinning to a thread-CPU-time deadline would do too, at a Mach call per check.
+
+How many iterations a microsecond of load takes is measured before the first callback (`loadWorkLaunchIterationsPerUs`,
+the fastest of several trials after 30 ms of warm-up), but that is only the starting point. On a device the core has
+not ramped its clock yet (DVFS): on an iPhone Pro at 120 Hz that one calibration gave 50-80% of the asked load, and a
+different share in each run, which swamps the difference between engine-off and engine-on runs. So during the run's
+warm-up (`warmupSeconds`) the loop corrects the rate from every callback: it measures the rate the core runs at now
+(iterations over the update's time), takes the median of the last 15 measurements, and moves a quarter of the way to
+it, at most 5% per callback. When the warm-up ends the rate is frozen for the measured window, so a core that slows
+later (thermal throttling) lengthens the work, as it would a game's. burstLoad's 30% and 110% phases each have their
+own rate and converge on their own share, since a core's clock follows how busy it has been: with one rate for both,
+the simulator ran the 30% phase 18% long and the 110% phase on target. Even with its own rate the light phase can
+drift after the warm-up (on the simulator it came out 4-15% long across runs after a 4 s warm-up), which
+`load30AchievedPermille` shows. Without a warm-up the
+launch rate stays, and the frame check says the load is uncalibrated against the running clock. **On a device, run
+with a warm-up of at least 5 s** (`run.sh --warmup 10`, with the duration that much longer; the matrix uses 10 s).
+The engine samples during the warm-up too, so the calibration also absorbs any steady slowdown it causes the update
+(its suspensions, about 16 µs per 10 ms sample on an iPhone Pro, are 0.2% of the time): the engine's cost shows in the
+measured window's hitches and callback tails against an engine-off run, not in `updateP50Ms`.
+
+The details say how it went: `loadCalibration` (closed loop or launch only), `loadWorkIterationsPerUs` (the rate the
+measured window used), `loadWorkAdjustments` (warm-up callbacks that moved it), `updateP50Ms`, and
+`loadAchievedPermille`, the measured window's median update over its median `expected` (burstLoad:
+`load30AchievedPermille` and `load110AchievedPermille`, and each phase's `load<percent>WorkIterationsPerUs` and
+`load<percent>WorkAdjustments`). The frame check says so when an achieved load is more than 10%
+(relative) off the asked one. The shader (`Shaders/Sprites.metal`) ships as
 a resource and is compiled when the run starts, so a Mac without Xcode's Metal Toolchain builds the app too. The loop
 keeps a callback past the 8 ms rule above when the load's share of the frame is longer than 8 ms (60 Hz at more than 48%,
 or burstLoad's 110%): the game's frame is the unit of work here. The watchdog's pings wait for it, and nothing is near
@@ -415,7 +438,7 @@ samples on `profharness_now_ns()`'s; the offset between them is read when the ru
 | `lowPower` | frameLoad, with Low Power Mode on (set by hand: Settings > Battery) | `expectedTracksCap`: with Low Power Mode on for the whole run and the rate capped (the median `actual` over 1.25 times the period of the lower of the rate asked for and the screen's maximum), the cap is not counted as hitches: at most 5% of frames dropped and a hitch ratio of at most 10 ms/s, what an uncapped run at a load the frame has room for shows. A cap counted as hitches reads near 100% and hundreds of ms/s. With Low Power Mode off, or on without a cap, notApplicable; changed during the run, informational |
 | `burstLoad` | The load alternates between 30% and 110% every 2 s | `burstPhases` (informational): frames, dropped frames and hitch ratio per load |
 
-**Options**, through `-ProfScenarioOptions` (`run.sh --load`, `--rate` or `--scenario-options`), recorded in
+**Options**, through `-ProfScenarioOptions` (`run.sh --load`, `--rate`, `--warmup` or `--scenario-options`), recorded in
 `run.scenarioOptions`: `loadPercent` (above 0, up to 200, default 60; burstLoad takes none), `rateHz` (1–240, default 120),
 `sprites` (default 256) and `warmupSeconds` (left out of the accounting, default 0). A value out of range fails the run.
 
@@ -475,9 +498,9 @@ Examples/ProfilingStress/run.sh A3 all --sim <udid> --duration 30 --interval-ms 
 xcodebuild build -workspace Examples/ProfilingStress/A3-GameLoop/A3.xcworkspace -scheme A3 \
   -destination 'generic/platform=iOS' -derivedDataPath DerivedData -allowProvisioningUpdates \
   DEVELOPMENT_TEAM=<team> PROF_ENGINE_COMMIT=$(git rev-parse --short HEAD)
-Examples/ProfilingStress/run.sh A3 frameLoad --device <udid> --duration 30 --interval-ms 10 --load 85 --rate 120
-Examples/ProfilingStress/run.sh A3 frameLoad --device <udid> --duration 30 --engine off --load 85 --rate 120
-Examples/ProfilingStress/run.sh A3 sampleAlignment --device <udid> --duration 30 --interval-ms 100
+Examples/ProfilingStress/run.sh A3 frameLoad --device <udid> --duration 40 --warmup 10 --interval-ms 10 --load 85 --rate 120
+Examples/ProfilingStress/run.sh A3 frameLoad --device <udid> --duration 40 --warmup 10 --engine off --load 85 --rate 120
+Examples/ProfilingStress/run.sh A3 sampleAlignment --device <udid> --duration 40 --warmup 10 --interval-ms 100
 xcodebuild test -workspace Examples/ProfilingStress/A3-GameLoop/A3.xcworkspace -scheme A3 \
   -destination 'platform=iOS Simulator,OS=latest,name=iPhone 17' -derivedDataPath DerivedData
 ```
@@ -510,8 +533,9 @@ run.sh asks for none.
 
 **`--engine off`** passes `-ProfEngine off`: the run does everything but start the engine, for the no-profiling
 baseline. run.sh refuses it for crashMidSession, recoverCheck and lifecycle, which need the engine's session, and
-leaves them out of `all`. **`--scenario-options <json>`** passes `-ProfScenarioOptions`; for A3, `--load <percent>` and `--rate <hz>`
-build it (`{"loadPercent": "85", "rateHz": 60}`; `--load` takes a percentage above 0), and can't be combined with `--scenario-options`.
+leaves them out of `all`. **`--scenario-options <json>`** passes `-ProfScenarioOptions`; for A3, `--load <percent>`, `--rate <hz>` and
+`--warmup <s>` build it (`{"loadPercent": "85", "rateHz": 60, "warmupSeconds": "10"}`; `--load` takes a percentage above 0),
+and can't be combined with `--scenario-options`.
 
 - **The app** is `SampleApp`, `A2` or `A3`, which run.sh finds in `DerivedData/Build/Products` at the repository root (or in
   `$PROFHARNESS_DERIVED_DATA`), or a path: an iOS or tvOS `.app` for `--sim` and `--device`, a macOS `.app`,

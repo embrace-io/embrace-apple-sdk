@@ -295,6 +295,101 @@ final class FrameAccountingTests: XCTestCase {
         XCTAssertEqual(FrameLoopChecks.longestInTimeOrder(intervals, 10).count, 6)
     }
 
+    /// One warm-up callback against a synthetic clock: `iterations` take `iterations ÷ rate` µs. Returns the update in µs.
+    @discardableResult
+    func update(_ controller: LoadController, targetMicroseconds: Double, rate: Double) -> Double {
+        let iterations = controller.iterations(microseconds: targetMicroseconds)
+        let microseconds = Double(iterations) / rate
+        controller.observe(iterations: iterations, updateNanoseconds: UInt64((microseconds * 1000).rounded()))
+        return microseconds
+    }
+
+    /// The core ramps its clock 1.7 times during the warm-up (what a device showed): the controller converges on the asked
+    /// update within 40 callbacks, a single long update (a suspension) barely moves it, and once frozen it doesn't move
+    /// when the core then slows, so the work lengthens.
+    func test_loadController_followsAClockStepDuringWarmup_thenFreezes() throws {
+        let controller = LoadController(launchWork: LoadWork(iterationsPerMicrosecond: 600))
+        let target = 5000.0  // 60% of 8.33 ms
+        for _ in 0..<30 { XCTAssertEqual(update(controller, targetMicroseconds: target, rate: 600), target, accuracy: 1) }
+        XCTAssertEqual(controller.adjustments, 0, "a right rate is left alone")
+
+        var updates: [Double] = []
+        for _ in 0..<200 { updates.append(update(controller, targetMicroseconds: target, rate: 1020)) }
+        XCTAssertEqual(updates[0], target / 1.7, accuracy: 1, "the first callback after the ramp runs 1.7 times fast")
+        let settled = try XCTUnwrap(updates.indices.first { index in updates[index...].allSatisfy { abs($0 / target - 1) < 0.02 } })
+        XCTAssertLessThanOrEqual(settled, 40, "converged within 2% after \(settled) callbacks")
+        XCTAssertEqual(controller.work.iterationsPerMicrosecond, 1020, accuracy: 1020 * 0.01)
+        XCTAssertGreaterThan(controller.adjustments, 0)
+
+        // One update ten times too long, as if the thread had been suspended: the median ignores it.
+        let before = controller.work.iterationsPerMicrosecond
+        let iterations = controller.iterations(microseconds: target)
+        controller.observe(iterations: iterations, updateNanoseconds: UInt64(target * 10 * 1000))
+        XCTAssertEqual(controller.work.iterationsPerMicrosecond, before, accuracy: before * 0.002)
+
+        // Frozen: the core slows (thermal throttling), the rate stays, and the work takes longer.
+        controller.freeze()
+        let frozen = controller.work
+        let adjustments = controller.adjustments
+        for _ in 0..<50 { XCTAssertEqual(update(controller, targetMicroseconds: target, rate: 700), target * 1020 / 700, accuracy: target * 0.01) }
+        XCTAssertEqual(controller.work, frozen)
+        XCTAssertEqual(controller.adjustments, adjustments)
+        XCTAssertEqual(controller.launchWork.iterationsPerMicrosecond, 600)
+    }
+
+    /// burstLoad: each phase has its own controller, so a clock that runs slower in the 30% phase than in the 110% one
+    /// (DVFS following how busy the core is) still gives each phase its own share.
+    func test_loadControllers_giveEachBurstPhaseItsOwnRate() throws {
+        let controllers = LoadControllers(schedule: FrameLoopScenarios.burstSchedule, launchWork: LoadWork(iterationsPerMicrosecond: 600))
+        let budget = 8333.0
+        for index in 0..<960 {
+            let high = index / 240 % 2 == 1
+            update(controllers.controller(for: high ? 1100 : 300), targetMicroseconds: budget * (high ? 1.1 : 0.3), rate: high ? 1000 : 800)
+        }
+        XCTAssertEqual(update(controllers.controller(for: 300), targetMicroseconds: budget * 0.3, rate: 800) / budget, 0.3, accuracy: 0.006)
+        XCTAssertEqual(update(controllers.controller(for: 1100), targetMicroseconds: budget * 1.1, rate: 1000) / budget, 1.1, accuracy: 0.015)
+        controllers.freeze()
+        XCTAssertTrue(controllers.controller(for: 300).isFrozen && controllers.controller(for: 1100).isFrozen)
+        let calibration = controllers.calibration(closedLoop: true)
+        XCTAssertEqual(calibration.phases.map(\.requestedPermille), [300, 1100])
+        XCTAssertEqual(calibration.phases[0].finalIterationsPerMicrosecond, 800, accuracy: 8)
+        XCTAssertEqual(calibration.phases[1].finalIterationsPerMicrosecond, 1000, accuracy: 10)
+        XCTAssertTrue(calibration.phases.allSatisfy { $0.launchIterationsPerMicrosecond == 600 && $0.adjustments > 0 })
+        // A constant load has one controller, which any load maps to.
+        let constant = LoadControllers(schedule: .constant(permille: 600), launchWork: LoadWork(iterationsPerMicrosecond: 600))
+        XCTAssertTrue(constant.controller(for: 600) === constant.controller(for: 1100))
+        XCTAssertEqual(constant.calibration(closedLoop: false).phases.count, 1)
+        // A load too small to measure the clock by is ignored.
+        let quiet = LoadController(launchWork: LoadWork(iterationsPerMicrosecond: 600))
+        for _ in 0..<50 { update(quiet, targetMicroseconds: 100, rate: 1000) }
+        XCTAssertEqual(quiet.adjustments, 0)
+    }
+
+    /// The achieved load: median update over median `expected`, per load asked for.
+    func test_achievedLoad_isTheMedianUpdateOverTheMedianExpected() throws {
+        var records = steady(121, hz: 100, from: 0)
+        for index in records.indices {
+            records[index].loadPermille = index % 2 == 0 ? 300 : 1100
+            // 30% callbacks run 3 ms of their 10 ms, 110% ones 8 ms: the second is more than 10% short.
+            records[index].updateEndTicks = records[index].callbackStartTicks + (index % 2 == 0 ? 3_000_000 : 8_000_000)
+        }
+        let loads = AchievedLoad.measure(records, clock: clock)
+        XCTAssertEqual(loads.map(\.requestedPermille), [300, 1100])
+        XCTAssertEqual(loads[0].achievedPermille, 300, accuracy: 0.5)
+        XCTAssertFalse(loads[0].isOff)
+        XCTAssertEqual(loads[1].achievedPermille, 800, accuracy: 0.5)
+        XCTAssertTrue(loads[1].isOff)
+        let summary = try XCTUnwrap(FrameTimingSummary.measure(records, clock: clock))
+        let calibration = LoadCalibration(
+            phases: [LoadCalibration.Phase(requestedPermille: 300, launchIterationsPerMicrosecond: 600, finalIterationsPerMicrosecond: 600, adjustments: 0)],
+            closedLoop: false)
+        let check = FrameLoopChecks.frameTiming(summary, setup: setup(), notKept: 0, loads: loads, calibration: calibration)
+        XCTAssertEqual(check.status, .informational)
+        XCTAssertTrue(check.detail.contains("the load came out at 80.0% of the frame where 110.0% was asked"), check.detail)
+        XCTAssertFalse(check.detail.contains("where 30.0% was asked"), check.detail)
+        XCTAssertTrue(check.detail.contains("uncalibrated against the running clock"), check.detail)
+    }
+
     func test_loadWork_isCalibratedIterations() {
         let work = LoadWork(iterationsPerMicrosecond: 250)
         XCTAssertEqual(work.iterations(microseconds: 4000), 1_000_000)

@@ -33,6 +33,9 @@ final class A3ScenarioRunTests: XCTestCase {
         XCTAssertEqual(report.scenarioDetails["preferredFrameRateRange"], "60-60, preferred 60")
         XCTAssertEqual(report.run.scenarioOptions?["loadPercent"], "85")
         XCTAssertLessThan(Double(report.scenarioDetails["measuredSeconds"] ?? "") ?? 99, Self.seconds - 1.5, "the 2 s warm-up is not measured")
+        // The 2 s warm-up corrected the load's rate; the measured window's load came out at the share asked for.
+        XCTAssertNotNil(Int(report.scenarioDetails["loadWorkAdjustments"] ?? ""))
+        XCTAssertEqual(Double(report.scenarioDetails["loadAchievedPermille"] ?? "") ?? 0, 850, accuracy: 85)
     }
 
     /// The engine-off baseline the spec's matrix compares against: the loop runs, nothing is sampled, and the checks that
@@ -82,12 +85,19 @@ final class A3ScenarioRunTests: XCTestCase {
 
     @MainActor
     func test_burstLoad() throws {
-        let report = try runAndCheck("burstLoad")
+        // A 4 s warm-up: one 2 s phase of each load, in which each phase's controller corrects its own rate.
+        let report = try runAndCheck("burstLoad", options: ["warmupSeconds": "4"])
         XCTAssertEqual(report.scenarioDetails["load"], "30% and 110%, alternating every 2 s")
         let phases = try XCTUnwrap(check("burstPhases", report))
         XCTAssertEqual(phases.status, .informational)
         XCTAssertNotNil(report.scenarioDetails["load30Frames"])
         XCTAssertNotNil(report.scenarioDetails["load110Frames"])
+        XCTAssertNotNil(report.scenarioDetails["load30WorkIterationsPerUs"])
+        XCTAssertNotNil(report.scenarioDetails["load110WorkIterationsPerUs"])
+        // Reported, not gated: on the simulator the host's core runs the light phase slower as the run goes on (the 30%
+        // phase came out 4% to 15% long across runs after its own 2 s of correction, the 110% phase on target).
+        XCTAssertGreaterThan(Double(report.scenarioDetails["load30AchievedPermille"] ?? "") ?? 0, 0)
+        XCTAssertGreaterThan(Double(report.scenarioDetails["load110AchievedPermille"] ?? "") ?? 0, 0)
     }
 
     /// An option the scenario doesn't take fails the run before it starts.
@@ -142,6 +152,14 @@ final class A3ScenarioRunTests: XCTestCase {
         XCTAssertEqual(report.scenarioDetails["callbacksNotKept"], "0")
         XCTAssertEqual(report.scenarioDetails["excludedLongIntervals"], "0", "the display link never paused")
         XCTAssertGreaterThan(Double(report.scenarioDetails["loadWorkIterationsPerUs"] ?? "") ?? 0, 0)
+        let warmup = Double(options["warmupSeconds"] ?? "0") ?? 0
+        XCTAssertEqual(report.scenarioDetails["loadCalibration"]?.hasPrefix(warmup > 0 ? "closed loop" : "launch only"), true)
+        if scenario == "burstLoad" {
+            XCTAssertNotNil(report.scenarioDetails["load30AchievedPermille"])
+            XCTAssertNotNil(report.scenarioDetails["load110AchievedPermille"])
+        } else {
+            XCTAssertGreaterThan(Double(report.scenarioDetails["loadAchievedPermille"] ?? "") ?? 0, 0)
+        }
         XCTAssertNil(report.criteria.first { $0.number == 1 && $0.status == .fail }, "no crash, fault or deadlock")
         return report
     }

@@ -146,16 +146,16 @@ enum FrameLoopScenarios {
     nonisolated static func addTeardown(_ context: ScenarioContext, loop: FrameLoop, recorder: FrameRecorder, state: FrameLoopState) {
         context.addTeardown {
             let records = DispatchQueue.main.sync {
-                MainActor.assumeIsolated { () -> (records: [FrameRecord], notKept: Int) in
+                MainActor.assumeIsolated { () -> (records: [FrameRecord], notKept: Int, calibration: LoadCalibration) in
                     loop.stop()
                     A3Stage.shared.dismiss()
-                    return (recorder.snapshot(), recorder.notKept)
+                    return (recorder.snapshot(), recorder.notKept, loop.calibration)
                 }
             }
             state.end(
                 FrameLoopState.End(
                     records: records.records, notKept: records.notKept, clockAtEnd: FrameClock.current(),
-                    lowPowerAtEnd: ProcessInfo.processInfo.isLowPowerModeEnabled))
+                    lowPowerAtEnd: ProcessInfo.processInfo.isLowPowerModeEnabled, calibration: records.calibration))
         }
     }
 }
@@ -178,6 +178,7 @@ final class FrameLoopState: @unchecked Sendable {
         var notKept: Int
         var clockAtEnd: FrameClock
         var lowPowerAtEnd: Bool
+        var calibration: LoadCalibration?
     }
 
     private let lock = NSLock()
@@ -231,7 +232,7 @@ enum FrameLoopChecks {
         let disabled = Bundle.main.object(forInfoDictionaryKey: "CADisableMinimumFrameDurationOnPhone") as? Bool ?? false
         context.setDetail("minimumFrameDurationDisabled", disabled ? "yes" : "no")
         context.setDetail("viewOnScreen", setup.onScreen ? "yes" : "no (laid out in a window no scene draws)")
-        context.setDetail("loadWorkIterationsPerUs", String(format: "%.1f", setup.work.iterationsPerMicrosecond))
+        context.setDetail("loadWorkLaunchIterationsPerUs", String(format: "%.1f", setup.work.iterationsPerMicrosecond))
         context.setDetail("loadWorkCalibrationMs", String(format: "%.1f", Double(setup.calibrationNs) / 1e6))
     }
 
@@ -251,7 +252,9 @@ enum FrameLoopChecks {
         let window = records.filter { $0.timestamp >= measuringFrom }
         recordTiming(context, summary: summary, ended: ended, setup: setup)
 
-        var checks = [frameTiming(summary, setup: setup, notKept: ended.notKept)]
+        let loads = AchievedLoad.measure(window, clock: setup.clock)
+        recordLoad(context, loads: loads, calibration: ended.calibration, setup: setup)
+        var checks = [frameTiming(summary, setup: setup, notKept: ended.notKept, loads: loads, calibration: ended.calibration)]
         let samples = context.engineIsOn ? assessment.sampleTimes : nil
         checks.append(attribution(context, summary: summary, samples: samples))
         let alignment = samples.map { FrameAlignment.measure($0.times, summary: summary, records: window, clock: setup.clock) }
@@ -323,6 +326,35 @@ enum FrameLoopChecks {
             .prefix(count).sorted { $0.offset < $1.offset }.map(\.element)
     }
 
+    /// The load's calibration and the load the measured window achieved. A constant load's is `loadAchievedPermille`;
+    /// burstLoad's are `load<percent>AchievedPermille`, one per phase.
+    static func recordLoad(_ context: ScenarioContext, loads: [AchievedLoad], calibration: LoadCalibration?, setup: FrameLoopState.Setup) {
+        if let calibration, let first = calibration.phases.first {
+            // The first (or only) load's rate, all warm-up corrections, and with burstLoad's two each phase's own.
+            context.setDetail("loadWorkIterationsPerUs", String(format: "%.1f", first.finalIterationsPerMicrosecond))
+            context.setDetail("loadWorkAdjustments", String(calibration.phases.reduce(0) { $0 + $1.adjustments }))
+            if calibration.phases.count > 1 {
+                for phase in calibration.phases {
+                    let percent = String(format: "%.0f", Double(phase.requestedPermille) / 10)
+                    context.setDetail("load\(percent)WorkIterationsPerUs", String(format: "%.1f", phase.finalIterationsPerMicrosecond))
+                    context.setDetail("load\(percent)WorkAdjustments", String(phase.adjustments))
+                }
+            }
+            context.setDetail(
+                "loadCalibration",
+                calibration.closedLoop
+                    ? String(format: "closed loop over the %g s warm-up, then fixed", setup.configuration.warmupSeconds)
+                    : "launch only (no warm-up): uncalibrated against the running clock")
+        }
+        if case .constant = setup.configuration.load, let load = loads.first, loads.count == 1 {
+            context.setDetail("loadAchievedPermille", String(format: "%.0f", load.achievedPermille))
+        } else {
+            for load in loads {
+                context.setDetail(String(format: "load%.0fAchievedPermille", Double(load.requestedPermille) / 10), String(format: "%.0f", load.achievedPermille))
+            }
+        }
+    }
+
     static func recordAlignment(_ context: ScenarioContext, _ alignment: FrameAlignment, setup: FrameLoopState.Setup) {
         context.setDetail("alignmentSamples", String(alignment.samples))
         context.setDetail("alignmentUnknownState", String(alignment.unknownState))
@@ -343,7 +375,9 @@ enum FrameLoopChecks {
 
     /// The run's frame timing, reported. It fails only when the recorder ran out of room (`notKept` callbacks were not
     /// recorded), since the measured window then ends before the run did.
-    static func frameTiming(_ summary: FrameTimingSummary, setup: FrameLoopState.Setup, notKept: Int) -> ScenarioCheck {
+    static func frameTiming(
+        _ summary: FrameTimingSummary, setup: FrameLoopState.Setup, notKept: Int, loads: [AchievedLoad] = [], calibration: LoadCalibration? = nil
+    ) -> ScenarioCheck {
         var detail = String(
             format:
                 "%d frames in %.1f s at %.1f Hz (asked %d Hz, load %@); %d dropped (actual > 1.5 x expected), hitch ratio %.2f ms/s (%@: good <= 5, critical > 10); callback p50 %.2f ms, p99 %.2f ms, max %.2f ms",
@@ -357,6 +391,14 @@ enum FrameLoopChecks {
         }
         if notKept > 0 {
             detail += "; \(notKept) callbacks past the recorder's capacity were not recorded, so the measured window ends early"
+        }
+        for load in loads where load.isOff {
+            detail += String(
+                format: "; the load came out at %.1f%% of the frame where %.1f%% was asked (%+.0f%%, more than %.0f%% off)", load.achievedPermille / 10,
+                Double(load.requestedPermille) / 10, load.relativeError * 100, AchievedLoad.tolerance * 100)
+        }
+        if let calibration, !calibration.closedLoop {
+            detail += "; the load is uncalibrated against the running clock (no warm-up: -ProfScenarioOptions warmupSeconds, 5 s or more on a device)"
         }
         return ScenarioCheck(name: "frameTiming", status: notKept > 0 ? .fail : .informational, detail: detail)
     }

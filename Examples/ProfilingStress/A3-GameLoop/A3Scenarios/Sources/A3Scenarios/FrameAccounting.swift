@@ -238,6 +238,39 @@ public struct FrameTimingSummary: Equatable, Sendable {
     }
 }
 
+/// The load the callbacks achieved: the median update (callback start to the draw) over the median `expected` of the
+/// callbacks asked for each load, against that load. It shows whether the load's work came out at the share asked for
+/// (``LoadWork``).
+public struct AchievedLoad: Equatable, Sendable {
+    /// More than this far off the asked load, relative, is worth a line in the frame check.
+    public static let tolerance = 0.1
+
+    public var requestedPermille: UInt32
+    public var achievedPermille: Double
+    public var callbacks: Int
+
+    /// Achieved over asked, minus 1.
+    public var relativeError: Double { requestedPermille > 0 ? achievedPermille / Double(requestedPermille) - 1 : 0 }
+    public var isOff: Bool { abs(relativeError) > Self.tolerance }
+
+    /// One entry per load asked for in `window` (the measured window's callbacks), by load.
+    public static func measure(_ window: [FrameRecord], clock: FrameClock) -> [AchievedLoad] {
+        var byLoad: [UInt32: (updates: [Double], budgets: [Double])] = [:]
+        for record in window where record.targetTimestamp > record.timestamp {
+            let update = record.updateEndTicks > record.callbackStartTicks ? clock.nanoseconds(ticks: record.updateEndTicks - record.callbackStartTicks) : 0
+            byLoad[record.loadPermille, default: ([], [])].updates.append(Double(update))
+            byLoad[record.loadPermille, default: ([], [])].budgets.append((record.targetTimestamp - record.timestamp) * 1e9)
+        }
+        return byLoad.keys.sorted().compactMap { load in
+            guard let values = byLoad[load], !values.budgets.isEmpty else { return nil }
+            let budget = FrameTimingSummary.median(values.budgets)
+            guard budget > 0 else { return nil }
+            return AchievedLoad(
+                requestedPermille: load, achievedPermille: FrameTimingSummary.median(values.updates) / budget * 1000, callbacks: values.budgets.count)
+        }
+    }
+}
+
 /// The frames grouped by the load of the callback inside them (burstLoad's two phases).
 public struct LoadPhase: Equatable, Sendable {
     public var loadPermille: UInt32
