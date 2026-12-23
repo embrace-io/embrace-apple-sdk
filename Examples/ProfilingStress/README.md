@@ -499,7 +499,7 @@ samples on `profharness_now_ns()`'s; the offset between them is read when the ru
 
 **With the engine off** (`--engine off`) every A3 scenario runs as before, with no statistics block in its report; `droppedFrameAttribution` and
 `notPhaseLocked` are notApplicable, as are criteria 2, 4 and 5, and summarize puts the runs in cells of their own.
-summarize doesn't compute the engine's cost from the pairs yet.
+The engine's cost is the difference between the two, which the matrix below measures.
 
 In the test runner the game's window is on no scene (`viewOnScreen` says so), but the display link still fires and the
 loop still draws into the layer's drawables. A simulator's display runs at 60 Hz whatever the request.
@@ -533,12 +533,89 @@ xcodebuild test -workspace Examples/ProfilingStress/A3-GameLoop/A3.xcworkspace -
   -destination 'platform=iOS Simulator,OS=latest,name=iPhone 17' -derivedDataPath DerivedData
 ```
 
+### The matrix
+
+The engine's cost on frame pacing comes from many paired runs on a device. Drops there are rare (on a ProMotion
+iPhone at 120 Hz, a burst of drops in some runs and none in others), so one engine-on run against one engine-off run
+can't tell the engine from chance. `run.sh A3 matrix` runs frameLoad with the engine off and on at each rate, load and
+interval, 5 engine-on runs per cell by default, and `run.sh summarize` turns them into the engine's cost per cell:
+
+```bash
+Examples/ProfilingStress/run.sh A3 matrix --device <udid> --dry-run        # the plan and its time, nothing run
+Examples/ProfilingStress/run.sh A3 matrix --device <udid> --out Examples/ProfilingStress/out/a3-matrix-iphone
+Examples/ProfilingStress/run.sh A3 matrix --device <udid> --rates 120,60 --out Examples/ProfilingStress/out/a3-matrix-full
+Examples/ProfilingStress/run.sh summarize Examples/ProfilingStress/out/a3-matrix-iphone
+```
+
+- **What it runs.** The defaults are the first device pass: 120 Hz, loads 30, 60 and 85%, the engine off and on at
+  100 and 10 ms, 5 engine-on runs per cell, each run 130 s with a 10 s warm-up (120 s measured). That is 48 runs,
+  about 2 h 6 min. `--rates 120,60` is the spec's full matrix, 96 runs, about 4 h 13 min. `--loads`, `--intervals`,
+  `--reps`, `--duration`, `--warmup` and `--cooldown` change the rest; `--dry-run` prints every run and the estimate
+  (each run's duration plus about 25 s to launch it and collect its report, plus the cooldowns).
+- **The order.** For each rate, then each load: an engine-off run, then 5 blocks of the engine-on intervals, each block
+  followed by an engine-off run; odd blocks take the intervals as given and even ones reversed (off, 100, 10, off, 10,
+  100, off, ...). Every engine-on run has an engine-off run on each side of its block, which is its pair, and two
+  neighbouring blocks share the off-run between them, so a group of 5 reps and 2 intervals is 10 engine-on runs and 6
+  engine-off ones rather than 10 of each. A steady drift in the phone's state (its temperature, its battery) shifts the
+  two neighbours' mean as much as the run between them, give or take half a run's drift either way, which the
+  reversed blocks cancel (exactly for an even `--reps`; with 5, to a tenth of a run's drift). Runs within a group go back to back; `--cooldown` (60 s) is a pause before each group after
+  the first, where no off-run is shared.
+- **The device.** Before each run run.sh reminds you to keep the phone on its cable or Wi-Fi with Auto-Lock off (Never),
+  Low Power Mode off and no other app open. It installs the app once, at the start.
+- **Resuming and failures.** `--out` holds `matrix.json` (the plan in order: each run's rate, load, engine, interval
+  and scenario options, its position in its block, its off-run neighbours, and its status, attempts, report and
+  exclusions, rewritten after every run) and `runs/<run>/attempt-<n>/`, one run directory per try. Running the same
+  command with the same `--out` skips the runs that have a report; run.sh refuses an `--out` that holds a matrix with
+  other options or another device. Rates, loads and intervals are taken in base 10 without leading zeros (`060` is
+  60). A run that ends without a report is tried once more, then marked failed, and the matrix goes on; after 3 failed
+  runs in a row it stops, since the phone is likely gone, and a rerun tries the failed ones again. Every try gets a new
+  attempt directory, and only the report `matrix.json` names counts, so an interrupted try never counts twice.
+- **Testing the driver.** `tests/matrix-driver-test.sh` checks the plan, the retry, resuming and the rest through
+  fake runs, with no device or Xcode; it runs in any bash shell, on Linux or a Mac.
+- **Exclusions.** A run is kept on disk but left out of the analysis, with its reason in `matrix.json` and in the
+  summary, when its thermal state changed (`thermal.changes` lists more than the start), a frame interval over 250 ms
+  was left out of its timing (`excludedLongIntervals` > 0), Low Power Mode was on or changed, or its achieved load
+  (`loadAchievedPermille`) is more than 10% off the asked load, relative to it. run.sh checks each report as it
+  comes in (`profharness-summarize --a3-exclusions <report>`), and summarize decides again from the reports.
+
+**Reading the analysis.** summarize finds a matrix by its `matrix.json`, or, in any directory, by A3 runs at a
+constant load with the engine both on and off (their neighbours are then the nearest engine-off runs of the same
+options by start time). After its usual tables, which give the matrix's runs a column per load and a row per interval,
+it adds `### A3 engine cost`, one row per rate, load and interval:
+
+- **Engine cost** is each valid engine-on run's hitch ratio minus the mean of its valid engine-off neighbours,
+  averaged over the cell's runs, with a 95% bootstrap interval: 10,000 resamples of the runs' differences with a
+  fixed seed, so the same reports give the same interval. The same paired difference is given for the dropped
+  frames per 60 s, as a share of frames, and for the callback p99. An engine-on run whose neighbours are both excluded
+  or missing is listed and left out.
+- **The verdict** compares the interval with the spec's budgets: 100 ms at 30% and 60%, hitch cost ≤ 0.5 ms/s and
+  no increase in dropped frames beyond the repetition noise; 100 ms at 85%, ≤ 1 ms/s and ≤ 1 extra drop per 60 s;
+  10 ms at 30% and 60%, ≤ 2 ms/s and extra drops ≤ 1% of frames; 10 ms at 85% reported, not gated. A budget passes
+  when the interval's upper end is within it, fails when its lower end is above it, and is inconclusive when the
+  interval straddles it (or with fewer than 2 paired runs). "No increase beyond the noise" is the extra drops per 60 s
+  against 0: it fails when the interval's lower end is above 0 and passes when the interval includes 0 or lies below
+  it. A cell passes when all its budgets pass and fails when one fails. A simulator's cells get no verdict
+  (`simulator: no verdict`), since its display link follows no real panel. With 5 runs a percentile bootstrap interval is on the
+  narrow side, and neighbouring runs that share an off-run are not independent, so read an interval that only just
+  clears a budget as inconclusive.
+- **Causes**: dropped frames per 60 s by cause (lateLink, slowUpdate, drawableWait, unknown), over the cell's paired
+  engine-on runs against the engine-off runs they were paired with.
+- **Attribution**, pooled over the cell's engine-on runs: the dropped frames with a sample in their first `expected`
+  against the on-time frames with one, overall and by cause, with a one-sided Fisher's exact test of the dropped frames
+  having a sample more often. A small p says samples go with the drops; the engine cost says whether they add any.
+- **Suspension** p99 and max: the worst over the cell's engine-on runs.
+- **Excluded runs**, each with its reasons, and the planned runs that failed.
+
+`--json` carries the same as `a3Matrix`, with each engine-on run's differences and the off-runs it was paired with.
+
 ## run.sh
 
 `run.sh` runs an app through the contract, collects its reports, builds the XCFramework, and summarizes. It runs
 on a Mac with Xcode; `run.sh --help` lists every option.
 
 ### Running scenarios
+
+(A3's matrix, `run.sh A3 matrix`, is described in A3's section, "The matrix".)
 
 ```bash
 Examples/ProfilingStress/run.sh SampleApp all --sim <udid> --duration 10 --interval-ms 10
@@ -635,7 +712,12 @@ the one it asked for, carries it in its architecture (`native-swiftui-sample (wo
 `... (worker realtime, applied interactive)`, or `(worker default, applied interactive)` when the engine's default
 realtime was refused), so runs under different policies get cells of their own; a run at the
 engine's default carries none. A run with the engine off (`--engine off`) carries `(engine off)` in its architecture
-for the same reason. Runs with different scenario options share a cell. A run
+for the same reason. Runs with different scenario options get cells of their own, the options in the scenario's
+column (`frameLoad (loadPercent=30, rateHz=120)`; a matrix's run with no report takes the options `matrix.json`
+planned for it), and A3's engine-on runs (or any with scenario options) of one architecture on one device at more than
+one sampling interval carry it in their architecture (`uikit-metal-game-loop (interval 10 ms)`); every other app's
+runs share their rows whatever their intervals. A directory with A3
+runs both on and off also gets A3's engine cost (A3's section, "The matrix"). A run
 is counted once: every report under a run's directory is that run's, and when the report its `run.json` names
 doesn't decode, the newest decodable report of its scenario there stands in for it.
 

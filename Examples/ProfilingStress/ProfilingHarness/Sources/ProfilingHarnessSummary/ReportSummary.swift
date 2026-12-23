@@ -89,6 +89,14 @@
         public var reasons: [String]
         /// The file the run was read from, relative to the summarized directory.
         public var source: String
+        /// For a run of a `run.sh A3 matrix` with no report, the scenario options its `matrix.json` planned, so it shares
+        /// its column with the runs that have one.
+        public var plannedOptions: [String: String]? = nil
+
+        /// The scenario options its cell goes by: the report's, or for a run without one those planned for it.
+        var options: [String: String]? {
+            (report?.run.scenarioOptions ?? (report == nil ? plannedOptions : nil)).flatMap { $0.isEmpty ? nil : $0 }
+        }
     }
 
     /// The runs of one scenario by one architecture on one device: one cell of the table.
@@ -96,6 +104,9 @@
         public var architecture: String
         public var device: String
         public var scenario: String
+        /// The runs' scenario options (`-ProfScenarioOptions`), absent when they gave none: runs with different options
+        /// get groups of their own.
+        public var options: [String: String]?
         public var runs: Int
         public var passed: Int
         /// Runs by ``RunStatus`` raw value.
@@ -141,6 +152,9 @@
         /// Runs whose report failed in a scenario given as a known finding: shown as they are, with
         /// `(known finding)` in the cell, and left out of the verdict.
         public var knownFindingRuns: Int
+
+        /// The scenario and its options: `frameLoad (loadPercent=30, rateHz=120)`.
+        public var scenarioLabel: String { ReportSummary.scenarioLabel(scenario, options) }
     }
 
     /// Why a directory could not be summarized.
@@ -166,6 +180,9 @@
         /// report failed still shows its result and numbers, but is left out of ``passedExceptKnownFindings``.
         /// A crash, deadlock, timeout or missing report in such a scenario is not the known finding and still counts.
         public var knownFindings: Set<String>
+        /// A3's engine-cost analysis, when the directory holds a `run.sh A3 matrix` manifest or A3 runs with the engine
+        /// both on and off (A3MatrixAnalysis.swift).
+        public var a3Matrix: A3MatrixAnalysis?
 
         public var allPassed: Bool { runs.allSatisfy { $0.status == .pass } }
 
@@ -209,11 +226,14 @@
             return summary
         }
 
-        public init(runs: [SummaryRun], warnings: [String] = [], knownFindings: Set<String> = []) {
+        /// `manifests` are the `matrix.json` files found, each with its directory relative to the summarized one.
+        public init(runs: [SummaryRun], warnings: [String] = [], knownFindings: Set<String> = [], manifests: [(directory: String, manifest: A3MatrixManifest)] = []) {
+            let runs = Self.labelingIntervals(Self.plannedOptions(runs, manifests: manifests))
             self.runs = runs
             self.warnings = warnings
             self.knownFindings = knownFindings
             self.groups = Self.group(runs, knownFindings: knownFindings)
+            self.a3Matrix = A3Matrix.analyze(runs, manifests: manifests)
         }
 
         // MARK: Grouping
@@ -222,27 +242,84 @@
             (BuiltInScenarios.all.firstIndex { $0.name == name } ?? Int.max, name)
         }
 
-        static func group(_ runs: [SummaryRun], knownFindings: Set<String> = []) -> [SummaryGroup] {
-            var buckets: [String: [SummaryRun]] = [:]
-            var keys: [(String, String, String)] = []
-            for run in runs {
-                let key = "\(run.architecture)\u{0}\(run.device)\u{0}\(run.scenario)"
-                if buckets[key] == nil { keys.append((run.architecture, run.device, run.scenario)) }
-                buckets[key, default: []].append(run)
-            }
-            keys.sort { lhs, rhs in
-                if lhs.0 != rhs.0 { return lhs.0 < rhs.0 }
-                if lhs.1 != rhs.1 { return lhs.1 < rhs.1 }
-                return scenarioOrder(lhs.2) < scenarioOrder(rhs.2)
-            }
-            return keys.map { key in
-                makeGroup(
-                    architecture: key.0, device: key.1, scenario: key.2, runs: buckets["\(key.0)\u{0}\(key.1)\u{0}\(key.2)"] ?? [],
-                    knownFindings: knownFindings)
+        /// `marker`, or with options `frameLoad (loadPercent=30, rateHz=120)`.
+        static func scenarioLabel(_ scenario: String, _ options: [String: String]?) -> String {
+            guard let options, !options.isEmpty else { return scenario }
+            return "\(scenario) (\(options.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: ", ")))"
+        }
+
+        /// Scenario labels in table order: the scenarios in BuiltInScenarios.all's order, then by name; the same scenario's
+        /// options in numeric order (`loadPercent=30` before `loadPercent=100`).
+        static func labelOrder(_ lhs: (scenario: String, label: String), _ rhs: (scenario: String, label: String)) -> Bool {
+            if lhs.scenario != rhs.scenario { return scenarioOrder(lhs.scenario) < scenarioOrder(rhs.scenario) }
+            return lhs.label.compare(rhs.label, options: .numeric) == .orderedAscending
+        }
+
+        /// Gives each run of a matrix that has no report the options its `matrix.json` planned.
+        static func plannedOptions(_ runs: [SummaryRun], manifests: [(directory: String, manifest: A3MatrixManifest)]) -> [SummaryRun] {
+            guard !manifests.isEmpty else { return runs }
+            return runs.map { run in
+                guard run.report == nil else { return run }
+                for (directory, manifest) in manifests {
+                    let runs = (directory.isEmpty ? "" : directory + "/") + "runs/"
+                    guard let planned = manifest.runs.first(where: { run.source.hasPrefix(runs + $0.id + "/") }), let options = planned.scenarioOptions else { continue }
+                    var withOptions = run
+                    withOptions.plannedOptions = options
+                    return withOptions
+                }
+                return run
             }
         }
 
-        static func makeGroup(architecture: String, device: String, scenario: String, runs: [SummaryRun], knownFindings: Set<String> = []) -> SummaryGroup {
+        /// A3's engine-on runs (the app's, or any report with scenario options) of one architecture on one device at
+        /// different sampling intervals (the matrix's 100 and 10 ms) get the interval in their architecture,
+        /// `uikit-metal-game-loop (interval 10 ms)`, so each interval gets rows of its own; runs all at one interval keep the
+        /// label they had, and so do every other app's, whatever their intervals.
+        static func labelingIntervals(_ runs: [SummaryRun]) -> [SummaryRun] {
+            func interval(_ run: SummaryRun) -> UInt32? {
+                guard let report = run.report, report.run.engine != .off, report.statistics != nil else { return nil }
+                guard report.app.architecture.hasPrefix(A3Matrix.architecture) || !(report.run.scenarioOptions ?? [:]).isEmpty else { return nil }
+                return report.run.configuration.samplingIntervalMs
+            }
+            var intervals: [String: Set<UInt32>] = [:]
+            for run in runs {
+                if let value = interval(run) { intervals["\(run.architecture)\u{0}\(run.device)", default: []].insert(value) }
+            }
+            return runs.map { run in
+                guard let value = interval(run), (intervals["\(run.architecture)\u{0}\(run.device)"]?.count ?? 0) > 1 else { return run }
+                var labeled = run
+                labeled.architecture += " (interval \(value) ms)"
+                return labeled
+            }
+        }
+
+        static func group(_ runs: [SummaryRun], knownFindings: Set<String> = []) -> [SummaryGroup] {
+            var buckets: [String: [SummaryRun]] = [:]
+            var keys: [(architecture: String, device: String, scenario: String, options: [String: String]?)] = []
+            func key(_ architecture: String, _ device: String, _ scenario: String, _ options: [String: String]?) -> String {
+                "\(architecture)\u{0}\(device)\u{0}\(scenarioLabel(scenario, options))"
+            }
+            for run in runs {
+                let options = run.options
+                let bucket = key(run.architecture, run.device, run.scenario, options)
+                if buckets[bucket] == nil { keys.append((run.architecture, run.device, run.scenario, options)) }
+                buckets[bucket, default: []].append(run)
+            }
+            keys.sort { lhs, rhs in
+                if lhs.architecture != rhs.architecture { return lhs.architecture < rhs.architecture }
+                if lhs.device != rhs.device { return lhs.device < rhs.device }
+                return labelOrder((lhs.scenario, scenarioLabel(lhs.scenario, lhs.options)), (rhs.scenario, scenarioLabel(rhs.scenario, rhs.options)))
+            }
+            return keys.map { entry in
+                makeGroup(
+                    architecture: entry.architecture, device: entry.device, scenario: entry.scenario, options: entry.options,
+                    runs: buckets[key(entry.architecture, entry.device, entry.scenario, entry.options)] ?? [], knownFindings: knownFindings)
+            }
+        }
+
+        static func makeGroup(
+            architecture: String, device: String, scenario: String, options: [String: String]? = nil, runs: [SummaryRun], knownFindings: Set<String> = []
+        ) -> SummaryGroup {
             var statuses: [String: Int] = [:]
             var reasons: [String] = []
             var samples: [UInt64] = []
@@ -318,7 +395,7 @@
             }
             if known > 0 { cell += " (known finding)" }
             return SummaryGroup(
-                architecture: architecture, device: device, scenario: scenario, runs: runs.count, passed: passed, statuses: statuses, cell: cell,
+                architecture: architecture, device: device, scenario: scenario, options: options, runs: runs.count, passed: passed, statuses: statuses, cell: cell,
                 samplesMin: samples.min(), samplesMax: samples.max(), suspensionP99Microseconds: p99, suspensionMaxMicroseconds: maxSuspension,
                 suspensionP999Microseconds: p999,
                 markerHitRate: marker?.hit, markerDutyCycle: marker?.duty, reachesMainShare: reachesMain, asyncFramesPerSample: asyncPerSample,
@@ -352,9 +429,10 @@
             counts += "\(runs.count - passedRuns - known) did not."
             var lines = ["## \(title)", "", counts, ""]
 
-            var scenarios: [String] = []
-            for group in groups where !scenarios.contains(group.scenario) { scenarios.append(group.scenario) }
-            scenarios.sort { Self.scenarioOrder($0) < Self.scenarioOrder($1) }
+            var columns: [(scenario: String, label: String)] = []
+            for group in groups where !columns.contains(where: { $0.label == group.scenarioLabel }) { columns.append((group.scenario, group.scenarioLabel)) }
+            columns.sort(by: Self.labelOrder)
+            let scenarios = columns.map(\.label)
             var rows: [(String, String)] = []
             for group in groups where !rows.contains(where: { $0 == (group.architecture, group.device) }) { rows.append((group.architecture, group.device)) }
 
@@ -362,7 +440,7 @@
             lines.append(Self.row(Array(repeating: "---", count: scenarios.count + 2)))
             for (architecture, device) in rows {
                 let cells = scenarios.map { scenario in
-                    groups.first { $0.architecture == architecture && $0.device == device && $0.scenario == scenario }?.cell ?? "-"
+                    groups.first { $0.architecture == architecture && $0.device == device && $0.scenarioLabel == scenario }?.cell ?? "-"
                 }
                 lines.append(Self.row([architecture, device] + cells))
             }
@@ -380,7 +458,7 @@
             lines.append(Self.row(Array(repeating: "---", count: header.count)))
             for group in groups {
                 var cells = [
-                    group.architecture, group.device, group.scenario, group.cell, Self.samples(group), Self.suspension(group),
+                    group.architecture, group.device, group.scenarioLabel, group.cell, Self.samples(group), Self.suspension(group),
                     group.suspensionP999Microseconds.map { String(format: "%.0f µs", $0) } ?? "-", Self.marker(group),
                     group.reachesMainShare.map(Self.percent) ?? "-", Self.async(group), Self.stalls(group)
                 ]
@@ -388,11 +466,12 @@
                 cells.append(group.failureReasons.isEmpty ? "" : group.failureReasons.map { Self.truncate($0, to: 160) }.joined(separator: "; "))
                 lines.append(Self.row(cells))
             }
+            var text = lines.joined(separator: "\n") + "\n"
+            if let a3Matrix { text += a3Matrix.markdown() }
             if !warnings.isEmpty {
-                lines += ["", "Skipped:", ""]
-                lines += warnings.map { "- \($0)" }
+                text += (["", "Skipped:", ""] + warnings.map { "- \($0)" }).joined(separator: "\n") + "\n"
             }
-            return lines.joined(separator: "\n") + "\n"
+            return text
         }
 
         /// The groups and the runs' sources as JSON.
@@ -407,12 +486,15 @@
                 var knownFindingRuns: Int
                 var groups: [SummaryGroup]
                 var warnings: [String]
+                /// A3's engine-cost analysis (A3MatrixAnalysis.swift), when there is one.
+                var a3Matrix: A3MatrixAnalysis?
             }
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
             let output = Output(
                 allPassed: allPassed, passedExceptKnownFindings: passedExceptKnownFindings, runs: runs.count, passed: runs.filter { $0.status == .pass }.count,
-                knownFindings: knownFindings.sorted(), knownFindingRuns: knownFindingRuns.count, groups: groups, warnings: warnings)
+                knownFindings: knownFindings.sorted(), knownFindingRuns: knownFindingRuns.count, groups: groups, warnings: warnings,
+                a3Matrix: a3Matrix)
             let data = try encoder.encode(output)
             return String(decoding: data, as: UTF8.self) + "\n"
         }
@@ -506,6 +588,7 @@
         var partials: [(url: URL, report: PartialReport)] = []
         var records: [(url: URL, record: DriverRunRecord)] = []
         var markers: [(url: URL, marker: DeadlockMarker)] = []
+        var manifests: [(directory: String, manifest: A3MatrixManifest)] = []
         var warnings: [String] = []
 
         init(root: URL) {
@@ -536,6 +619,15 @@
                     records.append((url, try decoder.decode(DriverRunRecord.self, from: data)))
                 } catch {
                     warnings.append("\(relative(url)): not a run.json run.sh wrote (\(error))")
+                }
+                return
+            }
+            if name == A3MatrixManifest.fileName {
+                do {
+                    let directory = relative(url.deletingLastPathComponent())
+                    manifests.append((directory == url.deletingLastPathComponent().path ? "" : directory, try decoder.decode(A3MatrixManifest.self, from: data)))
+                } catch {
+                    warnings.append("\(relative(url)): not a matrix.json run.sh A3 matrix wrote (\(error))")
                 }
                 return
             }
@@ -674,7 +766,7 @@
                         architecture: "unknown", device: "unknown", scenario: entry.marker.scenario ?? "unknown", status: .deadlock, report: nil,
                         reasons: ["deadlock marker: \(entry.marker.reason ?? "no reason given")"], source: relative(entry.url)))
             }
-            return ReportSummary(runs: runs, warnings: warnings, knownFindings: knownFindings)
+            return ReportSummary(runs: runs, warnings: warnings, knownFindings: knownFindings, manifests: manifests)
         }
     }
 #endif

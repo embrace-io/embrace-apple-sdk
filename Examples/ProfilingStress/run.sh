@@ -10,6 +10,8 @@
 #          [--storage memory|file] [--config <json>] [--crash-kind sigkill|abort] [--seed n]
 #          [--worker-policy realtime|interactive] [--engine on|off] [--scenario-options <json>]
 #          [--load <percent>] [--rate <hz>] [--timeout s] [--out <dir>]
+#   run.sh A3 matrix [--device <udid>] [--rates 120,60] [--loads 30,60,85] [--intervals 100,10] [--reps n]
+#          [--duration s] [--warmup s] [--cooldown s] [--out <dir>] [--dry-run]
 #   run.sh build-xcframework [--out <dir>] [--platforms ios,ios-simulator,tvos,tvos-simulator,macos]
 #   run.sh summarize <dir> [--json] [--known-finding <scenario>]...
 #   run.sh scenarios [A2|A3]
@@ -50,6 +52,10 @@ usage() {
 usage:
   run.sh <app> <scenario|all> [options]   install and launch <app> with the app contract, once per run, and
                                           collect each run's report, console and crash report into --out
+  run.sh A3 matrix --device <udid> [options]
+                                          A3's engine-cost matrix: frameLoad with the engine off and on, at each
+                                          rate, load and interval, in off/on/on/off blocks, resumable, with
+                                          matrix.json as its manifest (README, "The matrix")
   run.sh build-xcframework [options]      build ProfilingHarnessKit.xcframework: the engine and the harness as
                                           one dynamic framework with the C ABI header, for the cross-platform apps
   run.sh summarize <dir> [--json] [--known-finding <scenario>]...
@@ -99,6 +105,19 @@ Run options:
                         teardown, which don't grow with the duration)
   --out <dir>           where runs go (default: Examples/ProfilingStress/out/<UTC time>); one directory per run
 
+A3 matrix options:
+  --device <udid>       the device (--sim <udid> runs the driver on a simulator, whose timing is no measurement)
+  --rates <list>        comma-separated rates in Hz (default 120; 120,60 for the spec's full matrix)
+  --loads <list>        comma-separated loads in percent (default 30,60,85)
+  --intervals <list>    the engine-on sampling intervals in ms (default 100,10)
+  --reps <n>            engine-on runs per rate, load and interval (default 5)
+  --duration <s>        each run's duration, warm-up included (default 130)
+  --warmup <s>          each run's warm-up (default 10, so 120 s are measured)
+  --cooldown <s>        the pause before each rate and load's group of runs after the first (default 60)
+  --out <dir>           the matrix's directory (default Examples/ProfilingStress/out/a3-matrix-<UTC time>); rerun
+                        with the same one to resume, skipping the runs that have a report
+  --dry-run             print the plan and the time it takes, and run nothing
+
 build-xcframework options:
   --out <dir>           where the archives and the framework go (default: Examples/ProfilingStress/out/xcframework)
   --platforms <list>    comma-separated: ios, ios-simulator, tvos, tvos-simulator, macos (default: ios,ios-simulator)
@@ -112,6 +131,8 @@ Examples:
   run.sh SampleApp idle --device <udid> --duration 1000 --interval-ms 10
                         a long run: about 100,000 samples, for the suspension tail (the report's p99.9); stopped
                         if still going after 1,121 s
+  run.sh A3 matrix --device <udid> --dry-run
+  run.sh A3 matrix --device <udid> --rates 120,60 --out Examples/ProfilingStress/out/a3-matrix-iphone
   run.sh summarize Examples/ProfilingStress/out/<run>
 
 Exit status: 0 when every run passed (crashMidSession killing itself on purpose counts as a pass), 1 when one
@@ -549,6 +570,8 @@ prepare_simulator() {
         xcrun simctl boot "$SIM_UDID" || true
     fi
     xcrun simctl bootstatus "$SIM_UDID" -b >/dev/null || die "$SIM_NAME ($SIM_UDID) did not boot"
+    # The A3 matrix installs once and sets this for its runs.
+    if [[ ${PROFHARNESS_SKIP_INSTALL:-} == 1 ]]; then return 0; fi
     note "installing $APP_PATH on $SIM_NAME"
     xcrun simctl install "$SIM_UDID" "$APP_PATH" || die "could not install $APP_PATH on $SIM_NAME ($SIM_UDID)"
 }
@@ -580,6 +603,7 @@ DEVICE_NAME=""
 prepare_device() {
     # The name is the first column of devicectl's table; names can hold single spaces, columns are wider apart.
     DEVICE_NAME=$(xcrun devicectl list devices 2>/dev/null | grep -F "$DEVICE_UDID" | head -n 1 | sed -E 's/  +.*$//' || true)
+    if [[ ${PROFHARNESS_SKIP_INSTALL:-} == 1 ]]; then return 0; fi
     note "installing $APP_PATH on device $DEVICE_UDID"
     xcrun devicectl device install app --device "$DEVICE_UDID" "$APP_PATH" || die "could not install $APP_PATH on device $DEVICE_UDID"
 }
@@ -975,6 +999,374 @@ run_app() {
     ((failures == 0)) || exit 1
 }
 
+# MARK: - A3 matrix
+
+# Seconds a matrix run takes beyond its duration, for the estimate: the launch through devicectl, the app's start and
+# teardown, and copying the report back.
+MATRIX_RUN_OVERHEAD=25
+# Failed runs in a row after which the matrix stops, since the device is likely gone; rerunning resumes it.
+MATRIX_MAX_CONSECUTIVE_FAILURES=3
+
+# The plan, from matrix_plan: one entry per run, in run order.
+PLAN_ID=()
+PLAN_RATE=()
+PLAN_LOAD=()
+PLAN_ENGINE=()       # off, or on
+PLAN_INTERVAL=()     # ms, empty for an off-run
+PLAN_GROUP=()        # 1-based: one group per rate and load
+PLAN_POSITION=()
+PLAN_NEIGHBOURS=()   # an on-run's off-run ids, space-separated
+PLAN_GROUPS=0
+# Set by run_matrix for matrix_write_manifest.
+MATRIX_DEVICE=""
+MATRIX_WARMUP=""
+MATRIX_OPTIONS_KEY=""
+MATRIX_ORDER_TEXT=""
+
+matrix_add() { # rate load engine interval group position neighbours
+    local index=$((${#PLAN_ID[@]} + 1))
+    PLAN_ID+=("$(matrix_id "$index" "$1" "$2" "$4")")
+    PLAN_RATE+=("$1")
+    PLAN_LOAD+=("$2")
+    PLAN_ENGINE+=("$3")
+    PLAN_INTERVAL+=("$4")
+    PLAN_GROUP+=("$5")
+    PLAN_POSITION+=("$6")
+    PLAN_NEIGHBOURS+=("$7")
+}
+
+# A run's directory name: 002-120hz-load30-100ms, 001-120hz-load30-off.
+matrix_id() { # index rate load interval
+    if [[ -n $4 ]]; then printf '%03d-%shz-load%s-%sms' "$1" "$2" "$3" "$4"; else printf '%03d-%shz-load%s-off' "$1" "$2" "$3"; fi
+}
+
+# The run order. For each rate and then each load, an off-run, then --reps blocks, each block the engine-on intervals
+# followed by an off-run; odd blocks take the intervals in the order given, even blocks reversed (off, 100, 10, off,
+# 10, 100, off, ...). Every engine-on run has an off-run on each side within two runs of it, two neighbouring blocks
+# share the off-run between them, and each interval sits next to the earlier off-run in half the blocks and next to
+# the later one in the other half, so a steady drift in the device's state moves the two neighbours' mean as much as it
+# moves the run. A group of r reps and k intervals is r * k on-runs and r + 1 off-runs: one off-run per block, plus one.
+matrix_plan() { # rates loads intervals reps
+    local -a rates=() loads=() intervals=() reversed=() order=()
+    local rate load interval group=0 block slot index previous next offs=$(($4 + 1)) i
+    IFS=',' read -r -a rates <<<"$1"
+    IFS=',' read -r -a loads <<<"$2"
+    IFS=',' read -r -a intervals <<<"$3"
+    for ((i = ${#intervals[@]} - 1; i >= 0; i--)); do reversed+=("${intervals[$i]}"); done
+    for rate in "${rates[@]}"; do
+        for load in "${loads[@]}"; do
+            group=$((group + 1))
+            matrix_add "$rate" "$load" off "" "$group" "off 1 of $offs" ""
+            for ((block = 1; block <= $4; block++)); do
+                if ((block % 2 == 1)); then order=("${intervals[@]}"); else order=("${reversed[@]}"); fi
+                index=${#PLAN_ID[@]}
+                previous=${PLAN_ID[$((index - 1))]}
+                next=$(matrix_id $((index + ${#order[@]} + 1)) "$rate" "$load" "")
+                slot=0
+                for interval in "${order[@]}"; do
+                    slot=$((slot + 1))
+                    matrix_add "$rate" "$load" on "$interval" "$group" "block $block of $4, slot $slot of ${#order[@]}" "$previous $next"
+                done
+                matrix_add "$rate" "$load" off "" "$group" "off $((block + 1)) of $offs" ""
+            done
+        done
+    done
+    PLAN_GROUPS=$group
+}
+
+# Dies unless $2 is a comma-separated list of distinct values of the kind $3: rate, load or interval. Sets LIST_VALUE
+# to the list in base 10 without leading zeros (060 is 60, 033.50 is 33.5), as the runs' options and matrix.json give it.
+LIST_VALUE=""
+check_list() { # option value kind
+    local -a values=()
+    local value seen="," fraction
+    [[ -n $2 && $2 != *,, && $2 != ,* && $2 != *, && $2 != *",,"* ]] || die "$1 needs a comma-separated list, not '$2'"
+    IFS=',' read -r -a values <<<"$2"
+    for value in "${values[@]}"; do
+        case $3 in
+            rate) if ! is_uint "$value" || ((10#$value < 1 || 10#$value > 240)); then die "$1: a rate is a whole number of Hz from 1 to 240, not '$value'"; fi ;;
+            interval) if ! is_uint "$value" || ((10#$value == 0)); then die "$1: an interval is a positive whole number of ms, not '$value'"; fi ;;
+            load)
+                if ! is_number "$value" || [[ $value =~ ^0*([.]0*)?$ ]] || ! awk -v v="$value" 'BEGIN { exit !(v <= 200) }'; then
+                    die "$1: a load is a percentage above 0, up to 200, not '$value'"
+                fi
+                ;;
+        esac
+        if [[ $value == *.* ]]; then
+            fraction=${value#*.}
+            while [[ $fraction == *0 ]]; do fraction=${fraction%0}; done
+            value="$(decimal "${value%%.*}")${fraction:+.$fraction}"
+        else
+            value=$(decimal "$value")
+        fi
+        [[ $seen != *",$value,"* ]] || die "$1 lists $value twice"
+        seen+="$value,"
+    done
+    LIST_VALUE=${seen:1}
+    LIST_VALUE=${LIST_VALUE%,}
+}
+
+# A key=value field of a run's state file.
+state_get() { # file key
+    if [[ -f $1 ]]; then grep -m 1 "^$2=" "$1" | cut -d= -f2- || true; fi
+}
+
+# The manifest: the options, the order, and every run with its cell, position, neighbours and state, written whole
+# after each run (to a temporary file first, so an interrupted write leaves the last one).
+matrix_write_manifest() { # out
+    local out=$1 i state status attempts result report detail json_interval reasons neighbours word separator reason excluded first=1
+    {
+        printf '{\n'
+        printf '  "schemaVersion": 1,\n'
+        printf '  "app": "A3",\n'
+        printf '  "scenario": "frameLoad",\n'
+        printf '  "device": %s,\n' "$(json_string_or_null "$MATRIX_DEVICE")"
+        printf '  "updatedAt": %s,\n' "$(json_string "$(utc_now)")"
+        printf '  "optionsKey": %s,\n' "$(json_string "$MATRIX_OPTIONS_KEY")"
+        printf '  "order": %s,\n' "$(json_string "$MATRIX_ORDER_TEXT")"
+        printf '  "runs": [\n'
+        for i in "${!PLAN_ID[@]}"; do
+            state="$out/runs/${PLAN_ID[$i]}/state"
+            status=$(state_get "$state" status)
+            attempts=$(state_get "$state" attempts)
+            result=$(state_get "$state" result)
+            report=$(state_get "$state" report)
+            detail=$(state_get "$state" detail)
+            json_interval=null
+            if [[ -n ${PLAN_INTERVAL[$i]} ]]; then json_interval=${PLAN_INTERVAL[$i]}; fi
+            reasons="["
+            separator=""
+            if [[ -f $state ]]; then
+                while IFS= read -r reason; do
+                    reasons+="$separator$(json_string "${reason#exclusion=}")"
+                    separator=", "
+                done < <(grep '^exclusion=' "$state" || true)
+            fi
+            reasons+="]"
+            neighbours="["
+            separator=""
+            for word in ${PLAN_NEIGHBOURS[$i]}; do
+                neighbours+="$separator$(json_string "$word")"
+                separator=", "
+            done
+            neighbours+="]"
+            excluded=false
+            if [[ $reasons != "[]" ]]; then excluded=true; fi
+            if ((first)); then first=0; else printf ',\n'; fi
+            printf '    {"id": %s, "index": %d, "rateHz": %s, "loadPercent": %s, "engine": "%s", "intervalMs": %s, "group": %d, "position": %s, ' \
+                "$(json_string "${PLAN_ID[$i]}")" $((i + 1)) "${PLAN_RATE[$i]}" "$(json_string "${PLAN_LOAD[$i]}")" "${PLAN_ENGINE[$i]}" "$json_interval" \
+                "${PLAN_GROUP[$i]}" "$(json_string "${PLAN_POSITION[$i]}")"
+            printf '"scenarioOptions": {"loadPercent": %s, "rateHz": "%s", "warmupSeconds": %s}, ' \
+                "$(json_string "${PLAN_LOAD[$i]}")" "${PLAN_RATE[$i]}" "$(json_string "$MATRIX_WARMUP")"
+            printf '"offNeighbours": %s, "status": "%s", "attempts": %d, "result": %s, "report": %s, "detail": %s, "excluded": %s, "exclusions": %s}' \
+                "$neighbours" "${status:-pending}" "${attempts:-0}" "$(json_string_or_null "$result")" "$(json_string_or_null "$report")" \
+                "$(json_string_or_null "$detail")" "$excluded" "$reasons"
+        done
+        printf '\n  ]\n}\n'
+    } >"$out/matrix.json.tmp"
+    mv "$out/matrix.json.tmp" "$out/matrix.json"
+}
+
+# `2 h 06 min` or `14 min` for a number of seconds.
+matrix_duration_text() { # seconds
+    local minutes=$((($1 + 30) / 60))
+    if ((minutes >= 60)); then printf '%d h %02d min' $((minutes / 60)) $((minutes % 60)); else printf '%d min' "$minutes"; fi
+}
+
+run_matrix() {
+    local target="" udid="" opt_rates=120 opt_loads=30,60,85 opt_intervals=100,10 reps=5 duration=130 warmup=10 cooldown=60 out="" dry_run=0
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --device) check_value "$1" $# "${2:-}" any; [[ -z $target ]] || die "pass one of --sim and --device"; target=device; udid=$2; shift 2 ;;
+            --sim) check_value "$1" $# "${2:-}" any; [[ -z $target ]] || die "pass one of --sim and --device"; target=simulator; udid=$2; shift 2 ;;
+            --rates) check_value "$1" $# "${2:-}" any; check_list "$1" "$2" rate; opt_rates=$LIST_VALUE; shift 2 ;;
+            --loads) check_value "$1" $# "${2:-}" any; check_list "$1" "$2" load; opt_loads=$LIST_VALUE; shift 2 ;;
+            --intervals) check_value "$1" $# "${2:-}" any; check_list "$1" "$2" interval; opt_intervals=$LIST_VALUE; shift 2 ;;
+            --reps) check_value "$1" $# "${2:-}" positive; reps=$(decimal "$2"); shift 2 ;;
+            --duration) check_value "$1" $# "${2:-}" number; duration=$2; shift 2 ;;
+            --warmup) check_value "$1" $# "${2:-}" number; warmup=$2; shift 2 ;;
+            --cooldown) check_value "$1" $# "${2:-}" uint; cooldown=$(decimal "$2"); shift 2 ;;
+            --out) check_value "$1" $# "${2:-}" any; out=$2; shift 2 ;;
+            --dry-run) dry_run=1; shift ;;
+            -h | --help) usage; exit 0 ;;
+            *) die "A3 matrix: unknown option $1" ;;
+        esac
+    done
+    awk -v d="$duration" -v w="$warmup" 'BEGIN { exit !(d > w) }' || die "--duration ($duration) must be longer than --warmup ($warmup)"
+    [[ $dry_run == 1 || -n $target ]] || die "A3 matrix needs --device <udid> (or --sim <udid> to try the driver; a simulator's timing is not a valid measurement)"
+
+    matrix_plan "$opt_rates" "$opt_loads" "$opt_intervals" "$reps"
+    local total=${#PLAN_ID[@]} on=0 off=0 i interval
+    for i in "${!PLAN_ID[@]}"; do
+        if [[ ${PLAN_ENGINE[$i]} == on ]]; then on=$((on + 1)); else off=$((off + 1)); fi
+    done
+    local measured seconds
+    measured=$(awk -v d="$duration" -v w="$warmup" 'BEGIN { printf "%g", d - w }')
+    seconds=$(awk -v n="$total" -v d="$duration" -v o="$MATRIX_RUN_OVERHEAD" -v g="$PLAN_GROUPS" -v c="$cooldown" 'BEGIN { printf "%d", n * (d + o) + (g - 1) * c }')
+    MATRIX_DEVICE=$udid
+    MATRIX_WARMUP=$warmup
+    # The device too, so a matrix is never resumed on another one.
+    MATRIX_OPTIONS_KEY="target=${target:-none} device=${udid:-none} rates=$opt_rates loads=$opt_loads intervals=$opt_intervals reps=$reps duration=$duration warmup=$warmup"
+    MATRIX_ORDER_TEXT="per rate and load: an off-run, then $reps blocks of the engine-on intervals (${opt_intervals//,/, } ms, reversed in even blocks), each followed by an off-run; an engine-on run's neighbours are the off-runs either side of its block"
+
+    local summary
+    summary="A3 matrix: frameLoad, ${duration} s runs (${warmup} s warm-up, ${measured} s measured); rates ${opt_rates//,/, } Hz; loads ${opt_loads//,/, }%;"
+    summary+=" engine off and on at ${opt_intervals//,/, } ms; $reps engine-on runs per cell"
+    echo "$summary"
+    echo "order: $MATRIX_ORDER_TEXT"
+    local per_interval=""
+    local -a each=()
+    IFS=',' read -r -a each <<<"$opt_intervals"
+    for interval in "${each[@]}"; do per_interval+="${per_interval:+, }$((on / ${#each[@]})) at $interval ms"; done
+    echo "$total runs in $PLAN_GROUPS group(s): $off engine-off, $on engine-on ($per_interval)"
+    echo "estimate: about $(matrix_duration_text "$seconds") ($total runs x (${duration} s + about ${MATRIX_RUN_OVERHEAD} s to launch and collect) + $((PLAN_GROUPS - 1)) cooldown(s) x ${cooldown} s between groups)"
+
+    if [[ -n $out && -d $out ]]; then out=$(cd "$out" && pwd); fi
+    if ((dry_run)); then
+        echo
+        printf '  %-24s %-7s %-5s %-7s %-27s %s\n' run rate load engine position "off-runs either side"
+        for i in "${!PLAN_ID[@]}"; do
+            local engine=off status="" neighbours="-" word
+            if [[ ${PLAN_ENGINE[$i]} == on ]]; then
+                engine="${PLAN_INTERVAL[$i]} ms"
+                neighbours=""
+                for word in ${PLAN_NEIGHBOURS[$i]}; do neighbours+="${neighbours:+ and }${word%%-*}"; done
+            fi
+            if [[ -n $out ]]; then status=$(state_get "$out/runs/${PLAN_ID[$i]}/state" status); fi
+            printf '  %-24s %-7s %-5s %-7s %-27s %s%s\n' "${PLAN_ID[$i]}" "${PLAN_RATE[$i]} Hz" "${PLAN_LOAD[$i]}%" "$engine" "${PLAN_POSITION[$i]}" \
+                "$neighbours" "${status:+  [$status]}"
+        done
+        if [[ -n $target && -n $out && -f $out/.matrix-options && $(cat "$out/.matrix-options") != "$MATRIX_OPTIONS_KEY" ]]; then
+            note "$out holds a matrix with other options ($(cat "$out/.matrix-options")); running these would refuse it"
+        fi
+        return 0
+    fi
+
+    if [[ -z $out ]]; then out="$SCRIPT_DIR/out/a3-matrix-$(date -u +%Y%m%d-%H%M%S)"; fi
+    mkdir -p "$out/runs" || die "could not make $out"
+    out=$(cd "$out" && pwd)
+    if [[ -f $out/.matrix-options ]]; then
+        [[ $(cat "$out/.matrix-options") == "$MATRIX_OPTIONS_KEY" ]] ||
+            die "$out holds a matrix with other options ($(cat "$out/.matrix-options")); pass those to resume it, or another --out"
+    else
+        printf '%s\n' "$MATRIX_OPTIONS_KEY" >"$out/.matrix-options"
+    fi
+    note "matrix in $out; rerun the same command (with --out $out) to resume it"
+
+    # PROFHARNESS_MATRIX_RUN, a command run in place of run.sh with the same arguments, is for trying the driver without
+    # a device; PROFHARNESS_SUMMARIZE names a built profharness-summarize, for the exclusion check.
+    local -a runner=("${PROFHARNESS_MATRIX_RUN:-$SCRIPT_DIR/run.sh}")
+    local summarize_bin=${PROFHARNESS_SUMMARIZE:-}
+    if [[ -z $summarize_bin ]]; then
+        note "building profharness-summarize for the exclusion check"
+        swift build --quiet --package-path "$HARNESS_DIR" --product profharness-summarize || die "could not build profharness-summarize"
+        summarize_bin="$(swift build --package-path "$HARNESS_DIR" --show-bin-path)/profharness-summarize"
+    fi
+    if [[ -z ${PROFHARNESS_MATRIX_RUN:-} ]]; then
+        # Installed once here; each run skips the install.
+        resolve_app A3 "$target"
+        if [[ $target == device ]]; then DEVICE_UDID=$udid; prepare_device; else SIM_UDID=$udid; prepare_simulator; fi
+        export PROFHARNESS_SKIP_INSTALL=1
+    fi
+    matrix_write_manifest "$out"
+
+    local dir state attempt existing number try record report relative result detail status reason check last_group="" ran=0 failed_in_row=0 failures=0 excluded=0 done_count=0
+    local target_flag=--sim
+    local reasons reason_count
+    local -a args=()
+    if [[ $target == device ]]; then target_flag=--device; fi
+    for i in "${!PLAN_ID[@]}"; do
+        dir="$out/runs/${PLAN_ID[$i]}"
+        state="$dir/state"
+        if [[ $(state_get "$state" status) == completed ]]; then
+            done_count=$((done_count + 1))
+            continue
+        fi
+        if ((ran > 0 && cooldown > 0)) && [[ ${PLAN_GROUP[$i]} != "$last_group" ]]; then
+            note "cooling down ${cooldown}s before ${PLAN_RATE[$i]} Hz at ${PLAN_LOAD[$i]}%"
+            sleep "$cooldown"
+        fi
+        last_group=${PLAN_GROUP[$i]}
+        ran=$((ran + 1))
+        mkdir -p "$dir"
+        # Each try gets a fresh attempt directory, past any an earlier, interrupted invocation left.
+        attempt=0
+        for existing in "$dir"/attempt-*; do
+            number=${existing##*/attempt-}
+            if [[ -d $existing ]] && is_uint "$number" && ((10#$number > attempt)); then attempt=$((10#$number)); fi
+        done
+        args=(A3 frameLoad "$target_flag" "$udid" --duration "$duration" --warmup "$warmup" --load "${PLAN_LOAD[$i]}" --rate "${PLAN_RATE[$i]}")
+        if [[ ${PLAN_ENGINE[$i]} == off ]]; then args+=(--engine off); else args+=(--interval-ms "${PLAN_INTERVAL[$i]}"); fi
+        report=""
+        for try in 1 2; do
+            attempt=$((attempt + 1))
+            note "[$((i + 1))/$total] ${PLAN_ID[$i]}: is the phone on its cable or Wi-Fi, with Auto-Lock off (Never), Low Power Mode off and no other app open?"
+            status=0
+            "${runner[@]}" "${args[@]}" --out "$dir/attempt-$attempt" || status=$?
+            record=$(find "$dir/attempt-$attempt" -mindepth 2 -maxdepth 2 -name run.json 2>/dev/null | head -n 1 || true)
+            result=""
+            detail=""
+            report=""
+            if [[ -n $record ]]; then
+                result=$(report_field result "$record")
+                detail=$(report_field detail "$record")
+                relative=$(report_field report "$record")
+                if [[ -n $relative && -f $(dirname "$record")/$relative ]]; then report="$(dirname "${record#"$out"/}")/$relative"; fi
+            fi
+            [[ -z $report ]] || break
+            [[ -n $detail ]] || detail="run.sh exited with status $status${result:+ ($result)} and no report"
+            if ((try == 1)); then note "[$((i + 1))/$total] ${PLAN_ID[$i]}: no report ($detail); trying once more"; fi
+        done
+        # One reason a line, joined with "; " for the console.
+        reasons=""
+        reason_count=0
+        check=""
+        if [[ -n $report ]]; then
+            if check=$("$summarize_bin" --a3-exclusions "$out/$report" 2>&1); then
+                while IFS= read -r reason; do
+                    if [[ -n $reason ]]; then reasons+="${reasons:+; }$reason"; reason_count=$((reason_count + 1)); fi
+                done <<<"$check"
+            else
+                note "could not check ${PLAN_ID[$i]}'s report for exclusions ($check); summarize checks it again"
+                check=""
+            fi
+        fi
+        {
+            printf 'status=%s\n' "$([[ -n $report ]] && echo completed || echo failed)"
+            printf 'attempts=%s\n' "$attempt"
+            printf 'result=%s\n' "$result"
+            printf 'report=%s\n' "$report"
+            printf 'detail=%s\n' "${detail//$'\n'/ }"
+            if ((reason_count > 0)); then
+                while IFS= read -r reason; do
+                    if [[ -n $reason ]]; then printf 'exclusion=%s\n' "$reason"; fi
+                done <<<"$check"
+            fi
+        } >"$state"
+        matrix_write_manifest "$out"
+        if [[ -n $report ]]; then
+            done_count=$((done_count + 1))
+            failed_in_row=0
+            if ((reason_count > 0)); then
+                excluded=$((excluded + 1))
+                note "[$((i + 1))/$total] ${PLAN_ID[$i]}: excluded: $reasons"
+            else
+                note "[$((i + 1))/$total] ${PLAN_ID[$i]}: done (${result:-?})"
+            fi
+        else
+            failures=$((failures + 1))
+            failed_in_row=$((failed_in_row + 1))
+            note "[$((i + 1))/$total] ${PLAN_ID[$i]}: failed after a retry: $detail"
+            if ((failed_in_row >= MATRIX_MAX_CONSECUTIVE_FAILURES)); then
+                note "$failed_in_row runs in a row failed; stopping (is the device connected and unlocked?). Rerun the same command to resume: completed runs are skipped, failed ones run again"
+                exit 1
+            fi
+        fi
+    done
+    note "$done_count of $total runs have a report, $failures failed this time, $excluded excluded this time; matrix.json in $out (run.sh summarize $out)"
+    ((failures == 0)) || exit 1
+}
+
 # MARK: - Main
 
 case ${1:-} in
@@ -983,5 +1375,6 @@ case ${1:-} in
     scenarios) shift; list_scenarios "$@" ;;
     -h | --help | help) usage ;;
     "") usage >&2; exit 2 ;;
+    A3) if [[ ${2:-} == matrix ]]; then shift 2; run_matrix "$@"; else run_app "$@"; fi ;;
     *) run_app "$@" ;;
 esac

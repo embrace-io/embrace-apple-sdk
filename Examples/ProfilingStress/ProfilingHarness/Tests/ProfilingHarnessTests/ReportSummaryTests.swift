@@ -30,6 +30,7 @@
             var report = HarnessReport.example
             report.run.scenario = scenario
             report.run.startedAt = startedAt
+            report.run.scenarioOptions = nil
             report.passed = passed
             report.outcome = outcome
             report.failureReasons = reasons
