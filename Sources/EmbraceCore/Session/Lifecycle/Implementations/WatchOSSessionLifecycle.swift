@@ -24,10 +24,16 @@
             appStateObserver = observer
         }
         let launchGracePeriod: TimeInterval
+        private let applicationState: () -> WKApplicationState
 
-        init(controller: SessionControllable, launchGracePeriod: TimeInterval = 5.0) {
+        init(
+            controller: SessionControllable,
+            launchGracePeriod: TimeInterval = 5.0,
+            applicationState: @escaping () -> WKApplicationState = { WKApplication.shared().applicationState }
+        ) {
             self.controller = controller
             self.launchGracePeriod = launchGracePeriod
+            self.applicationState = applicationState
 
             listenForAppLifecycle()
         }
@@ -38,7 +44,9 @@
                 return
             }
 
-            currentState = .unknown
+            // Read on every call: `setup()` runs again when the SDK starts, and the app may have
+            // become active since the first call.
+            currentState = Self.sessionState(for: applicationState())
 
             active = true
         }
@@ -67,6 +75,20 @@
 
         deinit {
             NotificationCenter.default.removeObserver(self)
+        }
+
+        /// An inactive app is on screen, as at launch before it becomes active, so it counts as
+        /// foreground. Many watchOS launches happen in the background, for example for background
+        /// refresh, complications or WatchConnectivity, and those start as background.
+        static func sessionState(for applicationState: WKApplicationState) -> SessionState {
+            switch applicationState {
+            case .active, .inactive:
+                return .foreground
+            case .background:
+                return .background
+            @unknown default:
+                return .unknown
+            }
         }
     }
 

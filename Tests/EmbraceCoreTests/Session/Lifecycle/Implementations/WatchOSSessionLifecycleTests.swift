@@ -36,10 +36,19 @@ import XCTest
 
         var mockController = MockSessionController()
         var lifecycle: WatchOSSessionLifecycle!
+        var appState: WKApplicationState = .active
 
         override func setUpWithError() throws {
-            lifecycle = WatchOSSessionLifecycle(controller: mockController)
+            lifecycle = makeLifecycle()
             lifecycle.setup()
+        }
+
+        private func makeLifecycle(launchGracePeriod: TimeInterval = 5.0) -> WatchOSSessionLifecycle {
+            WatchOSSessionLifecycle(
+                controller: mockController,
+                launchGracePeriod: launchGracePeriod,
+                applicationState: { [unowned self] in self.appState }
+            )
         }
 
         override func tearDownWithError() throws {
@@ -169,11 +178,21 @@ import XCTest
             XCTAssertFalse(mockController.didCallStartSession)
         }
 
-        func test_startSession_startsSessionInCurrentState() {
+        func test_startSession_inForegroundLaunch_startsForegroundSession() {
             lifecycle.startSession()
 
             XCTAssertTrue(mockController.didCallStartSession)
-            XCTAssertEqual(mockController.currentSession?.state, .unknown)
+            XCTAssertEqual(mockController.currentSession?.state, .foreground)
+        }
+
+        func test_startSession_inBackgroundLaunch_startsBackgroundSession() {
+            appState = .background
+            lifecycle.setup()
+
+            lifecycle.startSession()
+
+            XCTAssertTrue(mockController.didCallStartSession)
+            XCTAssertEqual(mockController.currentSession?.state, .background)
         }
 
         func test_startSession_afterBecomingActive_startsForegroundSession() {
@@ -193,7 +212,7 @@ import XCTest
 
             XCTAssertTrue(mockController.didCallEndSession)
             XCTAssertTrue(mockController.didCallStartSession)
-            XCTAssertEqual(mockController.currentSession?.state, .unknown)
+            XCTAssertEqual(mockController.currentSession?.state, .foreground)
         }
 
         // MARK: - endSession
@@ -290,7 +309,7 @@ import XCTest
         }
 
         func test_appDidBecomeActive_coldStartSession_afterGracePeriod_startsNewForegroundSession() {
-            lifecycle = WatchOSSessionLifecycle(controller: mockController, launchGracePeriod: 0)
+            lifecycle = makeLifecycle(launchGracePeriod: 0)
             lifecycle.setup()
 
             mockController.nextSessionColdStart = true
@@ -385,19 +404,44 @@ import XCTest
             XCTAssertEqual(lifecycle.currentState, .background)
         }
 
-        func test_currentState_afterSetup_isUnknown() {
-            let lifecycle = WatchOSSessionLifecycle(controller: mockController)
+        func test_currentState_afterSetup_whenActive_isForeground() {
+            appState = .active
             lifecycle.setup()
 
-            XCTAssertEqual(lifecycle.currentState, .unknown)
+            XCTAssertEqual(lifecycle.currentState, .foreground)
         }
 
-        func test_currentState_setupAgainAfterBecomingActive_isResetToUnknown() {
-            lifecycle.appDidBecomeActive()
+        func test_currentState_afterSetup_whenInactive_isForeground() {
+            appState = .inactive
+            lifecycle.setup()
+
+            XCTAssertEqual(lifecycle.currentState, .foreground)
+        }
+
+        func test_currentState_afterSetup_whenInBackground_isBackground() {
+            appState = .background
+            lifecycle.setup()
+
+            XCTAssertEqual(lifecycle.currentState, .background)
+        }
+
+        func test_currentState_setupAgainAfterBecomingActive_isForeground() {
+            // A background launch, and the SDK is started once the app is on screen.
+            appState = .background
+            lifecycle.setup()
+            appState = .active
 
             lifecycle.setup()
 
-            XCTAssertEqual(lifecycle.currentState, .unknown)
+            XCTAssertEqual(lifecycle.currentState, .foreground)
+        }
+
+        func test_currentState_withRealApplicationState_isKnown() {
+            let lifecycle = WatchOSSessionLifecycle(controller: mockController)
+
+            lifecycle.setup()
+
+            XCTAssertNotEqual(lifecycle.currentState, .unknown)
         }
     }
 
