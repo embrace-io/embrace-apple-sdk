@@ -2,10 +2,11 @@
 //  Copyright © 2026 Embrace Mobile, Inc. All rights reserved.
 //
 
-import A3Scenarios
 import Foundation
 import ProfilingHarness
 import XCTest
+
+@testable import A3Scenarios
 
 /// Runs every A3 scenario for real through the harness's runner, with the game loop on this test runner's main thread
 /// while XCTest's wait spins its run loop: the simulator smoke test the spec asks for, without Tuist.
@@ -94,6 +95,9 @@ final class A3ScenarioRunTests: XCTestCase {
         XCTAssertNotNil(report.scenarioDetails["load110Frames"])
         XCTAssertNotNil(report.scenarioDetails["load30WorkIterationsPerUs"])
         XCTAssertNotNil(report.scenarioDetails["load110WorkIterationsPerUs"])
+        // The 110% phase's drops are its own: its callbacks run past the frame.
+        let highDropped = Int(report.scenarioDetails["load110DroppedFrames"] ?? "") ?? 0
+        XCTAssertEqual(Int(report.scenarioDetails["load110DroppedSlowUpdate"] ?? ""), highDropped, "\(report.scenarioDetails)")
         // Reported, not gated: on the simulator the host's core runs the light phase slower as the run goes on (the 30%
         // phase came out 4% to 15% long across runs after its own 2 s of correction, the 110% phase on target).
         XCTAssertGreaterThan(Double(report.scenarioDetails["load30AchievedPermille"] ?? "") ?? 0, 0)
@@ -150,6 +154,24 @@ final class A3ScenarioRunTests: XCTestCase {
             XCTAssertNil(report.statistics)
         }
         XCTAssertEqual(report.scenarioDetails["callbacksNotKept"], "0")
+        // Every dropped frame has one cause, and each listed window has its cause and timings.
+        let causes = FrameCause.allCases.map { Int(report.scenarioDetails[FrameLoopChecks.causeKey("dropped", $0)] ?? "") ?? -1 }
+        XCTAssertTrue(causes.allSatisfy { $0 >= 0 }, "\(causes)")
+        XCTAssertEqual(causes.reduce(0, +), Int(report.scenarioDetails["droppedFrames"] ?? ""), "per-cause counts sum to droppedFrames")
+        let windows = (report.scenarioDetails["droppedFrameWindows"] ?? "").split(separator: ",").count
+        let parallel = [
+            "droppedFrameWindowCauses", "droppedFrameWindowStartLatenessMs", "droppedFrameWindowStartExcessLatenessMs", "droppedFrameWindowUpdateMs",
+            "droppedFrameWindowDrawableWaitMs", "droppedFrameWindowEndLatenessMs", "droppedFrameWindowEndExcessLatenessMs"
+        ]
+        for key in parallel {
+            XCTAssertEqual((report.scenarioDetails[key] ?? "").split(separator: ",").count, windows, key)
+        }
+        // The link's timestamps and the callback's ticks are on one clock: the median callback starts after its vsync and
+        // within a frame of it (about 5 ms after, at 60 Hz, on the simulator).
+        let lateness = try XCTUnwrap(Double(report.scenarioDetails["startLatenessP50Ms"] ?? ""))
+        let frameMs = try XCTUnwrap(Double(report.scenarioDetails["expectedMedianMs"] ?? ""))
+        XCTAssertGreaterThan(lateness, -0.5)
+        XCTAssertLessThan(lateness, frameMs)
         XCTAssertEqual(report.scenarioDetails["excludedLongIntervals"], "0", "the display link never paused")
         XCTAssertGreaterThan(Double(report.scenarioDetails["loadWorkIterationsPerUs"] ?? "") ?? 0, 0)
         let warmup = Double(options["warmupSeconds"] ?? "0") ?? 0

@@ -287,6 +287,7 @@ enum FrameLoopChecks {
     }
 
     static func milliseconds(_ ns: UInt64) -> String { String(format: "%.3f", Double(ns) / 1e6) }
+    static func milliseconds(_ ns: Int64) -> String { String(format: "%.3f", Double(ns) / 1e6) }
 
     static func recordTiming(_ context: ScenarioContext, summary: FrameTimingSummary, ended: FrameLoopState.End, setup: FrameLoopState.Setup) {
         context.setDetail("callbacks", String(summary.callbacks))
@@ -311,12 +312,43 @@ enum FrameLoopChecks {
         context.setDetail("frameWindowStartSeconds", String(format: "%.4f", runSeconds(summary.windowStartNs, context)))
         context.setDetail("frameWindowEndSeconds", String(format: "%.4f", runSeconds(summary.windowEndNs, context)))
         context.setDetail("clockOffsetDriftUs", String(format: "%.1f", Double(ended.clockAtEnd.offsetNs &- setup.clock.offsetNs) / 1000))
-        let dropped = summary.droppedIntervals
-        let listed = longestInTimeOrder(dropped, FrameLoopScenarios.listedWindows).map {
-            String(format: "%.4f-%.4f", runSeconds($0.startNs, context), runSeconds($0.endNs, context))
-        }
-        context.setDetail("droppedFrameWindows", listed.joined(separator: ","))
+        context.setDetail("startLatenessP50Ms", milliseconds(summary.startLatenessP50Ns))
+        context.setDetail("startLatenessP99Ms", milliseconds(summary.startLatenessP99Ns))
+        context.setDetail("drawableWaitP99Ms", milliseconds(summary.drawableWaitP99Ns))
+        for (cause, count) in summary.droppedByCause { context.setDetail(causeKey("dropped", cause), String(count)) }
+        context.setDetail("onTimeLateStart", String(summary.onTimeLateStarts))
+        context.setDetail("onTimeLongDrawableWait", String(summary.onTimeLongDrawableWaits))
+        recordDroppedWindows(context, summary.droppedIntervals)
+    }
+
+    /// The detail key for `cause` after `prefix`: `droppedLateLink`, `load30DroppedSlowUpdate`.
+    static func causeKey(_ prefix: String, _ cause: FrameCause) -> String {
+        prefix + cause.rawValue.prefix(1).uppercased() + cause.rawValue.dropFirst()
+    }
+
+    /// The listed dropped frames (the longest, in time order): their windows, and in lists parallel to them (the same
+    /// order, comma-separated), each one's cause, the callback inside it (its start lateness raw and in excess, its update
+    /// and its drawable wait, in ms), and the start lateness, raw and in excess, of the callback that ended it. `-` where a
+    /// callback's timing is missing.
+    static func recordDroppedWindows(_ context: ScenarioContext, _ dropped: [FrameInterval]) {
+        let listed = longestInTimeOrder(dropped, FrameLoopScenarios.listedWindows)
+        func joined(_ value: (FrameInterval) -> String) -> String { listed.map(value).joined(separator: ",") }
+        func ms(_ ns: Int64?) -> String { ns.map { String(format: "%.3f", Double($0) / 1e6) } ?? "-" }
+        context.setDetail("droppedFrameWindows", joined { String(format: "%.4f-%.4f", runSeconds($0.startNs, context), runSeconds($0.endNs, context)) })
         context.setDetail("droppedFrameWindowsListed", "\(listed.count) of \(dropped.count)")
+        context.setDetail("droppedFrameWindowCauses", joined { ($0.cause ?? .unknown).rawValue })
+        context.setDetail("droppedFrameWindowStartLatenessMs", joined { ms($0.previous?.latenessNs) })
+        context.setDetail("droppedFrameWindowStartExcessLatenessMs", joined { ms($0.previous?.excessLatenessNs) })
+        context.setDetail("droppedFrameWindowUpdateMs", joined { ms($0.previous.map { Int64(clamping: $0.updateNs) }) })
+        context.setDetail("droppedFrameWindowDrawableWaitMs", joined { ms($0.previous.map { Int64(clamping: $0.drawableWaitNs) }) })
+        context.setDetail("droppedFrameWindowEndLatenessMs", joined { ms($0.next?.latenessNs) })
+        context.setDetail("droppedFrameWindowEndExcessLatenessMs", joined { ms($0.next?.excessLatenessNs) })
+    }
+
+    /// ` (lateLink 3, slowUpdate 0, drawableWait 1, unknown 0)`; empty when nothing was dropped.
+    static func causeText(_ counts: [FrameCause: Int]) -> String {
+        guard counts.values.contains(where: { $0 > 0 }) else { return "" }
+        return " (" + FrameCause.allCases.map { "\($0.rawValue) \(counts[$0] ?? 0)" }.joined(separator: ", ") + ")"
     }
 
     /// The `count` longest of `intervals` (by `actual`; the earlier of two the same length), in time order.
@@ -384,6 +416,9 @@ enum FrameLoopChecks {
             summary.frames, summary.measuredSeconds, summary.achievedHz, setup.configuration.rateHz, setup.configuration.load.description,
             summary.droppedFrames, summary.hitchRatioMsPerSecond, summary.hitchRating, Double(summary.callbackP50Ns) / 1e6,
             Double(summary.callbackP99Ns) / 1e6, Double(summary.callbackMaxNs) / 1e6)
+        if summary.droppedFrames > 0 {
+            detail += "; dropped by cause" + causeText(summary.droppedByCause)
+        }
         if summary.excludedLongIntervals > 0 {
             detail += String(
                 format: "; %d intervals over %.0f ms (%.1f ms in all) left out of the dropped frames and the hitch time: the link paused or the main thread stalled, which the watchdog judges",
@@ -416,6 +451,10 @@ enum FrameLoopChecks {
         context.setDetail("droppedWithoutSample", String(result.droppedWithoutSample))
         context.setDetail("onTimeWithSample", String(result.onTimeWithSample))
         context.setDetail("onTimeWithoutSample", String(result.onTimeWithoutSample))
+        for cause in FrameCause.allCases {
+            context.setDetail(causeKey("droppedWithSample", cause), String(result.droppedWithSampleByCause[cause] ?? 0))
+            context.setDetail(causeKey("droppedWithoutSample", cause), String(result.droppedWithoutSampleByCause[cause] ?? 0))
+        }
         func percent(_ value: Double?) -> String { value.map { String(format: "%.1f%%", $0 * 100) } ?? "-" }
         var detail =
             "\(result.droppedWithSample) of \(result.dropped) dropped frames (\(percent(result.droppedSampledShare))) had a sample in their first expected frame length, against \(result.onTimeWithSample) of \(result.onTime) on-time frames (\(percent(result.onTimeSampledShare)))"
@@ -503,9 +542,11 @@ enum FrameLoopChecks {
             context.setDetail("load\(percent)Frames", String(phase.frames))
             context.setDetail("load\(percent)DroppedFrames", String(phase.droppedFrames))
             context.setDetail("load\(percent)HitchRatioMsPerS", String(format: "%.3f", phase.hitchRatioMsPerSecond))
+            for cause in FrameCause.allCases { context.setDetail(causeKey("load\(percent)Dropped", cause), String(phase.droppedByCause[cause] ?? 0)) }
         }
         let text = phases.map {
-            String(format: "%.0f%%: %d frames, %d dropped, %.2f ms/s", Double($0.loadPermille) / 10, $0.frames, $0.droppedFrames, $0.hitchRatioMsPerSecond)
+            String(format: "%.0f%%: %d frames, %d dropped", Double($0.loadPermille) / 10, $0.frames, $0.droppedFrames)
+                + causeText($0.droppedByCause) + String(format: ", %.2f ms/s", $0.hitchRatioMsPerSecond)
         }
         return ScenarioCheck(
             name: "burstPhases", status: .informational,

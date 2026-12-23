@@ -408,6 +408,159 @@ final class FrameAccountingTests: XCTestCase {
         XCTAssertEqual(Double(fastest) / 1e6, 1, accuracy: 0.3, "\(fastest) ns")
     }
 
+    /// A callback's timing from its record: lateness on the uptime clock (the link's seconds against the ticks through the
+    /// timebase), and its time split into update, drawable wait and the rest of the draw.
+    func test_callbackTiming_fromARecord_throughTheTimebase() throws {
+        // A 24 MHz timebase (125/3 ns a tick), as on a device: the callback starts 600 µs after the vsync.
+        let clock = FrameClock(numer: 125, denom: 3, offsetNs: 0)
+        let vsync = 100.0
+        let start = UInt64(((vsync * 1e9 + 600_000) * 3 / 125).rounded())
+        let record = FrameRecord(
+            timestamp: vsync, targetTimestamp: vsync + 1 / 120.0, callbackStartTicks: start, updateEndTicks: start + 120_000,  // 5 ms
+            drawableWaitTicks: 24_000, callbackEndTicks: start + 120_000 + 48_000)  // 1 ms of wait in 2 ms of draw
+        let timing = try XCTUnwrap(CallbackTiming(record, clock: clock))
+        XCTAssertEqual(Double(timing.latenessNs), 600_000, accuracy: 100)
+        XCTAssertEqual(timing.updateNs, 5_000_000)
+        XCTAssertEqual(timing.drawableWaitNs, 1_000_000)
+        XCTAssertEqual(timing.drawNs, 1_000_000)
+        XCTAssertEqual(timing.durationNs, 7_000_000)
+        XCTAssertNil(CallbackTiming(FrameRecord(timestamp: 1, targetTimestamp: 2), clock: clock), "no ticks")
+        XCTAssertNil(CallbackTiming(FrameRecord(timestamp: 1, targetTimestamp: 2, callbackStartTicks: 10, updateEndTicks: 5), clock: clock), "out of order")
+    }
+
+    /// Each cause, and the boundaries of the rules, at 120 Hz (`E` = 8.33 ms, the abnormal share 2.08 ms).
+    func test_frameCause_classifiesEachCauseAndItsBoundaries() {
+        let frame = 1 / 120.0
+        let e = frame * 1e9
+        func timing(late: Double = 0.3e6, update: Double = 5e6, wait: Double = 0.05e6, draw: Double = 0.5e6) -> CallbackTiming {
+            CallbackTiming(latenessNs: Int64(late), updateNs: UInt64(update), drawableWaitNs: UInt64(wait), drawNs: UInt64(draw))
+        }
+        func cause(_ timing: CallbackTiming?) -> FrameCause { FrameCause.classify(expected: frame, previous: timing) }
+        // The previous callback finished within the frame: the link delivered the next one late.
+        XCTAssertEqual(cause(timing()), .lateLink)
+        // Exactly at the frame's end is within it; a nanosecond past is not.
+        XCTAssertEqual(cause(timing(late: 0, update: e - 0.55e6, wait: 0.05e6, draw: 0.5e6)), .lateLink)
+        XCTAssertEqual(cause(timing(late: 1, update: e - 0.55e6, wait: 0.05e6, draw: 0.5e6)), .slowUpdate)
+        // Past the frame by its own update: slowUpdate (burstLoad's 110%).
+        XCTAssertEqual(cause(timing(update: 1.1 * e)), .slowUpdate)
+        // Past the frame by a drawable wait over a quarter of the frame; at a quarter it is not abnormal.
+        XCTAssertEqual(cause(timing(update: 6e6, wait: 2.5e6)), .drawableWait)
+        XCTAssertEqual(cause(timing(late: 0, update: 6.4e6, wait: 0.25 * e, draw: 0)), .slowUpdate)
+        // Past the frame because it started late: lateLink, even with a normal update.
+        XCTAssertEqual(cause(timing(late: 3e6, update: 5.5e6)), .lateLink)
+        // Both abnormal: the larger decides.
+        XCTAssertEqual(cause(timing(late: 2.5e6, update: 4e6, wait: 3e6)), .drawableWait)
+        XCTAssertEqual(cause(timing(late: 3e6, update: 4e6, wait: 2.5e6)), .lateLink)
+        // Past the frame by the draw, present and commit: unknown; and with no timing at all.
+        XCTAssertEqual(cause(timing(update: 2e6, draw: 7e6)), .unknown)
+        XCTAssertEqual(cause(nil), .unknown)
+        XCTAssertEqual(FrameCause.classify(expected: 0, previous: timing()), .unknown)
+        // Only the excess lateness counts: a callback at the link's usual offset (5 ms on the simulator at 60 Hz) that runs
+        // past the frame is slowUpdate, and one 3 ms past it is lateLink.
+        func cause(_ timing: CallbackTiming, excess: Double) -> FrameCause {
+            var timing = timing
+            timing.excessLatenessNs = Int64(excess)
+            return FrameCause.classify(expected: frame, previous: timing)
+        }
+        XCTAssertEqual(cause(timing(late: 5e6, update: 5e6), excess: 0), .lateLink, "finished within the frame")
+        XCTAssertEqual(cause(timing(late: 5e6, update: 9e6), excess: 0), .slowUpdate)
+        XCTAssertEqual(cause(timing(late: 8e6, update: 5.5e6), excess: 3e6), .lateLink)
+    }
+
+    /// A load over the frame (burstLoad's 110% at 60 Hz) as the link delivers it: each callback starts at the link's offset
+    /// after its vsync or when the one before it ends, whichever is later, and the link skips a vsync once the lateness
+    /// builds up past a frame. The callbacks that end up late are late because of the loop's own overruns, so every drop
+    /// is slowUpdate, not lateLink.
+    func test_ownOverruns_delayingTheNextCallbacks_areSlowUpdate() throws {
+        let period = 1 / 60.0
+        let offset = 0.005
+        let duration = 1.1 * period
+        var records: [FrameRecord] = []
+        var vsync = 100.0
+        var previousEnd = 0.0
+        for _ in 0..<60 {
+            let start = max(vsync + offset, previousEnd)
+            let end = start + duration
+            let startTicks = UInt64((start * 1e9).rounded())
+            records.append(
+                FrameRecord(
+                    timestamp: vsync, targetTimestamp: vsync + period, callbackStartTicks: startTicks, updateEndTicks: startTicks + UInt64(duration * 0.97e9),
+                    drawableWaitTicks: 10_000, callbackEndTicks: UInt64((end * 1e9).rounded()), loadPermille: 1100))
+            previousEnd = end
+            // The next callback is for the latest vsync whose usual time has passed by the time this one ends, and at
+            // least the next one.
+            vsync = max(vsync + period, vsync + (((end - offset) - vsync) / period).rounded(.down) * period)
+        }
+        let summary = try XCTUnwrap(FrameTimingSummary.measure(records, clock: clock))
+        XCTAssertGreaterThan(summary.droppedFrames, 3)
+        XCTAssertEqual(summary.droppedByCause[.slowUpdate], summary.droppedFrames, "\(summary.droppedByCause)")
+        XCTAssertEqual(summary.onTimeLateStarts, 0, "the late starts are explained by the callback before")
+    }
+
+    /// The accounting classifies each dropped frame from the callback inside it, counts on-time frames that started late
+    /// or waited long, and splits the phases and the attribution by cause.
+    func test_droppedFrames_areClassifiedAndCounted() throws {
+        var records = steady(41, hz: 120)
+        let frameNs = 1e9 / 120
+        func ticks(_ index: Int) -> UInt64 { records[index].callbackStartTicks }
+        func shift(from index: Int, by seconds: Double) {
+            for later in index..<records.count {
+                records[later].timestamp += seconds
+                records[later].targetTimestamp += seconds
+                records[later].callbackStartTicks += UInt64(seconds * 1e9)
+                records[later].updateEndTicks += UInt64(seconds * 1e9)
+                records[later].callbackEndTicks += UInt64(seconds * 1e9)
+            }
+        }
+        // Frame 9-10: callback 9 runs its update 12 ms (slowUpdate); the link then skips a vsync.
+        records[9].updateEndTicks = ticks(9) + 12_000_000
+        records[9].callbackEndTicks = ticks(9) + 12_500_000
+        shift(from: 10, by: 1 / 120.0)
+        // Frame 19-20: callback 19 waits 9 ms for a drawable (drawableWait).
+        records[19].drawableWaitTicks = 9_000_000
+        records[19].callbackEndTicks = records[19].updateEndTicks + 9_200_000
+        shift(from: 20, by: 1 / 120.0)
+        // Frame 29-30: callback 29 is normal, and the next one comes two vsyncs late (lateLink), starting 1 ms late.
+        shift(from: 30, by: 2 / 120.0)
+        records[30].callbackStartTicks += 1_000_000
+        records[30].updateEndTicks += 1_000_000
+        records[30].callbackEndTicks += 1_000_000
+        // Frame 34-35 on time, but callback 34 started 3 ms late and waited 2.5 ms for a drawable.
+        records[34].callbackStartTicks += 3_000_000
+        records[34].updateEndTicks = records[34].callbackStartTicks + 500_000
+        records[34].drawableWaitTicks = 2_500_000
+        records[34].callbackEndTicks = records[34].updateEndTicks + 2_600_000
+        let summary = try XCTUnwrap(FrameTimingSummary.measure(records, clock: clock))
+        XCTAssertEqual(summary.droppedFrames, 3)
+        XCTAssertEqual(summary.droppedIntervals.map { $0.cause }, [.slowUpdate, .drawableWait, .lateLink])
+        XCTAssertEqual(summary.droppedByCause, [.lateLink: 1, .slowUpdate: 1, .drawableWait: 1, .unknown: 0])
+        XCTAssertEqual(summary.droppedByCause.values.reduce(0, +), summary.droppedFrames)
+        XCTAssertEqual(summary.onTimeLateStarts, 1)
+        XCTAssertEqual(summary.onTimeLongDrawableWaits, 1)
+        XCTAssertTrue(summary.intervals.allSatisfy { $0.dropped == ($0.cause != nil) })
+        let late = summary.droppedIntervals[2]
+        XCTAssertEqual(Double(try XCTUnwrap(late.next?.excessLatenessNs)), 1_000_000, accuracy: 10)
+        XCTAssertEqual(Double(try XCTUnwrap(late.next?.latenessNs)), 1_000_000, accuracy: 10)
+        XCTAssertEqual(Double(try XCTUnwrap(late.previous?.latenessNs)), 0, accuracy: 10)
+        XCTAssertEqual(Double(summary.startLatenessP50Ns), 0, accuracy: 10)
+        XCTAssertEqual(Double(summary.drawableWaitP99Ns), 9_000_000, accuracy: 10)
+        XCTAssertLessThan(Double(summary.startLatenessP99Ns), frameNs)
+
+        // The frame check and the phases carry the split.
+        let check = FrameLoopChecks.frameTiming(summary, setup: setup(), notKept: 0)
+        XCTAssertTrue(check.detail.contains("dropped by cause (lateLink 1, slowUpdate 1, drawableWait 1, unknown 0)"), check.detail)
+        let phases = LoadPhase.phases(summary.intervals)
+        XCTAssertEqual(phases.first?.droppedByCause, [.lateLink: 1, .slowUpdate: 1, .drawableWait: 1, .unknown: 0])
+
+        // A sample in the first frame length of the slowUpdate frame only.
+        let attribution = FrameAttribution.attribute(summary.intervals, samples: [summary.droppedIntervals[0].startNs + 1_000_000])
+        XCTAssertEqual(attribution.droppedWithSampleByCause[.slowUpdate], 1)
+        XCTAssertEqual(attribution.droppedWithSampleByCause[.lateLink], 0)
+        XCTAssertEqual(attribution.droppedWithoutSampleByCause[.lateLink], 1)
+        XCTAssertEqual(attribution.droppedWithoutSampleByCause[.drawableWait], 1)
+        XCTAssertEqual(FrameLoopChecks.causeKey("load30Dropped", .slowUpdate), "load30DroppedSlowUpdate")
+    }
+
     /// The not-running share against the time outside the callbacks, per 3 s sub-window too.
     func test_alignment_comparesTheNotRunningShareWithTheIdleTime() throws {
         // 6 s at 100 Hz, each callback running 6 ms of its 10 ms: 40% of the time outside the callbacks.

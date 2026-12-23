@@ -436,7 +436,7 @@ samples on `profharness_now_ns()`'s; the offset between them is read when the ru
 | `frameLoadFile` | frameLoad, file-backed (`-ProfStorage file` always) | as frameLoad, and `fileStorageHitches` (informational): its hitch ratio, to compare with frameLoad's |
 | `sampleAlignment` | frameLoad; run it at `--interval-ms 10` and `100` | `notPhaseLocked`: the share of samples that found the main thread not running is within 5 points (or three binomial standard deviations, when a short run's few samples make that wider) of the share of time the main thread spent outside the callbacks. It needs the sampler's wake-up jitter (#927): without it, 100 ms lands on the same point of every frame |
 | `lowPower` | frameLoad, with Low Power Mode on (set by hand: Settings > Battery) | `expectedTracksCap`: with Low Power Mode on for the whole run and the rate capped (the median `actual` over 1.25 times the period of the lower of the rate asked for and the screen's maximum), the cap is not counted as hitches: at most 5% of frames dropped and a hitch ratio of at most 10 ms/s, what an uncapped run at a load the frame has room for shows. A cap counted as hitches reads near 100% and hundreds of ms/s. With Low Power Mode off, or on without a cap, notApplicable; changed during the run, informational |
-| `burstLoad` | The load alternates between 30% and 110% every 2 s | `burstPhases` (informational): frames, dropped frames and hitch ratio per load |
+| `burstLoad` | The load alternates between 30% and 110% every 2 s | `burstPhases` (informational): frames, dropped frames by cause and hitch ratio per load (`load<percent>Dropped<Cause>`) |
 
 **Options**, through `-ProfScenarioOptions` (`run.sh --load`, `--rate`, `--warmup` or `--scenario-options`), recorded in
 `run.scenarioOptions`: `loadPercent` (above 0, up to 200, default 60; burstLoad takes none), `rateHz` (1–240, default 120),
@@ -454,12 +454,40 @@ samples on `profharness_now_ns()`'s; the offset between them is read when the ru
   seconds from the run's start (the 200 longest, in time order; `droppedFrameWindowsListed` says how many of how many), and
   `frameWindowStartSeconds` and `frameWindowEndSeconds` bound the time measured, so the follow-up analysis can relate
   them to the run's other timelines. Low Power Mode and the thermal state are in the report's `device` and `thermal`.
+- **Why each frame dropped.** Each callback's record already holds what tells a late system from a slow frame: its
+  start lateness (its start's `mach_absolute_time` less `link.timestamp`, both on the uptime clock, since
+  `CACurrentMediaTime()` is `mach_absolute_time()` through the timebase), its update, its drawable wait, and the rest of
+  its draw (encoding, present and commit). The link fires at a steady offset after `timestamp` (about 5 ms at 60 Hz on
+  the iOS 27.3 simulator; `startLatenessP50Ms`), and a callback that runs past the frame delays the next ones, so what
+  counts as late is the excess lateness: the start past the later of `timestamp` plus the run's median lateness and the
+  end of the callback before. A dropped frame is classified from the callback inside it (`P`, the one at its start)
+  against its `expected` (`E`), with `P`'s excess lateness:
+  - `P` finished within the frame (its lateness plus its duration at most `E`): **lateLink**. The next callback didn't
+    come at the next vsync though the loop had nothing left to do: the system delivered it late, or the main thread was
+    busy outside the callback.
+  - `P` ran past the frame with a drawable wait or a late start of more than a quarter of `E` (2.1 ms at 120 Hz), the
+    larger deciding: **drawableWait**, or **lateLink** (`P` itself came late).
+  - `P` ran past the frame otherwise and its update took at least as long as its draw: **slowUpdate**, the load's own
+    work (burstLoad's 110%, a slow core, a suspension inside the update).
+  - Otherwise (the draw, present and commit took the frame, or `P`'s timing is missing): **unknown**.
+
+  The details count them (`droppedLateLink`, `droppedSlowUpdate`, `droppedDrawableWait`, `droppedUnknown`, which sum to
+  `droppedFrames`), and the on-time frames whose callback started late in excess (`onTimeLateStart`) or waited for a drawable
+  (`onTimeLongDrawableWait`) by more than a quarter of `E` without costing the frame. `startLatenessP50Ms`,
+  `startLatenessP99Ms` and `drawableWaitP99Ms` give the usual values to judge the threshold by. For the listed dropped
+  frames, lists parallel to `droppedFrameWindows` (same order, comma-separated) give each one's cause
+  (`droppedFrameWindowCauses`), `P`'s start lateness raw and in excess, update and drawable wait
+  (`droppedFrameWindowStartLatenessMs`, `droppedFrameWindowStartExcessLatenessMs`, `droppedFrameWindowUpdateMs`,
+  `droppedFrameWindowDrawableWaitMs`) and the start lateness of the callback that ended it
+  (`droppedFrameWindowEndLatenessMs`, `droppedFrameWindowEndExcessLatenessMs`), in ms. An excess below 0 is a start
+  earlier than usual: after a skipped vsync the link often fires right at `timestamp`. `frameTiming`'s detail has the split too.
 - **`droppedFrameAttribution`** counts the dropped frames with a sample in their first `expected`, against the on-time
   frames (`droppedWithSample`, `droppedWithoutSample`, `onTimeWithSample`, `onTimeWithoutSample`). Only the first
   `expected` counts so both kinds have the same exposure: a dropped frame is at least 1.5 times as long, and counting
   all of it would find a sample in it more often by chance (at 10 ms and 120 Hz an on-time frame holds one about 83% of
   the time, a dropped one always), blaming the engine whatever it did. With samples unrelated to the drops the two
-  shares match. It is done in the run, since the report keeps no sample timestamps (the scenarios collect them:
+  shares match. The dropped frames are split by cause as well (`droppedWithSample<Cause>`,
+  `droppedWithoutSample<Cause>`), to show whether samples go with one cause only. It is done in the run, since the report keeps no sample timestamps (the scenarios collect them:
   `collectsSampleTimes`). A dropped frame with a sample is not proof the sample caused it; the engine's cost is the
   difference from an engine-off run.
 - **`notPhaseLocked`** (sampleAlignment only) uses the thread state the engine read before suspending the main thread:
