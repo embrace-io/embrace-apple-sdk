@@ -69,6 +69,24 @@ void profharness_marker_leaf(uint32_t microseconds) {
     atomic_fetch_add_explicit(&g_leaf_calls, 1, memory_order_relaxed);
 }
 
+// Runs `iterations` of the same arithmetic as the spin, with no deadline: the
+// work, not the clock, sets its length, so a suspension in the middle makes
+// the call longer by as long as the thread was off the CPU. The clock is read
+// only at the start and the end, for the duty cycle, which counts it as leaf
+// time.
+PROFHARNESS_MARKER_ATTRIBUTES
+void profharness_marker_work(uint64_t iterations) {
+    const uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    volatile uint64_t accumulator = 0;
+    for (uint64_t i = 0; i < iterations; i++) {
+        accumulator = accumulator * 31u + i;
+    }
+    (void)accumulator;
+    const uint64_t elapsed = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - start;
+    atomic_fetch_add_explicit(&g_leaf_ns, elapsed, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_leaf_calls, 1, memory_order_relaxed);
+}
+
 void profharness_marker_totals(profharness_marker_totals_t *out) {
     if (out == NULL) {
         return;

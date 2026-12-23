@@ -119,6 +119,10 @@
             unsafeBitCast(function, to: UInt.self)
         }
 
+        static func address(ofWork function: @convention(c) (UInt64) -> Void) -> UInt {
+            unsafeBitCast(function, to: UInt.self)
+        }
+
         func test_markerRange_frameZeroIsThePCAndTheRestAreReturnAddresses() {
             let range = MarkerRange(start: 0x1000, end: 0x2000)
             XCTAssertTrue(range.contains(frameIndex: 0, address: 0x1000))
@@ -134,9 +138,34 @@
             let range = try XCTUnwrap(MarkerRange.current())
             let spin = Self.address(of: profharness_marker_spin)
             let leaf = Self.address(of: profharness_marker_leaf)
+            let work = Self.address(ofWork: profharness_marker_work)
             XCTAssertTrue(range.contains(frameIndex: 0, address: spin))
             XCTAssertTrue(range.contains(frameIndex: 0, address: leaf))
-            XCTAssertLessThan(range.end - range.start, 4096, "the section holds only the two markers")
+            XCTAssertTrue(range.contains(frameIndex: 0, address: work))
+            XCTAssertLessThan(range.end - range.start, 4096, "the section holds only the three markers")
+        }
+
+        /// The work marker runs a fixed number of iterations, whatever the clock says, and counts its time as leaf time.
+        func test_markerWork_countsAsLeafTime_andScalesWithIterations() {
+            var before = profharness_marker_totals_t()
+            profharness_marker_totals(&before)
+            profharness_marker_work(0)
+            profharness_marker_work(2_000_000)
+            var after = profharness_marker_totals_t()
+            profharness_marker_totals(&after)
+            XCTAssertEqual(after.leaf_calls - before.leaf_calls, 2)
+            XCTAssertGreaterThan(after.leaf_ns - before.leaf_ns, 0)
+            // Ten times the iterations take several times as long (the fastest of three, so a preemption doesn't decide it).
+            func fastest(_ iterations: UInt64) -> UInt64 {
+                (0..<3).map { _ in
+                    let start = profharness_now_ns()
+                    profharness_marker_work(iterations)
+                    return profharness_now_ns() - start
+                }.min() ?? 0
+            }
+            let short = fastest(200_000)
+            let long = fastest(2_000_000)
+            XCTAssertGreaterThan(Double(long), 4 * Double(short), "short \(short) ns, long \(long) ns")
         }
 
         // MARK: Stack quality

@@ -132,6 +132,26 @@
             XCTAssertEqual(status(5, inputs(marker: .dutyCycle, hitRate: threshold - 0.001, duty: 0.3, markerSamples: 100)), .fail)
         }
 
+        func test_engineOff_criteriaThatNeedSamplesAreNotApplicable() {
+            var off = inputs(results: 0, marker: .dutyCycle, hitRate: nil, duty: nil, sampled: false)
+            off.statistics = nil
+            off.engineOff = true
+            let results = Criteria.evaluate(off)
+            XCTAssertEqual(results.map(\.status), [.pass, .notApplicable, .pass, .notApplicable, .notApplicable, .notApplicable])
+            for number in [2, 4, 5] {
+                XCTAssertTrue(results[number - 1].detail.contains("-ProfEngine off"), results[number - 1].detail)
+            }
+            XCTAssertTrue(Criteria.verdict(outcome: .completed, criteria: results, checks: [], errors: []).passed)
+
+            // The watchdog is still judged: a suspended stall fails an engine-off run as any other.
+            var stalled = off
+            stalled.watchdog.suspendedStallCount = 1
+            XCTAssertEqual(status(3, stalled), .fail)
+            var unwatched = off
+            unwatched.watchdog.pingsSent = 0
+            XCTAssertEqual(status(3, unwatched), .fail)
+        }
+
         func test_verdict_anyErrorFailsTheRun() {
             let passing = Criteria.evaluate(inputs())
             XCTAssertTrue(Criteria.verdict(outcome: .completed, criteria: passing, checks: [], errors: []).passed)

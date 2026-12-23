@@ -27,11 +27,11 @@
 
         private func run(
             _ scenario: String, seconds: Double = 3, storage: StorageKind = .memory, scenarios: [Scenario] = [], hooks: RunnerHooks = RunnerHooks(),
-            slack: TimeInterval = 30, workerPolicy: WorkerPolicy? = nil
+            slack: TimeInterval = 30, workerPolicy: WorkerPolicy? = nil, engine: EngineMode = .on, scenarioOptions: [String: String] = [:]
         ) throws -> RunOutcome {
             let options = HarnessOptions(
                 scenario: scenario, durationSeconds: seconds, samplingIntervalMs: 10, storage: storage, reportDirectory: root.path, seed: 1,
-                workerPolicy: workerPolicy)
+                workerPolicy: workerPolicy, engine: engine, scenarioOptions: scenarioOptions)
             let runner = ScenarioRunner(
                 options: options, app: AppInfo(name: "ProfilingHarnessTests", architecture: "xctest"), scenarios: scenarios, appGroup: nil,
                 policy: WatchdogPolicy(), symbolResolver: DladdrResolver(), hooks: hooks)
@@ -225,6 +225,150 @@
             let realtime = try run("idle", seconds: 2, workerPolicy: .realtime).report
             try assertSane(realtime)
             try assertRealtimeReported(realtime.run.workerPolicy, requested: .realtime)
+        }
+
+        // MARK: Engine off, scenario options, sample times
+
+        /// `-ProfEngine off`: the scenario, the watchdog and the report run as usual, the engine never starts, and the
+        /// criteria that need samples are not applicable rather than failed.
+        func test_engineOff_runsTheScenarioWithoutStartingTheEngine() throws {
+            var hooks = RunnerHooks()
+            hooks.thermalState = { .nominal }
+            let spinning = Scenario(name: "offSpin", summary: "marker's spin, noting whether the engine runs.", marker: .spin) { context in
+                context.setDetail("engineActiveAtStart", ProfilingEngine.shared.isActive ? "yes" : "no")
+                context.setDetail("engineIsOn", context.engineIsOn ? "yes" : "no")
+                context.loopOnMain { _ in profharness_marker_spin(6) }
+            }
+            let report = try run("offSpin", seconds: 2, scenarios: [spinning], hooks: hooks, engine: .off).report
+            XCTAssertEqual(report.outcome, .completed)
+            XCTAssertEqual(report.errors, [])
+            XCTAssertEqual(report.run.engine, .off)
+            XCTAssertEqual(report.scenarioDetails["engineActiveAtStart"], "no")
+            XCTAssertEqual(report.scenarioDetails["engineIsOn"], "no")
+            XCTAssertNil(report.statistics)
+            XCTAssertNil(report.retrieval)
+            XCTAssertNil(report.run.samplingDurationSeconds)
+            XCTAssertNil(report.invariants.expectedSampleCount)
+            XCTAssertNil(report.run.workerPolicy?.applied, "no worker ran")
+            XCTAssertNil(report.thermal?.suspensionsByState)
+            XCTAssertEqual(report.stackQuality.samplesAnalyzed, 0)
+            XCTAssertGreaterThan(report.watchdog.pingsAnswered, 0, "the watchdog still runs")
+            XCTAssertEqual(report.criteria.map(\.status), [.pass, .notApplicable, .pass, .notApplicable, .notApplicable, .notApplicable])
+            XCTAssertEqual(report.failureReasons, [])
+            XCTAssertTrue(report.passed)
+            let data = try ReportOutput.encode(report, pretty: false)
+            XCTAssertEqual(SchemaValidator.validate(try JSONSerialization.jsonObject(with: data), against: try SchemaValidator.committedSchema()), [])
+
+            // The next run samples as usual.
+            let on = try run("idle", seconds: 1).report
+            try assertSane(on)
+            XCTAssertEqual(on.run.engine, .on)
+        }
+
+        func test_engineOff_withAScenarioThatDrivesTheEngineItself_failsTheRun() throws {
+            let report = try run("lifecycle", seconds: 1, engine: .off).report
+            XCTAssertEqual(report.outcome, .harnessError)
+            assertFailed(report, error: "-ProfEngine off applies only to a scenario whose engine the runner starts")
+        }
+
+        func test_engineOff_withCrashMidSession_failsTheRun_beforeItStarts() throws {
+            let report = try run("crashMidSession", seconds: 1, hooks: survivableKill, engine: .off).report
+            XCTAssertEqual(report.outcome, .harnessError)
+            assertFailed(report, error: "-ProfEngine off can't run crashMidSession")
+            XCTAssertNil(report.statistics)
+        }
+
+        /// Every reason a run can't start is its own error; none hides another.
+        func test_startProblems_areAllRecorded() throws {
+            let report = try run("lifecycle", seconds: 1, engine: .off, scenarioOptions: ["load": "1", "rate": "2"]).report
+            XCTAssertEqual(report.outcome, .harnessError)
+            assertFailed(report, error: "lifecycle has no scenario option 'load', 'rate' (-ProfScenarioOptions); it takes none")
+            assertFailed(report, error: "-ProfEngine off applies only to a scenario whose engine the runner starts")
+        }
+
+        /// With the engine off, a scenario that collects sample times gets none (nil, not an empty collector), and a
+        /// scenario's own kill reports no statistics, since no session ran.
+        func test_engineOff_noSampleTimes_andAKillReportsNoStatistics() throws {
+            let killing = Scenario(
+                name: "offKill", summary: "Spins, then kills itself, with sample times.", marker: .spin, collectsSampleTimes: true,
+                assess: { assessment in
+                    assessment.context.setDetail("sampleTimes", assessment.sampleTimes == nil ? "nil" : "collector")
+                    return []
+                },
+                run: { context in
+                    context.loopOnMain { _ in profharness_marker_spin(5) }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { context.terminate(.sigkill) }
+                })
+            let killed = try run("offKill", seconds: 3, scenarios: [killing], hooks: survivableKill, engine: .off).report
+            XCTAssertEqual(killed.outcome, .killedOnPurpose)
+            XCTAssertNil(killed.statistics)
+            XCTAssertEqual(killed.scenarioDetails["sampleTimes"], "nil")
+
+            let timed = Scenario(
+                name: "offTimed", summary: "Spins, with sample times.", marker: .spin, collectsSampleTimes: true,
+                assess: { assessment in
+                    assessment.context.setDetail("sampleTimes", assessment.sampleTimes == nil ? "nil" : "collector")
+                    return []
+                },
+                run: { context in context.loopOnMain { _ in profharness_marker_spin(5) } })
+            let completed = try run("offTimed", seconds: 1, scenarios: [timed], engine: .off).report
+            XCTAssertEqual(completed.outcome, .completed)
+            XCTAssertEqual(completed.scenarioDetails["sampleTimes"], "nil")
+        }
+
+        func test_scenarioOptions_reachTheScenario_andAnUnknownOneFailsTheRun() throws {
+            let reading = Scenario(name: "withOptions", summary: "Records its option.", optionKeys: ["loadPercent", "rateHz"]) { context in
+                context.setDetail("loadPercent", context.options.scenarioOptions["loadPercent"] ?? "-")
+            }
+            let report = try run("withOptions", seconds: 1, scenarios: [reading], scenarioOptions: ["loadPercent": "30"]).report
+            try assertSane(report)
+            XCTAssertEqual(report.scenarioDetails["loadPercent"], "30")
+            XCTAssertEqual(report.run.scenarioOptions, ["loadPercent": "30"])
+            XCTAssertNil(try run("idle", seconds: 1).report.run.scenarioOptions, "none passed, none recorded")
+
+            let unknown = try run("withOptions", seconds: 1, scenarios: [reading], scenarioOptions: ["loadPercent": "30", "load": "30"]).report
+            XCTAssertEqual(unknown.outcome, .harnessError)
+            assertFailed(unknown, error: "withOptions has no scenario option 'load' (-ProfScenarioOptions); known: loadPercent, rateHz")
+            assertFailed(try run("idle", seconds: 1, scenarioOptions: ["rateHz": "60"]).report, error: "idle has no scenario option 'rateHz'")
+        }
+
+        /// A scenario that collects sample times gets every retrieved sample's time and state in its assessment, on the
+        /// clock of `runStartNs`, and details it records there reach the report.
+        func test_sampleTimes_reachTheAssessment_whichCanRecordDetails() throws {
+            let timed = Scenario(
+                name: "timed", summary: "marker's spin, with sample times.", marker: .spin, collectsSampleTimes: true,
+                assess: { assessment in
+                    let times = assessment.sampleTimes?.times ?? []
+                    let context = assessment.context
+                    context.setDetail("sampleTimes", String(times.count))
+                    context.setDetail("ordered", zip(times, times.dropFirst()).allSatisfy { $0.timestamp <= $1.timestamp } ? "yes" : "no")
+                    context.setDetail("afterRunStart", times.allSatisfy { $0.timestamp >= context.runStartNs } ? "yes" : "no")
+                    context.setDetail("running", String(times.filter(\.isRunning).count))
+                    return [ScenarioCheck(name: "timed", status: .pass, detail: "\(times.count) sample times")]
+                },
+                run: { context in
+                    context.loopOnMain { _ in profharness_marker_spin(6) }
+                })
+            let report = try run("timed", seconds: 2, scenarios: [timed]).report
+            try assertSane(report)
+            let samples = try XCTUnwrap(report.statistics?.samplesWritten)
+            XCTAssertEqual(report.scenarioDetails["sampleTimes"], String(samples))
+            XCTAssertEqual(report.scenarioDetails["ordered"], "yes")
+            XCTAssertEqual(report.scenarioDetails["afterRunStart"], "yes")
+            XCTAssertGreaterThan(Int(report.scenarioDetails["running"] ?? "") ?? 0, Int(samples) / 2, "the main thread spins")
+            XCTAssertEqual(report.scenarioChecks.map(\.name), ["timed"])
+        }
+
+        func test_sampleTimeCollector_keepsUpToItsLimit() {
+            var collector = SampleTimeCollector(limit: 2)
+            for index in 0..<5 {
+                collector.add(HarnessSample(timestamp: UInt64(index), frames: [1], flags: 0, threadState: ProfilingSample.ThreadState.waiting.rawValue))
+            }
+            XCTAssertEqual(collector.times.map(\.timestamp), [0, 1])
+            XCTAssertEqual(collector.notKept, 3)
+            XCTAssertFalse(collector.times[0].isRunning)
+            XCTAssertTrue(collector.times[0].isStateKnown)
+            XCTAssertFalse(SampleTime(timestamp: 0, threadState: 255).isStateKnown)
         }
 
         /// The state turns serious mid-run, then the main thread stalls: the tick records the change, the session's

@@ -46,15 +46,22 @@
         /// The runner keeps every distinct stack of the run (``StackCollector``), so the report gets the async-frame
         /// split (``AsyncFramesReport``) and ``assess`` can read whole stacks (``ScenarioAssessment/stacks``).
         public var collectsStacks: Bool
+        /// The runner keeps every retrieved sample's timestamp, flags and thread state (``SampleTimeCollector``), so
+        /// ``assess`` can match samples to moments of the run (``ScenarioAssessment/sampleTimes``).
+        public var collectsSampleTimes: Bool
+        /// The keys of `-ProfScenarioOptions` the scenario reads (``HarnessOptions/scenarioOptions``). Any other key
+        /// fails the run before it starts, so a mistyped option is never silently ignored.
+        public var optionKeys: Set<String>
         /// Called once on the main thread when the run starts (after the engine started, for `.runner`).
         public var run: (ScenarioContext) -> Void
-        /// Called after the run, off the main thread, to add scenario-specific checks from the run's numbers.
+        /// Called after the run, off the main thread, to add scenario-specific checks from the run's numbers. It may
+        /// still record details (``ScenarioContext/setDetail(_:_:)``); the report reads them after it.
         public var assess: ((ScenarioAssessment) -> [ScenarioCheck])?
 
         public init(
             name: String, summary: String, engineUse: EngineUse = .runner, marker: MarkerExpectation = .none, appDriven: Bool = false,
-            requiresFileStorage: Bool = false, collectsStacks: Bool = false, assess: ((ScenarioAssessment) -> [ScenarioCheck])? = nil,
-            run: @escaping (ScenarioContext) -> Void
+            requiresFileStorage: Bool = false, collectsStacks: Bool = false, collectsSampleTimes: Bool = false, optionKeys: Set<String> = [],
+            assess: ((ScenarioAssessment) -> [ScenarioCheck])? = nil, run: @escaping (ScenarioContext) -> Void
         ) {
             self.name = name
             self.summary = summary
@@ -63,6 +70,8 @@
             self.appDriven = appDriven
             self.requiresFileStorage = requiresFileStorage
             self.collectsStacks = collectsStacks
+            self.collectsSampleTimes = collectsSampleTimes
+            self.optionKeys = optionKeys
             self.assess = assess
             self.run = run
         }
@@ -78,6 +87,9 @@
         public var stacks: CollectedStacks?
         /// The watchdog's pings and events, as the report has them.
         public var watchdog: WatchdogReport?
+        /// Every retrieved sample's timestamp, flags and thread state, in order, when the scenario collects them
+        /// (``Scenario/collectsSampleTimes``). Nil otherwise, and when the engine was off.
+        public var sampleTimes: SampleTimeCollector?
     }
 
     /// What a scenario can use while it runs. Thread-safe: its state is behind a lock or atomic, so Swift 6 code may
@@ -95,6 +107,9 @@
         public let sessionsDirectory: URL
         /// The seed of ``random``.
         public let seed: UInt64
+        /// The run's start (`profharness_now_ns()`, the clock of the samples' timestamps), from which the report counts
+        /// its seconds (watchdog events, the thermal timeline).
+        public let runStartNs: UInt64
 
         let finishedFlag = profharness_atomic_create(0)!
         private let lock = NSLock()
@@ -108,14 +123,21 @@
         private var notes: [String: Double] = [:]
         weak var runner: ScenarioRunner?
 
-        init(options: HarnessOptions, configuration: ProfilingConfiguration, storage: StorageKind, sessionsDirectory: URL, seed: UInt64) {
+        init(
+            options: HarnessOptions, configuration: ProfilingConfiguration, storage: StorageKind, sessionsDirectory: URL, seed: UInt64,
+            runStartNs: UInt64 = profharness_now_ns()
+        ) {
             self.options = options
             self.configuration = configuration
             self.storage = storage
             self.sessionsDirectory = sessionsDirectory
             self.seed = seed
+            self.runStartNs = runStartNs
             self.generator = SplitMix64(seed: seed)
         }
+
+        /// The engine samples this run: false with `-ProfEngine off`, where the runner never starts it.
+        public var engineIsOn: Bool { options.engine == .on }
 
         deinit {
             profharness_atomic_destroy(finishedFlag)

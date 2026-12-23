@@ -84,6 +84,51 @@
             XCTAssertEqual(ProfilingEngine.AppliedWorkerPolicy.allCases.map(AppliedWorkerPolicy.init), AppliedWorkerPolicy.allCases)
         }
 
+        func test_engine_fromEachSource_defaultsOn() throws {
+            XCTAssertEqual(HarnessOptionKey.engine.argument, "-ProfEngine")
+            XCTAssertEqual(HarnessOptionKey.engine.environmentVariable, "PROF_ENGINE")
+            XCTAssertEqual(HarnessOptionKey.engine.jsonKey, "engine")
+            XCTAssertEqual(try HarnessOptions.parse(arguments: [], environment: [:]).engine, .on)
+            XCTAssertEqual(try HarnessOptions.parse(arguments: ["-ProfEngine", "off"], environment: [:]).engine, .off)
+            XCTAssertEqual(try HarnessOptions.parse(arguments: [], environment: ["PROF_ENGINE": "OFF"]).engine, .off)
+            XCTAssertEqual(try HarnessOptions.parse(arguments: ["-ProfEngine", "on"], environment: ["PROF_ENGINE": "off"]).engine, .on)
+            XCTAssertEqual(try HarnessOptions.parse(json: #"{"scenario": "idle", "engine": "off"}"#).options.engine, .off)
+            XCTAssertThrowsError(try HarnessOptions.parse(arguments: ["-ProfEngine", "paused"], environment: [:])) { error in
+                XCTAssertEqual(error as? HarnessOptionsError, .invalidValue(key: "-ProfEngine", value: "paused", expected: "on or off"))
+            }
+            XCTAssertThrowsError(try HarnessOptions.parse(arguments: ["-ProfEngine"], environment: [:])) { error in
+                XCTAssertEqual(error as? HarnessOptionsError, .missingValue(key: "-ProfEngine"))
+            }
+        }
+
+        func test_scenarioOptions_fromEachSource_keptAsText() throws {
+            XCTAssertEqual(HarnessOptionKey.scenarioOptions.argument, "-ProfScenarioOptions")
+            XCTAssertEqual(HarnessOptionKey.scenarioOptions.environmentVariable, "PROF_SCENARIO_OPTIONS")
+            XCTAssertEqual(HarnessOptionKey.scenarioOptions.jsonKey, "scenarioOptions")
+            XCTAssertEqual(try HarnessOptions.parse(arguments: [], environment: [:]).scenarioOptions, [:])
+            let arguments = try HarnessOptions.parse(
+                arguments: ["-ProfScenarioOptions", #"{"loadPercent": 85, "rateHz": 60, "mode": "displayLink", "warm": true, "ratio": 0.5}"#],
+                environment: [:])
+            XCTAssertEqual(arguments.scenarioOptions, ["loadPercent": "85", "rateHz": "60", "mode": "displayLink", "warm": "YES", "ratio": "0.5"])
+            let environment = try HarnessOptions.parse(arguments: [], environment: ["PROF_SCENARIO_OPTIONS": #"{"rateHz": "120"}"#])
+            XCTAssertEqual(environment.scenarioOptions, ["rateHz": "120"])
+            XCTAssertEqual(
+                try HarnessOptions.parse(json: #"{"scenario": "frameLoad", "scenarioOptions": {"loadPercent": 30}}"#).options.scenarioOptions,
+                ["loadPercent": "30"])
+            XCTAssertEqual(
+                try HarnessOptions.parse(json: #"{"scenario": "frameLoad", "scenarioOptions": "{\"loadPercent\": 30}"}"#).options.scenarioOptions,
+                ["loadPercent": "30"], "a string holding the object, as on the command line")
+            XCTAssertThrowsError(try HarnessOptions.parse(arguments: ["-ProfScenarioOptions", "loadPercent=30"], environment: [:])) { error in
+                XCTAssertEqual(
+                    error as? HarnessOptionsError, .invalidValue(key: "-ProfScenarioOptions", value: "loadPercent=30", expected: "a JSON object"))
+            }
+            XCTAssertThrowsError(try HarnessOptions.parse(arguments: ["-ProfScenarioOptions", #"{"loads": [30, 60]}"#], environment: [:])) { error in
+                guard case let .invalidValue(key, _, _)? = error as? HarnessOptionsError else { return XCTFail("\(error)") }
+                XCTAssertEqual(key, "-ProfScenarioOptions field 'loads'")
+            }
+            XCTAssertThrowsError(try HarnessOptions.parse(json: #"{"scenario": "frameLoad", "scenarioOptions": 3}"#))
+        }
+
         func test_parse_noScenario_isTheManualMenu() throws {
             let options = try HarnessOptions.parse(arguments: ["/path/App"], environment: [:])
             XCTAssertNil(options.scenario)

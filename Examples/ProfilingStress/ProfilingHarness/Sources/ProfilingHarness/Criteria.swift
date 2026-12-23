@@ -42,6 +42,8 @@
             public var budgetApplies: Bool
             /// The run is on a simulator, which is why the budget doesn't apply when it doesn't.
             public var isSimulator: Bool
+            /// `-ProfEngine off`: the runner never started the engine, so the criteria that need samples don't apply.
+            public var engineOff = false
         }
 
         public static func evaluate(_ inputs: Inputs) -> [CriterionResult] {
@@ -64,6 +66,9 @@
 
         static func suspension(_ inputs: Inputs) -> CriterionResult {
             let name = "Main-thread suspension per sample: p99 <= 250 us, max <= 2 ms (A12 and newer)"
+            if inputs.engineOff {
+                return CriterionResult(number: 2, name: name, status: .notApplicable, detail: engineOffDetail)
+            }
             guard inputs.sampled, let suspension = inputs.statistics?.suspension, suspension.count > 0 else {
                 return CriterionResult(number: 2, name: name, status: .notApplicable, detail: "no samples were taken")
             }
@@ -103,7 +108,7 @@
             let name = "Every retrieved or recovered session passes the invariants"
             let report = inputs.invariants
             if report.resultsChecked == 0 && report.violationCount == 0 {
-                return CriterionResult(number: 4, name: name, status: .notApplicable, detail: "no results were checked")
+                return CriterionResult(number: 4, name: name, status: .notApplicable, detail: inputs.engineOff ? engineOffDetail : "no results were checked")
             }
             return CriterionResult(
                 number: 4, name: name, status: report.violationCount == 0 ? .pass : .fail,
@@ -113,6 +118,9 @@
         static func stackQuality(_ inputs: Inputs) -> CriterionResult {
             let name = "Stack quality: marker hit rate, and the share of walks reaching main"
             let quality = inputs.stackQuality
+            if inputs.engineOff {
+                return CriterionResult(number: 5, name: name, status: .notApplicable, detail: engineOffDetail)
+            }
             let reach = quality.reachesMainShare.map { String(format: "%.1f%% of walks reach main", $0 * 100) } ?? "no walks"
             switch inputs.marker {
             case .none:
@@ -140,6 +148,8 @@
                         quality.markerSamples, duty * 100, threshold * 100) + reach)
             }
         }
+
+        static let engineOffDetail = "the engine was off (-ProfEngine off), so nothing was sampled"
 
         /// The marker scenarios' pass line. Each sample lands in the marker with probability equal to the duty cycle,
         /// so the hit rate is a binomial estimate of it: expect at least 95% of the duty cycle (README criterion

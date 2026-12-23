@@ -557,8 +557,10 @@
 
         /// The architecture, with the engine worker's scheduling when the run asked for a policy other than the engine's
         /// default or did not get the one it asked for (realtime refused, so the worker ran `interactive`), so runs under
-        /// different policies get cells of their own. A run at the engine's default, asked for or not, gets none.
+        /// different policies get cells of their own. A run at the engine's default, asked for or not, gets none. A run with
+        /// the engine off (`-ProfEngine off`) is `(engine off)`, whatever policy it asked for, since no worker ran.
         static func architectureLabel(_ report: HarnessReport) -> String {
+            if report.run.engine == .off { return "\(report.app.architecture) (engine off)" }
             guard let policy = report.run.workerPolicy else { return report.app.architecture }
             let expected = policy.requested ?? engineDefaultWorkerPolicy
             if let applied = policy.applied, applied.rawValue != expected.rawValue {

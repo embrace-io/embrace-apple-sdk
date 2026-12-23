@@ -8,10 +8,11 @@
 #
 #   run.sh <app> <scenario|all> [--sim <udid> | --device <udid>] [--repeat n] [--duration s] [--interval-ms n]
 #          [--storage memory|file] [--config <json>] [--crash-kind sigkill|abort] [--seed n]
-#          [--worker-policy realtime|interactive] [--timeout s] [--out <dir>]
+#          [--worker-policy realtime|interactive] [--engine on|off] [--scenario-options <json>]
+#          [--load <percent>] [--rate <hz>] [--timeout s] [--out <dir>]
 #   run.sh build-xcframework [--out <dir>] [--platforms ios,ios-simulator,tvos,tvos-simulator,macos]
 #   run.sh summarize <dir> [--json] [--known-finding <scenario>]...
-#   run.sh scenarios [A2]
+#   run.sh scenarios [A2|A3]
 #
 # Run `run.sh --help` for the details.
 
@@ -29,6 +30,10 @@ BUILTIN_SCENARIOS=(idle marker runtimeMarker lockStorm cpuContention lifecycle c
 # A2's own scenarios, in A2Scenarios.all's order (A2ScenariosTests checks they match). `run.sh A2 all` runs them after
 # the built-in ones.
 A2_SCENARIOS=(asyncMarker asyncLongSync asyncBody taskGroup asyncStream actorHop viewGraph observation observationFallback realistic)
+
+# A3's own scenarios, in A3Scenarios.all's order (A3ScenariosTests checks they match). `run.sh A3 all` runs them after
+# the built-in ones.
+A3_SCENARIOS=(frameLoad frameLoadFile sampleAlignment lowPower burstLoad)
 
 # Seconds a run may take beyond its duration before run.sh stops it, and then to stop on SIGTERM before SIGKILL.
 TIMEOUT_MARGIN=120
@@ -51,17 +56,18 @@ usage:
                                           one table of every report under <dir>: architecture x scenario x device;
                                           a failing report of a --known-finding scenario doesn't count against
                                           its exit status
-  run.sh scenarios [A2]                   list the built-in scenarios, and with A2 then A2's own
+  run.sh scenarios [A2|A3]                list the built-in scenarios, and with A2 or A3 then the app's own
 
 <app> is one of:
   SampleApp           the sample app in SampleApp/, built into $PROFHARNESS_DERIVED_DATA (default <repo>/DerivedData)
                       as the README says (Debug or Release, iphonesimulator or iphoneos)
   A2                  stress app A2 (SwiftUI and Swift concurrency) in A2-SwiftUIConcurrency/, built the same way
+  A3                  stress app A3 (a 120 Hz Metal game loop) in A3-GameLoop/, built the same way
   path/to/Some.app    an app bundle: iOS or tvOS for --sim and --device, a macOS app otherwise
   path/to/executable  a macOS executable, run directly
 
 <scenario> is a scenario name (built-in or the app's own), or `all` for every built-in scenario in order, followed
-for A2 by A2's own.
+for A2 and A3 by the app's own.
 
 Run options:
   --sim <udid>          run on this simulator, booting it if needed (default: the booted one, for an iOS or tvOS app)
@@ -76,6 +82,19 @@ Run options:
   --seed <n>            -ProfSeed
   --worker-policy <p>   -ProfWorkerPolicy realtime|interactive: how the engine's worker is scheduled, to compare
                         policies (default: none, so the engine runs its default, realtime)
+  --engine on|off       -ProfEngine: off runs the scenario, the watchdog and the checks without starting the engine,
+                        the baseline an engine-on run is compared with (default: on); not for crashMidSession,
+                        recoverCheck or lifecycle, which need the engine's session (`all` leaves them out)
+  --scenario-options <json>
+                        -ProfScenarioOptions, the scenario's own options (A3: loadPercent, rateHz, sprites,
+                        warmupSeconds); a key the scenario doesn't take fails the run
+  --load <percent>      A3: the frame loop's load, above 0 and up to 200, as {"loadPercent": "<percent>"} in
+                        -ProfScenarioOptions
+  --rate <hz>           A3: the frame rate asked for, as {"rateHz": <hz>} in -ProfScenarioOptions
+  --warmup <s>          A3: seconds of warm-up, run but not measured, during which the load is calibrated against the
+                        running clock, as {"warmupSeconds": "<s>"} in -ProfScenarioOptions (on a device: 5 or more)
+                        (scenario options go to every scenario of the invocation, and the built-in ones take none,
+                        so pass them with one of A3's scenarios rather than `all`)
   --timeout <s>         stop a run after this many seconds (default: the duration plus 120, for the launch and the
                         teardown, which don't grow with the duration)
   --out <dir>           where runs go (default: Examples/ProfilingStress/out/<UTC time>); one directory per run
@@ -87,6 +106,9 @@ build-xcframework options:
 Examples:
   run.sh SampleApp all --sim <udid> --duration 10 --interval-ms 10
   run.sh A2 realistic --sim <udid> --duration 30 --interval-ms 10
+  run.sh A3 frameLoad --device <udid> --duration 30 --interval-ms 10 --load 85 --rate 60
+  run.sh A3 frameLoad --device <udid> --duration 130 --interval-ms 10 --engine off \
+                        --scenario-options '{"loadPercent": 85, "rateHz": 120, "warmupSeconds": 10}'
   run.sh SampleApp idle --device <udid> --duration 1000 --interval-ms 10
                         a long run: about 100,000 samples, for the suspension tail (the report's p99.9); stopped
                         if still going after 1,121 s
@@ -216,7 +238,10 @@ summarize() {
 
 list_scenarios() { # [app]
     printf '%s\n' "${BUILTIN_SCENARIOS[@]}"
-    if [[ ${1:-} == A2 ]]; then printf '%s\n' "${A2_SCENARIOS[@]}"; fi
+    case ${1:-} in
+        A2) printf '%s\n' "${A2_SCENARIOS[@]}" ;;
+        A3) printf '%s\n' "${A3_SCENARIOS[@]}" ;;
+    esac
 }
 
 # MARK: build-xcframework
@@ -356,8 +381,8 @@ macos_app_is_sandboxed() { # app
 resolve_app() { # app target
     local app=$1 target=$2
     case $app in
-        SampleApp | A2) APP_PATH=$(resolve_known_app "$app" "$target") ;;
-        *) [[ -e $app ]] || die "no app at '$app' (and it is not a known name: SampleApp, A2)"; APP_PATH=$app ;;
+        SampleApp | A2 | A3) APP_PATH=$(resolve_known_app "$app" "$target") ;;
+        *) [[ -e $app ]] || die "no app at '$app' (and it is not a known name: SampleApp, A2, A3)"; APP_PATH=$app ;;
     esac
     APP_PATH=$(cd "$(dirname "$APP_PATH")" && pwd)/$(basename "$APP_PATH")
     if [[ -d $APP_PATH/Contents/MacOS ]]; then
@@ -421,6 +446,11 @@ build_contract() { # scenario
     if [[ -n $OPT_WORKER_POLICY ]]; then
         CONTRACT_ARGS+=(-ProfWorkerPolicy "$OPT_WORKER_POLICY")
         CONTRACT_ENV+=("PROF_WORKER_POLICY=$OPT_WORKER_POLICY")
+    fi
+    if [[ -n $OPT_ENGINE ]]; then CONTRACT_ARGS+=(-ProfEngine "$OPT_ENGINE"); CONTRACT_ENV+=("PROF_ENGINE=$OPT_ENGINE"); fi
+    if [[ -n $OPT_SCENARIO_OPTIONS ]]; then
+        CONTRACT_ARGS+=(-ProfScenarioOptions "$OPT_SCENARIO_OPTIONS")
+        CONTRACT_ENV+=("PROF_SCENARIO_OPTIONS=$OPT_SCENARIO_OPTIONS")
     fi
 }
 
@@ -746,6 +776,8 @@ OPT_CONFIG=""
 OPT_CRASH_KIND=""
 OPT_SEED=""
 OPT_WORKER_POLICY=""
+OPT_ENGINE=""
+OPT_SCENARIO_OPTIONS=""
 OPT_TIMEOUT=""
 OPT_TIMEOUT_USED=""
 
@@ -771,7 +803,7 @@ remove_root() { # host path
 run_app() {
     [[ $# -ge 2 ]] || { usage >&2; exit 2; }
     OPT_APP=$1
-    local scenario=$2 target="" repeat=1 repeat_given=0 out=""
+    local scenario=$2 target="" repeat=1 repeat_given=0 out="" load="" rate="" warmup=""
     shift 2
     while [[ $# -gt 0 ]]; do
         case $1 in
@@ -785,6 +817,16 @@ run_app() {
             --crash-kind) check_value "$1" $# "${2:-}" "sigkill|abort"; OPT_CRASH_KIND=$2; shift 2 ;;
             --seed) check_value "$1" $# "${2:-}" uint; OPT_SEED=$(decimal "$2"); shift 2 ;;
             --worker-policy) check_value "$1" $# "${2:-}" "realtime|interactive"; OPT_WORKER_POLICY=$2; shift 2 ;;
+            --engine) check_value "$1" $# "${2:-}" "on|off"; OPT_ENGINE=$2; shift 2 ;;
+            --scenario-options) check_value "$1" $# "${2:-}" any; OPT_SCENARIO_OPTIONS=$2; shift 2 ;;
+            --load)
+                check_value "$1" $# "${2:-}" any
+                if ! is_number "$2" || [[ $2 =~ ^0*([.]0*)?$ ]]; then die "--load needs a percentage above 0 (up to 200), not '$2'"; fi
+                load=$2
+                shift 2
+                ;;
+            --rate) check_value "$1" $# "${2:-}" positive; rate=$(decimal "$2"); shift 2 ;;
+            --warmup) check_value "$1" $# "${2:-}" number; warmup=$2; shift 2 ;;
             --timeout) check_value "$1" $# "${2:-}" positive; OPT_TIMEOUT=$(decimal "$2"); shift 2 ;;
             --out) check_value "$1" $# "${2:-}" any; out=$2; shift 2 ;;
             -h | --help) usage; exit 0 ;;
@@ -792,15 +834,45 @@ run_app() {
         esac
     done
 
+    # --load, --rate and --warmup are shorthands for -ProfScenarioOptions keys; the JSON itself carries any others. Load
+    # and warm-up go as JSON strings, which the harness keeps as text: a value like 085 is no JSON number.
+    if [[ -n $load || -n $rate || -n $warmup ]]; then
+        [[ -z $OPT_SCENARIO_OPTIONS ]] || die "pass --load, --rate and --warmup as keys of --scenario-options when you pass that too"
+        local -a keys=()
+        if [[ -n $load ]]; then keys+=("\"loadPercent\": $(json_string "$load")"); fi
+        if [[ -n $rate ]]; then keys+=("\"rateHz\": $rate"); fi
+        if [[ -n $warmup ]]; then keys+=("\"warmupSeconds\": $(json_string "$warmup")"); fi
+        local joined
+        joined=$(printf ', %s' "${keys[@]}")
+        OPT_SCENARIO_OPTIONS="{${joined:2}}"
+    fi
+
+    # With the engine off there is no session to kill, recover or drive: refuse those scenarios up front, and leave them
+    # out of `all`.
+    local -a needs_engine=(crashMidSession recoverCheck lifecycle)
+    if [[ $OPT_ENGINE == off && $scenario != all && " ${needs_engine[*]} " == *" $scenario "* ]]; then
+        die "--engine off can't run $scenario: it needs the engine's session"
+    fi
+
     # An app bundle with no --sim or --device runs on the booted simulator, a macOS app on this Mac.
     if [[ -z $target ]]; then
-        if [[ $OPT_APP == SampleApp || $OPT_APP == A2 || (-d $OPT_APP && ! -d $OPT_APP/Contents/MacOS) ]]; then target=simulator; else target=macos; fi
+        if [[ $OPT_APP == SampleApp || $OPT_APP == A2 || $OPT_APP == A3 || (-d $OPT_APP && ! -d $OPT_APP/Contents/MacOS) ]]; then target=simulator; else target=macos; fi
     fi
     resolve_app "$OPT_APP" "$target"
 
     local -a base=() scenarios=()
     if [[ $scenario == all ]]; then base=("${BUILTIN_SCENARIOS[@]}"); else base=("$scenario"); fi
+    if [[ $scenario == all && $OPT_ENGINE == off ]]; then
+        local -a kept=()
+        local each
+        for each in "${base[@]}"; do
+            if [[ " ${needs_engine[*]} " != *" $each "* ]]; then kept+=("$each"); fi
+        done
+        base=("${kept[@]}")
+        note "--engine off: leaving out ${needs_engine[*]}, which need the engine's session"
+    fi
     if [[ $scenario == all && $OPT_APP == A2 ]]; then base+=("${A2_SCENARIOS[@]}"); fi
+    if [[ $scenario == all && $OPT_APP == A3 ]]; then base+=("${A3_SCENARIOS[@]}"); fi
     local round name
     for ((round = 0; round < repeat; round++)); do
         for name in "${base[@]}"; do

@@ -28,6 +28,14 @@
         case interactive
     }
 
+    /// Whether the runner starts the engine: the `-ProfEngine` launch argument. `off` runs a `.runner` scenario exactly as
+    /// usual (the watchdog, the scenario, its checks) but never starts the engine, so the run is the baseline an
+    /// engine-on run is compared with (A3's engine cost).
+    public enum EngineMode: String, Codable, CaseIterable, Sendable, SchemaEnum {
+        case on
+        case off
+    }
+
     /// The fields of `-ProfConfig <json>`: any `ProfilingConfiguration` field, by its Swift name.
     public struct ConfigurationOverrides: Codable, Equatable, Sendable {
         /// The keys `-ProfConfig` accepts; any other is an error, not silently ignored.
@@ -64,6 +72,8 @@
         case reportDirectory = "ReportDir"
         case seed = "Seed"
         case workerPolicy = "WorkerPolicy"
+        case engine = "Engine"
+        case scenarioOptions = "ScenarioOptions"
 
         /// The launch argument: `-ProfIntervalMs`.
         public var argument: String { "-Prof" + rawValue }
@@ -132,6 +142,11 @@
         public var source: String
         /// `-ProfWorkerPolicy`: the engine worker's scheduling, overriding `-ProfConfig`'s `workerPolicy`.
         public var workerPolicy: WorkerPolicy?
+        /// `-ProfEngine`: `off` keeps the runner from starting the engine (``EngineMode``).
+        public var engine: EngineMode
+        /// `-ProfScenarioOptions <json>`: the scenario's own options (an A3 frame loop's load and rate, say), each value
+        /// as text. The scenario names the keys it takes (``Scenario/optionKeys``); any other fails the run.
+        public var scenarioOptions: [String: String]
 
         public static let defaultDurationSeconds: Double = 10
 
@@ -142,7 +157,8 @@
         public init(
             scenario: String? = nil, durationSeconds: Double = HarnessOptions.defaultDurationSeconds, samplingIntervalMs: UInt32? = nil,
             storage: StorageKind = .memory, configOverrides: ConfigurationOverrides = ConfigurationOverrides(), exitWhenDone: Bool = false,
-            crashKind: CrashKind = .sigkill, reportDirectory: String? = nil, seed: UInt64? = nil, source: String = "api", workerPolicy: WorkerPolicy? = nil
+            crashKind: CrashKind = .sigkill, reportDirectory: String? = nil, seed: UInt64? = nil, source: String = "api", workerPolicy: WorkerPolicy? = nil,
+            engine: EngineMode = .on, scenarioOptions: [String: String] = [:]
         ) {
             self.scenario = scenario
             self.durationSeconds = durationSeconds
@@ -155,6 +171,8 @@
             self.seed = seed
             self.source = source
             self.workerPolicy = workerPolicy
+            self.engine = engine
+            self.scenarioOptions = scenarioOptions
         }
 
         /// The engine configuration: the engine's defaults, then `-ProfConfig`, then `-ProfIntervalMs` and
@@ -226,6 +244,10 @@
             if let found = lookup(.reportDirectory) { options.reportDirectory = found.value.isEmpty ? nil : found.value }
             if let found = lookup(.seed) { options.seed = try parseUInt64(found.value, key: HarnessOptionKey.seed.argument) }
             if let found = lookup(.workerPolicy) { options.workerPolicy = try parseEnum(found.value, key: HarnessOptionKey.workerPolicy.argument) }
+            if let found = lookup(.engine) { options.engine = try parseEnum(found.value, key: HarnessOptionKey.engine.argument) }
+            if let found = lookup(.scenarioOptions) {
+                options.scenarioOptions = try parseScenarioOptions(found.value, key: HarnessOptionKey.scenarioOptions.argument)
+            }
             return options
         }
 
@@ -314,6 +336,18 @@
             if let value = try string(HarnessOptionKey.workerPolicy.jsonKey) {
                 options.workerPolicy = try parseEnum(value, key: HarnessOptionKey.workerPolicy.jsonKey)
             }
+            if let value = try string(HarnessOptionKey.engine.jsonKey) { options.engine = try parseEnum(value, key: HarnessOptionKey.engine.jsonKey) }
+            if let value = fields[HarnessOptionKey.scenarioOptions.jsonKey], !(value is NSNull) {
+                // Either a nested object or a string holding one, as on the command line.
+                let key = HarnessOptionKey.scenarioOptions.jsonKey
+                if let text = value as? String {
+                    options.scenarioOptions = try parseScenarioOptions(text, key: key)
+                } else if let object = value as? [String: Any] {
+                    options.scenarioOptions = try scenarioOptions(from: object, key: key)
+                } else {
+                    throw HarnessOptionsError.invalidValue(key: key, value: "\(value)", expected: "an object of strings, numbers or booleans")
+                }
+            }
 
             var app = AppFields()
             app.appName = try string("appName")
@@ -360,6 +394,31 @@
                 throw HarnessOptionsError.invalidValue(key: key, value: value, expected: T.allCases.map(\.rawValue).joined(separator: " or "))
             }
             return parsed
+        }
+
+        /// `-ProfScenarioOptions`: a JSON object whose values are strings, numbers or booleans, kept as text (a boolean as
+        /// `YES` or `NO`, as elsewhere in the contract). The scenario parses each value itself.
+        static func parseScenarioOptions(_ value: String, key: String) throws -> [String: String] {
+            guard let data = value.data(using: .utf8),
+                let object = try? JSONSerialization.jsonObject(with: data), let fields = object as? [String: Any]
+            else {
+                throw HarnessOptionsError.invalidValue(key: key, value: value, expected: "a JSON object")
+            }
+            return try scenarioOptions(from: fields, key: key)
+        }
+
+        static func scenarioOptions(from fields: [String: Any], key: String) throws -> [String: String] {
+            var out: [String: String] = [:]
+            for (name, entry) in fields {
+                if let text = entry as? String {
+                    out[name] = text
+                } else if let number = entry as? NSNumber {
+                    out[name] = CFGetTypeID(number) == CFBooleanGetTypeID() ? (number.boolValue ? "YES" : "NO") : number.stringValue
+                } else {
+                    throw HarnessOptionsError.invalidValue(key: "\(key) field '\(name)'", value: "\(entry)", expected: "a string, number or boolean")
+                }
+            }
+            return out
         }
 
         static func parseConfig(_ value: String, key: String) throws -> ConfigurationOverrides {

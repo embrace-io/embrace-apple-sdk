@@ -37,6 +37,12 @@ void profharness_marker_spin(uint32_t milliseconds);
 /// and compares the marker hit rate with it.
 void profharness_marker_leaf(uint32_t microseconds);
 
+/// Runs `iterations` of the marker's arithmetic, then returns: a fixed amount of CPU work rather than a
+/// deadline, so time the thread spends suspended in the middle lengthens the call, as it would a real
+/// update's. Its time counts as leaf time for the duty cycle. Calibrate iterations per microsecond on the
+/// device first (A3's frame loop does).
+void profharness_marker_work(uint64_t iterations);
+
 // MARK: - Running a scenario
 
 /// `profharness_run` accepted the run.

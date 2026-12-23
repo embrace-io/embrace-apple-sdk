@@ -269,6 +269,25 @@
                 ])
         }
 
+        func test_engineOff_getsCellsOfItsOwn() throws {
+            var on = report(scenario: "frameLoad", startedAt: "2026-12-17T12:00:00.000Z")
+            on.run.engine = .on
+            var off = report(scenario: "frameLoad", startedAt: "2026-12-17T12:01:00.000Z")
+            off.run.engine = .off
+            off.run.workerPolicy = WorkerPolicyReport(requested: .interactive)
+            var offAgain = report(scenario: "frameLoad", startedAt: "2026-12-17T12:02:00.000Z")
+            offAgain.run.engine = .off
+            var older = report(scenario: "frameLoad", startedAt: "2026-12-17T12:03:00.000Z")
+            older.run.engine = nil
+            for (index, entry) in [on, off, offAgain, older].enumerated() {
+                try write(entry, to: "\(index).json")
+            }
+
+            let summary = try ReportSummary.load(directory: root)
+            let cells = summary.groups.map { "\($0.architecture): \($0.runs)" }.sorted()
+            XCTAssertEqual(cells, ["native-swiftui-sample (engine off): 2", "native-swiftui-sample: 2"])
+        }
+
         private func thermal(_ seconds: [ThermalStateName: Double]) -> ThermalReport {
             ThermalReport(
                 changes: [ThermalChangeReport(atSeconds: 0, state: .nominal)], changesDropped: 0,

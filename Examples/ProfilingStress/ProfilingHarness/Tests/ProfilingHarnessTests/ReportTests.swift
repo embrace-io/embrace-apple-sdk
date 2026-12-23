@@ -65,6 +65,18 @@
             XCTAssertEqual(SchemaValidator.validate(object, against: try SchemaValidator.committedSchema()), [], "the schema doesn't require them")
         }
 
+        func test_engineAndScenarioOptions_areOptional_soEarlierReportsStillDecode() throws {
+            var object = try XCTUnwrap(JSONSerialization.jsonObject(with: try ReportOutput.encode(HarnessReport.example, pretty: false)) as? [String: Any])
+            var run = try XCTUnwrap(object["run"] as? [String: Any])
+            XCTAssertEqual(run.removeValue(forKey: "engine") as? String, "on")
+            XCTAssertEqual(run.removeValue(forKey: "scenarioOptions") as? [String: String], ["loadPercent": "60", "rateHz": "120"])
+            object["run"] = run
+            let decoded = try JSONDecoder().decode(HarnessReport.self, from: JSONSerialization.data(withJSONObject: object))
+            XCTAssertNil(decoded.run.engine)
+            XCTAssertNil(decoded.run.scenarioOptions)
+            XCTAssertEqual(SchemaValidator.validate(object, against: try SchemaValidator.committedSchema()), [], "the schema doesn't require them")
+        }
+
         func test_schema_isStrict() throws {
             let schema = try SchemaValidator.committedSchema()
             var object = try XCTUnwrap(JSONSerialization.jsonObject(with: try ReportOutput.encode(HarnessReport.example, pretty: false)) as? [String: Any])
