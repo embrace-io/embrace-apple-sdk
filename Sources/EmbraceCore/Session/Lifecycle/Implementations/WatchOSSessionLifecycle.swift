@@ -9,9 +9,13 @@
 
     /// Starts and ends session parts from the watchOS app lifecycle notifications.
     ///
+    /// The foreground part ends as soon as the app stops being active: on wrist-down, with Always On,
+    /// or when a notification banner or Siri covers it. After that, the app can stay frontmost but
+    /// inactive for minutes before `didEnterBackground` arrives, and it's usually suspended in the
+    /// meantime, so that time belongs to a background part.
+    ///
     /// watchOS has no event for the user terminating the app, so session parts are never marked as
-    /// terminated. `willResignActive` fires on every wrist-down, notification banner or Siri request,
-    /// none of which ends the app.
+    /// terminated.
     final class WatchOSSessionLifecycle: SessionLifecycle {
 
         var active: Bool = false
@@ -104,10 +108,27 @@
 
             NotificationCenter.default.addObserver(
                 self,
+                selector: #selector(appWillResignActive),
+                name: WKExtension.applicationWillResignActiveNotification,
+                object: nil
+            )
+
+            NotificationCenter.default.addObserver(
+                self,
                 selector: #selector(appDidEnterBackground),
                 name: WKExtension.applicationDidEnterBackgroundNotification,
                 object: nil
             )
+        }
+
+        /// The app is no longer active, though it may still be on screen.
+        @objc func appWillResignActive() {
+            moveToBackground()
+        }
+
+        /// Application state is now in the background
+        @objc func appDidEnterBackground() {
+            moveToBackground()
         }
 
         /// Application state is now in foreground
@@ -154,16 +175,19 @@
             }
         }
 
-        /// Application state is now in the background
-        @objc func appDidEnterBackground() {
+        private func moveToBackground() {
             let now = Date()
+            let wasInBackground = currentState == .background
             currentState = .background
 
             // Called *before* the session work below, so the outgoing part is still open and an
             // observer can still record into it. Anything downstream — the notifications
             // `SessionController` posts, `onSessionWillEnd` — runs after the part's spans have
-            // already been closed.
-            appStateObserver?.appWillBackground(at: now)
+            // already been closed. `didEnterBackground` usually follows `willResignActive`, and the
+            // observer only hears about the first one.
+            if !wasInBackground {
+                appStateObserver?.appWillBackground(at: now)
+            }
 
             guard let controller = controller,
                 active

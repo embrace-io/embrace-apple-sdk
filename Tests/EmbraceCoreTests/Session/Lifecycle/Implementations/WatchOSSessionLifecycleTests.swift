@@ -81,21 +81,86 @@ import XCTest
             XCTAssertEqual(lifecycle.currentState, .background)
         }
 
-        func test_willResignActiveNotification_doesNotTouchTheSession() {
+        func test_willResignActiveNotification_endsForegroundPart_andStartsBackgroundPart() {
             mockController.startSession(state: .foreground)
-            let session = mockController.currentSession
+            let foregroundPart = mockController.currentSession
             mockController.didCallStartSession = false
-            mockController.didCallEndSession = false
 
             NotificationCenter.default.post(name: WKExtension.applicationWillResignActiveNotification, object: nil)
 
-            // Wrist-down, a notification banner or Siri: the app isn't terminated, so the session
-            // must not be marked as terminated, nor ended.
+            XCTAssertTrue(mockController.didCallEndSession)
+            XCTAssertTrue(mockController.didCallStartSession)
+            XCTAssertNotEqual(foregroundPart!.id, mockController.currentSession!.id)
+            XCTAssertEqual(mockController.currentSession?.state, .background)
+            XCTAssertEqual(lifecycle.currentState, .background)
+        }
+
+        func test_willResignActiveNotification_doesNotMarkTheSessionAsTerminated() {
+            mockController.startSession(state: .foreground)
+
+            NotificationCenter.default.post(name: WKExtension.applicationWillResignActiveNotification, object: nil)
+
+            // Wrist-down, a notification banner or Siri: the app isn't terminated.
             XCTAssertFalse(mockController.didCallUpdateSession)
-            XCTAssertFalse(mockController.didCallStartSession)
-            XCTAssertFalse(mockController.didCallEndSession)
-            XCTAssertEqual(session!.id, mockController.currentSession!.id)
+        }
+
+        func test_willResignActive_thenDidEnterBackground_startsASingleBackgroundPart() {
+            mockController.startSession(state: .foreground)
+            let spy = SpyAppStateObserver(controller: mockController)
+            lifecycle.setAppStateObserver(spy)
+
+            NotificationCenter.default.post(name: WKExtension.applicationWillResignActiveNotification, object: nil)
+            let backgroundPart = mockController.currentSession
+            NotificationCenter.default.post(name: WKExtension.applicationDidEnterBackgroundNotification, object: nil)
+
+            XCTAssertEqual(backgroundPart!.id, mockController.currentSession!.id)
+            XCTAssertEqual(mockController.currentSession?.state, .background)
+            XCTAssertEqual(spy.backgroundCalls.count, 1)
+        }
+
+        func test_wristDownThenUp_startsBackgroundPart_thenNewForegroundPart() {
+            mockController.startSession(state: .foreground)
+            let firstForegroundPart = mockController.currentSession
+
+            NotificationCenter.default.post(name: WKExtension.applicationWillResignActiveNotification, object: nil)
+            let backgroundPart = mockController.currentSession
+            NotificationCenter.default.post(name: WKExtension.applicationDidBecomeActiveNotification, object: nil)
+
+            XCTAssertEqual(backgroundPart?.state, .background)
+            XCTAssertNotEqual(firstForegroundPart!.id, backgroundPart!.id)
+            XCTAssertNotEqual(backgroundPart!.id, mockController.currentSession!.id)
             XCTAssertEqual(mockController.currentSession?.state, .foreground)
+            XCTAssertEqual(mockController.currentUserSession?.id, firstForegroundPart?.userSessionId)
+        }
+
+        func test_wristDownRightAfterLaunch_thenUp_startsNewForegroundPart() {
+            // Inside the launch grace period: only the first part is a cold start, so becoming
+            // active again must start a new foreground part instead of relabeling the background one.
+            mockController.nextSessionColdStart = true
+            mockController.startSession(state: .foreground)
+            mockController.nextSessionColdStart = false
+
+            lifecycle.appWillResignActive()
+            let backgroundPart = mockController.currentSession
+            lifecycle.appDidBecomeActive()
+
+            XCTAssertEqual(backgroundPart?.state, .background)
+            XCTAssertNotEqual(backgroundPart!.id, mockController.currentSession!.id)
+            XCTAssertEqual(mockController.currentSession?.state, .foreground)
+            XCTAssertFalse(mockController.didCallUpdateSession)
+        }
+
+        func test_willResignActive_whenStopped_doesNotTouchTheSession() {
+            mockController.startSession(state: .foreground)
+            let session = mockController.currentSession
+            mockController.didCallStartSession = false
+            lifecycle.stop()
+
+            lifecycle.appWillResignActive()
+
+            XCTAssertFalse(mockController.didCallStartSession)
+            XCTAssertEqual(session!.id, mockController.currentSession!.id)
+            XCTAssertEqual(lifecycle.currentState, .background)
         }
 
         // MARK: - AppStateObserver ordering
