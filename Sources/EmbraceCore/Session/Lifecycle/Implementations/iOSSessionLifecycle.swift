@@ -2,14 +2,10 @@
 //  Copyright © 2024 Embrace Mobile, Inc. All rights reserved.
 //
 
-#if os(iOS) || os(tvOS) || os(watchOS)
+#if os(iOS) || os(tvOS)
     import EmbraceCommonInternal
     import Foundation
-    #if os(watchOS)
-        import WatchKit
-    #else
-        import UIKit
-    #endif
+    import UIKit
 
     // ignoring linting rule to have a lowercase letter first on the class name
     // since we want to use 'iOS'...
@@ -41,12 +37,8 @@
                 return
             }
 
-            #if os(watchOS)
-                currentState = .unknown
-            #else
-                let appState = UIApplication.shared.applicationState
-                currentState = appState == .background ? .background : .foreground
-            #endif
+            let appState = UIApplication.shared.applicationState
+            currentState = appState == .background ? .background : .foreground
 
             active = true
         }
@@ -81,49 +73,26 @@
     extension iOSSessionLifecycle {
 
         private func listenForUIApplication() {
-            #if os(watchOS)
-                NotificationCenter.default.addObserver(
-                    self,
-                    selector: #selector(appDidBecomeActive),
-                    name: WKExtension.applicationDidBecomeActiveNotification,
-                    object: nil
-                )
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(appDidBecomeActive),
+                name: UIApplication.didBecomeActiveNotification,
+                object: nil
+            )
 
-                NotificationCenter.default.addObserver(
-                    self,
-                    selector: #selector(appDidEnterBackground),
-                    name: WKExtension.applicationDidEnterBackgroundNotification,
-                    object: nil
-                )
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(appDidEnterBackground),
+                name: UIApplication.didEnterBackgroundNotification,
+                object: nil
+            )
 
-                NotificationCenter.default.addObserver(
-                    self,
-                    selector: #selector(appWillTerminate),
-                    name: WKExtension.applicationWillResignActiveNotification,
-                    object: nil
-                )
-            #else
-                NotificationCenter.default.addObserver(
-                    self,
-                    selector: #selector(appDidBecomeActive),
-                    name: UIApplication.didBecomeActiveNotification,
-                    object: nil
-                )
-
-                NotificationCenter.default.addObserver(
-                    self,
-                    selector: #selector(appDidEnterBackground),
-                    name: UIApplication.didEnterBackgroundNotification,
-                    object: nil
-                )
-
-                NotificationCenter.default.addObserver(
-                    self,
-                    selector: #selector(appWillTerminate),
-                    name: UIApplication.willTerminateNotification,
-                    object: nil
-                )
-            #endif
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(appWillTerminate),
+                name: UIApplication.willTerminateNotification,
+                object: nil
+            )
         }
 
         /// Application state is now in foreground

@@ -94,9 +94,13 @@ extension Embrace {
             throw EmbraceSetupError.failedUploadModuleCreation(error.localizedDescription)
         }
     }
-    #if os(iOS) || os(tvOS) || os(watchOS)
+    #if os(iOS) || os(tvOS)
         static func createSessionLifecycle(controller: SessionControllable) -> SessionLifecycle {
             iOSSessionLifecycle(controller: controller)
+        }
+    #elseif os(watchOS)
+        static func createSessionLifecycle(controller: SessionControllable) -> SessionLifecycle {
+            WatchOSSessionLifecycle(controller: controller)
         }
     #else
         static func createSessionLifecycle(controller: SessionControllable) -> SessionLifecycle {
