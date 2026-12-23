@@ -51,7 +51,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "profharness-summarize",
-            dependencies: ["ProfilingHarnessSummary"]
+            dependencies: ["ProfilingHarness", "ProfilingHarnessSummary"]
         ),
         .testTarget(
             name: "ProfilingHarnessTests",
