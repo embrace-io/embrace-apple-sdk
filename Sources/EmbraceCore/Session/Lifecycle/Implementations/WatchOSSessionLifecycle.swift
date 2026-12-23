@@ -8,6 +8,10 @@
     import WatchKit
 
     /// Starts and ends session parts from the watchOS app lifecycle notifications.
+    ///
+    /// watchOS has no event for the user terminating the app, so session parts are never marked as
+    /// terminated. `willResignActive` fires on every wrist-down, notification banner or Siri request,
+    /// none of which ends the app.
     final class WatchOSSessionLifecycle: SessionLifecycle {
 
         var active: Bool = false
@@ -82,13 +86,6 @@
                 name: WKExtension.applicationDidEnterBackgroundNotification,
                 object: nil
             )
-
-            NotificationCenter.default.addObserver(
-                self,
-                selector: #selector(appWillTerminate),
-                name: WKExtension.applicationWillResignActiveNotification,
-                object: nil
-            )
         }
 
         /// Application state is now in foreground
@@ -161,12 +158,6 @@
 
             // start new background session
             controller.startSession(state: .background)
-        }
-
-        /// Marks the current session as terminated by the user. This will not end the current session.
-        /// This session will not be marked as a "clean exit".
-        @objc func appWillTerminate() {
-            controller?.update(appTerminated: true)
         }
     }
 

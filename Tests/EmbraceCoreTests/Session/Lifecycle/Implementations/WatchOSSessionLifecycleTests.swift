@@ -72,20 +72,20 @@ import XCTest
             XCTAssertEqual(lifecycle.currentState, .background)
         }
 
-        func test_willResignActiveNotification_marksSessionAsAppTerminated() {
+        func test_willResignActiveNotification_doesNotTouchTheSession() {
             mockController.startSession(state: .foreground)
+            let session = mockController.currentSession
             mockController.didCallStartSession = false
-
-            var receivedAppTerminated: Bool?
-            mockController.onUpdateSession { _, _, appTerminated in
-                receivedAppTerminated = appTerminated
-            }
+            mockController.didCallEndSession = false
 
             NotificationCenter.default.post(name: WKExtension.applicationWillResignActiveNotification, object: nil)
 
-            XCTAssertTrue(mockController.didCallUpdateSession)
-            XCTAssertEqual(receivedAppTerminated, true)
+            // Wrist-down, a notification banner or Siri: the app isn't terminated, so the session
+            // must not be marked as terminated, nor ended.
+            XCTAssertFalse(mockController.didCallUpdateSession)
             XCTAssertFalse(mockController.didCallStartSession)
+            XCTAssertFalse(mockController.didCallEndSession)
+            XCTAssertEqual(session!.id, mockController.currentSession!.id)
             XCTAssertEqual(mockController.currentSession?.state, .foreground)
         }
 
