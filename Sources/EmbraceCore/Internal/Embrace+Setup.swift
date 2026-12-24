@@ -121,20 +121,27 @@ extension Embrace {
             status = .error
         }
 
-        let parent = otel.createSpan(
+        // These spans measure the SDK's own startup, not the app's, so they are private.
+        let attributes: EmbraceAttributes = [SpanSemantics.keyPrivate: "true"]
+
+        let parent = try? otel.createInternalSpan(
             name: "emb-process-launch",
+            type: .performance,
             status: status,
-            startTime: startTime
+            startTime: startTime,
+            attributes: attributes
         )
         if let parent {
             result.append(parent)
         }
 
         // emb-sdk-start-process
-        let span = otel.createSpan(
+        let span = try? otel.createInternalSpan(
             name: "emb-sdk-start-process",
             parentSpan: parent,
-            startTime: sdkStartProcessTime
+            type: .performance,
+            startTime: sdkStartProcessTime,
+            attributes: attributes
         )
         if let span {
             result.append(span)
