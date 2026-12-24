@@ -26,7 +26,7 @@ class EmbraceTypeTests: XCTestCase {
         XCTAssertEqual(type6.rawValue, "sys.test")
     }
 
-    /// The backend identifies each hang signal by its literal type, so the three must stay distinct.
+    /// Hang spans, their stack samples and MetricKit hang logs each have a distinct type.
     func test_hangRawValues() {
         XCTAssertEqual(EmbraceType.hang.rawValue, "perf.thread_blockage")
         XCTAssertEqual(EmbraceType.hangSample.rawValue, "perf.thread_blockage_sample")

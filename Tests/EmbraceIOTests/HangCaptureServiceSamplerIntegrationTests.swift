@@ -67,7 +67,7 @@
             }
         }
 
-        /// The backend only keeps the stack if the encoded event has its own type, not the span's.
+        /// The encoded sample event must have its own type, not the type of the span it belongs to.
         func test_hangPayload_sampleEventHasItsOwnType() throws {
             try XCTSkipIfSanitizing("KSCrash symbolication is incompatible with sanitizer instrumentation")
 
