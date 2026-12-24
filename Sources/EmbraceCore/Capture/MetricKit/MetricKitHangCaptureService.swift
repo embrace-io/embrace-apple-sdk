@@ -42,7 +42,7 @@ class MetricKitHangCaptureService: CaptureService, MetricKitHangPayloadListener 
 
         let attributes =
             attributesBuilder
-            .addLogType(.hang)
+            .addLogType(.metricKitHang)
             .addApplicationState(SessionState.unknown)
             .addHangReportProperties(
                 id: UUID().withoutHyphen,
@@ -56,7 +56,7 @@ class MetricKitHangCaptureService: CaptureService, MetricKitHangPayloadListener 
         try? otel?.internalLog(
             "",
             severity: .warn,
-            type: .hang,
+            type: .metricKitHang,
             timestamp: Date(),
             attributes: attributes,
             stackTraceBehavior: .notIncluded

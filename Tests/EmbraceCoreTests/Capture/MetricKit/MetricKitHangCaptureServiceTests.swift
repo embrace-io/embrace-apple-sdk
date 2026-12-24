@@ -54,7 +54,8 @@ class MetricKitHangCaptureServiceTests: XCTestCase {
         // then it creates the corresponding otel log
         let log = otel.logs[0]
         XCTAssertEqual(log.severity, .warn)
-        XCTAssertEqual(log.type, .hang)
+        XCTAssertEqual(log.type.rawValue, "sys.ios.hang")
+        XCTAssertEqual(log.attributes["emb.type"] as? String, "sys.ios.hang")
         XCTAssertEqual(log.attributes["emb.state"] as! String, "unknown")
         XCTAssertNotNil(log.attributes["log.record.uid"])
         XCTAssertEqual(log.attributes["emb.provider"] as! String, "metrickit")

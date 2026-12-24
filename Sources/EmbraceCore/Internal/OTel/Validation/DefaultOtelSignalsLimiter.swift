@@ -120,7 +120,7 @@ class DefaultOtelSignalsLimiter: OTelSignalsLimiter {
 
     func shouldCreateLog(type: EmbraceType, severity: EmbraceLogSeverity, source: EmbraceOTelSignalSource) -> Bool {
         // no limits for internal, crash or hang logs
-        guard type != .internal && type != .crash && type != .hang else {
+        guard type != .internal && type != .crash && type != .metricKitHang else {
             return true
         }
 

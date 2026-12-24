@@ -26,6 +26,13 @@ class EmbraceTypeTests: XCTestCase {
         XCTAssertEqual(type6.rawValue, "sys.test")
     }
 
+    /// Hang spans, their stack samples and MetricKit hang logs each have a distinct type.
+    func test_hangRawValues() {
+        XCTAssertEqual(EmbraceType.hang.rawValue, "perf.thread_blockage")
+        XCTAssertEqual(EmbraceType.hangSample.rawValue, "perf.thread_blockage_sample")
+        XCTAssertEqual(EmbraceType.metricKitHang.rawValue, "sys.ios.hang")
+    }
+
     /// State spans serialize to the bare `"state"` — deliberately not abbreviated like
     /// `perf`/`ux`/`sys`, because that literal is the cross-platform wire contract.
     func test_stateRawValue() {

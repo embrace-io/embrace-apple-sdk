@@ -248,7 +248,7 @@ import Foundation
 
             span.addEvent(
                 name: SpanEventSemantics.Hang.name,
-                type: .hang,
+                type: .hangSample,
                 timestamp: time,
                 attributes: [
                     SpanEventSemantics.Hang.keySampleOverhead: overhead,
