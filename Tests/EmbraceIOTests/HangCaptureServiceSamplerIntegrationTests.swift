@@ -67,6 +67,40 @@
             }
         }
 
+        /// The backend only keeps the stack if the encoded event has its own type, not the span's.
+        func test_hangPayload_sampleEventHasItsOwnType() throws {
+            try XCTSkipIfSanitizing("KSCrash symbolication is incompatible with sanitizer instrumentation")
+
+            let otel = MockOTelSignalsHandler()
+            let sampler = MockSampler()
+            let backtrace = EmbraceBacktrace.backtrace(of: pthread_self(), threadIndex: 0)
+            sampler.cannedSamples = [
+                MainThreadStackSample(timestamp: backtrace.timestamp, overhead: 4321, backtrace: backtrace)
+            ]
+            let service = makeService(otel: otel, sampler: sampler)
+
+            let start = Date()
+            service.hangStarted(at: start, duration: 0.5)
+            service.hangEnded(at: start.addingTimeInterval(0.5), duration: 0.5)
+            service.waitForAllWork()
+
+            let span = try XCTUnwrap(otel.endedSpans.first { $0.name == "emb-thread-blockage" })
+            XCTAssertEqual(span.type.rawValue, "perf.thread_blockage")
+
+            let data = try JSONEncoder().encode(SpanPayload(from: span))
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let events = try XCTUnwrap(json["events"] as? [[String: Any]])
+            XCTAssertEqual(events.count, 1)
+
+            let event = try XCTUnwrap(events.first)
+            XCTAssertEqual(event["name"] as? String, "thread_blockage_sample")
+
+            let attributes = try XCTUnwrap(event["attributes"] as? [[String: String]])
+            let types = attributes.filter { $0["key"] == "emb.type" }.map { $0["value"] }
+            XCTAssertEqual(types, ["perf.thread_blockage_sample"])
+            XCTAssertTrue(attributes.contains { $0["key"] == "emb.stacktrace.ios" })
+        }
+
         func test_hangEnded_attachesEarliestInWindowSample() throws {
             try XCTSkipIfSanitizing("KSCrash symbolication is incompatible with sanitizer instrumentation")
 

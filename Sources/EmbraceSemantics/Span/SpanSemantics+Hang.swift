@@ -3,6 +3,8 @@
 //
 
 extension EmbraceType {
+    /// Used for hang spans only. The stack sample attached to a hang span uses `hangSample`, and hang
+    /// logs provided by MetricKit use `metricKitHang`.
     public static let hang = EmbraceType(performance: "thread_blockage")
 }
 

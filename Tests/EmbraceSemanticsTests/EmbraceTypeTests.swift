@@ -26,6 +26,13 @@ class EmbraceTypeTests: XCTestCase {
         XCTAssertEqual(type6.rawValue, "sys.test")
     }
 
+    /// The backend identifies each hang signal by its literal type, so the three must stay distinct.
+    func test_hangRawValues() {
+        XCTAssertEqual(EmbraceType.hang.rawValue, "perf.thread_blockage")
+        XCTAssertEqual(EmbraceType.hangSample.rawValue, "perf.thread_blockage_sample")
+        XCTAssertEqual(EmbraceType.metricKitHang.rawValue, "sys.ios.hang")
+    }
+
     /// State spans serialize to the bare `"state"` — deliberately not abbreviated like
     /// `perf`/`ux`/`sys`, because that literal is the cross-platform wire contract.
     func test_stateRawValue() {
