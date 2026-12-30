@@ -710,6 +710,26 @@
             skipped = "NO">
             <BuildableReference
                BuildableIdentifier = "primary"
+               BlueprintIdentifier = "EmbraceProfilingTests"
+               BuildableName = "EmbraceProfilingTests"
+               BlueprintName = "EmbraceProfilingTests"
+               ReferencedContainer = "container:">
+            </BuildableReference>
+         </TestableReference>
+         <TestableReference
+            skipped = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "EmbraceProfilingSamplerTests"
+               BuildableName = "EmbraceProfilingSamplerTests"
+               BlueprintName = "EmbraceProfilingSamplerTests"
+               ReferencedContainer = "container:">
+            </BuildableReference>
+         </TestableReference>
+         <TestableReference
+            skipped = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
                BlueprintIdentifier = "EmbraceOTelBridgeTests"
                BuildableName = "EmbraceOTelBridgeTests"
                BlueprintName = "EmbraceOTelBridgeTests"

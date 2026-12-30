@@ -1,0 +1,332 @@
+//
+//  Copyright © 2026 Embrace Mobile, Inc. All rights reserved.
+//
+
+/// Lock-free profiling sampler that periodically captures stack traces of the
+/// main thread.
+///
+/// Principles of operation:
+///
+/// A dedicated worker thread runs a timer loop that, on each tick, suspends
+/// the main thread via its Mach port, walks the stack to capture frame
+/// addresses, then immediately resumes the main thread. The suspension
+/// window is kept to microseconds, just long enough for the stack walk.
+///
+/// The critical constraint is that the main thread may hold *any* lock when
+/// it is suspended (malloc, objc runtime, os_log, etc.). Everything the
+/// worker does while the main thread is suspended must therefore be
+/// async-signal-safe: no allocation, no locks, no syscalls that can block.
+/// This rules out most of libc, and all of Objective-C and Swift.
+///
+/// Stack walking uses a fast frame-pointer chain walker (emb_stack_walker)
+/// that reads thread register state via the Mach thread_get_state trap and
+/// then follows FP -> LR pairs within validated stack bounds. If the primary
+/// walker produces fewer frames than a configurable minimum (e.g. leaf
+/// functions compiled without frame pointers), an optional fallback walker
+/// callback is invoked while the thread is still suspended. The fallback
+/// must also be async-safe.
+///
+/// Captured samples (timestamp + frame addresses) are appended to a
+/// caller-owned ring buffer (emb_ring_buffer). The ring buffer is
+/// single-writer / multiple-reader. Readers validate what they copy against
+/// the writer's eviction position (oldest_pos; an advisory seqlock adds a
+/// second check), so the writer (this sampler) never blocks. Readers on other
+/// threads can query by time range without interfering with sampling.
+///
+/// Lifecycle is governed by an atomic state machine (see emb_sampler_state_t
+/// below). All transitions use CAS to guarantee single-owner semantics:
+/// only one thread can start, and only one thread can reap. The stop path
+/// is non-blocking: it flips a flag and the worker exits on its next
+/// iteration. Unrecoverable errors (dead Mach port, state violation)
+/// transition to a terminal FAULTED state, intentionally leaking the worker
+/// thread and frame buffer rather than risking deadlock or use-after-free
+/// during cleanup.
+
+#ifndef emb_sampler_h
+#define emb_sampler_h
+
+#include <TargetConditionals.h>
+
+#if !TARGET_OS_WATCH
+
+#include <mach/mach_types.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "emb_ring_buffer.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/// Sampler lifecycle states.
+///
+/// Transitions:
+///   STOPPED  -> STARTING  (start called. CAS-gated, single winner)
+///   STARTING -> RUNNING   (worker thread begins sampling)
+///   STARTING -> STOPPING  (stop requested before worker began)
+///   STARTING -> STOPPED   (setup failed. reverted)
+///   RUNNING  -> STOPPING  (stop requested)
+///   STOPPING -> ZOMBIE    (worker exits)
+///   ZOMBIE   -> REAPING   (cleanup begins. CAS-gated, single winner)
+///   REAPING  -> STOPPED   (cleanup complete)
+///   RUNNING  -> FAULTED   (thread_suspend/resume failure. terminal)
+///   STOPPING -> FAULTED   (thread_suspend/resume failure. terminal)
+///   STOPPING -> STOPPED   (start setup failed; reverted via sampler_checked_transition)
+///   RUNNING  -> FAULTED   (ring buffer write failure)
+///   STARTING -> FAULTED   (unhandled state or state machine violation)
+/// Bit assignments are ordered so that the most common CAS target in
+/// multi-state masks has the lowest bit, allowing `sampler_cas_multi`
+/// (which iterates LSB-first) to succeed on the first attempt in the
+/// typical case. Specifically, RUNNING is less than STARTING because
+/// `emb_sampler_stop` CAS-es from {RUNNING, STARTING} and the sampler
+/// is almost always RUNNING when stop is called.
+typedef enum {
+    EMB_SAMPLER_STOPPED  = 1 << 0,  // No worker, no resources (initial + post-stop).
+    EMB_SAMPLER_RUNNING  = 1 << 1,  // Worker active, sampling.
+    EMB_SAMPLER_STARTING = 1 << 2,  // Setup in progress (CAS-gated, single owner).
+    EMB_SAMPLER_STOPPING = 1 << 3,  // Stop requested, worker still alive.
+    EMB_SAMPLER_ZOMBIE   = 1 << 4,  // Worker exited, needs join + cleanup.
+    EMB_SAMPLER_REAPING  = 1 << 5,  // Cleanup in progress (join + free).
+    EMB_SAMPLER_FAULTED  = 1 << 6,  // Unrecoverable runtime error, permanently dead.
+                                    // Intentionally terminal: the worker thread and
+                                    // g_stack_frames are leaked (not joined/freed).
+                                    // Recovery is impossible in production because the
+                                    // fault conditions (dead Mach port, state machine
+                                    // violation) indicate a broken runtime. The only
+                                    // path back to STOPPED is reset_for_testing, which
+                                    // accepts the leaks for test isolation.
+} emb_sampler_state_t;
+
+/// Fallback stack walker callback.
+///
+/// Called when the primary frame-pointer walker yields fewer than
+/// `min_frames`. The target thread is already suspended when invoked.
+///
+/// Must be async-signal-safe: no allocation, no locks, no libc calls that
+/// can block. The sampler holds the target thread suspended across this
+/// call, so any blocking or allocating work here risks deadlock (e.g. if
+/// the suspended thread holds the malloc lock).
+///
+/// Designed to match the signature of ksbt_captureBacktraceFromSuspendedMachThread
+/// (see kstenerud/KSCrash#816).
+///
+/// @param thread        Mach thread port (already suspended).
+/// @param frames_out    Output buffer for frame addresses.
+/// @param max_frames    Capacity of frames_out.
+/// @param is_truncated  Set to true if the stack exceeded max_frames.
+/// @return Number of frames captured (>0 on success); <=0 indicates failure or no frames found.
+///         A result <= 0 drops the sample, even if the primary walker had captured some frames.
+typedef int (*emb_fallback_stack_walker_fn)(thread_t thread,
+                                            uintptr_t *frames_out,
+                                            int max_frames,
+                                            bool *is_truncated);
+
+/// Configuration for the profiling sampler.
+///
+/// The sampler aims to sample at `sampling_interval_ms`. If a sample
+/// overruns (e.g. a slow fallback walker), subsequent sleeps are shortened
+/// to catch up, but never below `min_sampling_interval_ms`. The min floor
+/// exists to prevent pathological cases where drift recovery degenerates
+/// into back-to-back sampling, starving the main thread of runtime.
+///
+/// **Maintenance note**: when adding, removing, or reordering fields here,
+/// you MUST update `sampler_configs_equal` in `emb_sampler.c`. A
+/// `_Static_assert` on `sizeof(emb_sampler_config_t)` next to that helper
+/// will catch most cases by triggering a build break, but it cannot catch
+/// a new field that fits in existing padding without changing the size.
+///
+/// The rules a config must meet are emb_sampler_config_validate's (below).
+typedef struct {
+    uint32_t sampling_interval_ms;                // Target interval between samples (ms).
+                                                  // Must be >= EMB_SAMPLER_MIN_INTERVAL_MS.
+    uint32_t min_sampling_interval_ms;            // Minimum interval when recovering from drift (ms).
+                                                  // Must be > 0 and < sampling_interval_ms / 2.
+    uint32_t max_frames;                          // Maximum frames per sample. Must be 1...EMB_MAX_STACK_FRAMES
+                                                  // (emb_sampler_start clamps a larger value first).
+    uint32_t min_frames;                          // Minimum frames before fallback to alternate stack walk (0 = no fallback).
+                                                  // Must be <= max_frames.
+                                                  // 3 is the useful floor: fewer is at most the PC plus one bad frame.
+    emb_fallback_stack_walker_fn fallback_walker; // Fallback stack walker (NULL = no fallback).
+    bool start_paused;                            // If true, sampler comes up in RUNNING state but skips
+                                                  // samples until emb_sampler_resume() is called. The worker
+                                                  // thread is alive and waking on cadence; only the
+                                                  // suspend+walk+write block is gated.
+} emb_sampler_config_t;
+
+/// Shortest sampling interval a config may ask for, in milliseconds.
+#define EMB_SAMPLER_MIN_INTERVAL_MS 10u
+
+/// Outcome of emb_sampler_config_validate: OK, or the first rule the config breaks.
+typedef enum {
+    EMB_SAMPLER_CONFIG_OK                        = 0,
+    EMB_SAMPLER_CONFIG_NULL                      = 1, // The config pointer is NULL.
+    EMB_SAMPLER_CONFIG_INTERVAL_TOO_SHORT        = 2, // sampling_interval_ms < EMB_SAMPLER_MIN_INTERVAL_MS.
+    EMB_SAMPLER_CONFIG_MIN_INTERVAL_OUT_OF_RANGE = 3, // Not 0 < min_sampling_interval_ms < sampling_interval_ms / 2.
+    EMB_SAMPLER_CONFIG_MAX_FRAMES_OUT_OF_RANGE   = 4, // Not 1 <= max_frames <= EMB_MAX_STACK_FRAMES.
+    EMB_SAMPLER_CONFIG_MIN_FRAMES_EXCEEDS_MAX    = 5, // min_frames > max_frames.
+} emb_sampler_config_status_t;
+
+/// Check a config against the rules emb_sampler_start enforces. The interval division is integer
+/// division, as in `sampling_interval_ms / 2`. emb_sampler_start clamps max_frames to
+/// EMB_MAX_STACK_FRAMES before it validates, so a config this rejects only for a max_frames above that
+/// cap still starts; callers that want the strict answer call this first.
+///
+/// Pure function of its argument: no state, no logging. Safe to call from any thread.
+emb_sampler_config_status_t emb_sampler_config_validate(const emb_sampler_config_t *config);
+
+/// Result of an emb_sampler_start() call.
+///
+/// OK means this call started a fresh session; it is never returned for a session that was already
+/// there. A caller that chose its buffer from an earlier snapshot of the state (e.g. it kept the old
+/// buffer because emb_sampler_is_active() said a worker might still write to it) can rely on that:
+/// OK means the old worker exited after the snapshot and a new one now writes to the buffer it passed.
+///
+/// The values are fixed: new codes are appended. 3 was EMB_SAMPLER_START_ERROR, which covered every
+/// failure that codes 6 to 10 now name; it is retired and never returned.
+typedef enum {
+    EMB_SAMPLER_START_OK                   = 0,  // This call won STOPPED -> STARTING and created a fresh worker.
+    EMB_SAMPLER_START_BUSY                 = 1,  // A previous session is still stopping/being reaped. Retry later.
+    EMB_SAMPLER_START_CONFIG_MISMATCH      = 2,  // Already running with a different config or buffer.
+    EMB_SAMPLER_START_ALREADY_RUNNING      = 4,  // Already RUNNING with the same config+buffer. Nothing was changed.
+    EMB_SAMPLER_START_IN_PROGRESS          = 5,  // Another start owns STARTING; its worker has not reached RUNNING
+                                                 // yet. Config and buffer are not compared (the owner may still be
+                                                 // writing them).
+    EMB_SAMPLER_START_INVALID_ARGS         = 6,  // NULL buffer, or emb_sampler_config_validate rejected the config.
+    EMB_SAMPLER_START_FAULTED              = 7,  // The sampler is FAULTED (permanent); see emb_sampler_get_fault_reason.
+    EMB_SAMPLER_START_NO_MAIN_THREAD       = 8,  // The main thread is not known yet: call start from the main thread
+                                                 // once (see emb_sampler_start).
+    EMB_SAMPLER_START_NO_MEMORY            = 9,  // The frame buffer could not be allocated.
+    EMB_SAMPLER_START_THREAD_CREATE_FAILED = 10, // The worker thread could not be created (err_out has the error
+                                                 // number), or was created but could not be resumed (err_out is 0
+                                                 // and the sampler is now FAULTED).
+} emb_sampler_start_result_t;
+
+/// Start sampling the main thread into the given ring buffer.
+///
+/// May be called from any thread. Main thread info is captured at load
+/// time via a constructor. If main thread is unavailable, returns NO_MAIN_THREAD.
+///
+/// If the library was loaded from a background thread (e.g. via dlopen) and
+/// ``start`` has never been called from the main thread, main thread info may be
+/// unavailable. In that case, call ``start`` at least once from the main thread
+/// to cache the main thread port; subsequent calls from any thread will succeed.
+///
+/// The buffer is NOT owned by the sampler. The caller must ensure it
+/// outlives the sampler (i.e. do not destroy the buffer while
+/// emb_sampler_is_active() returns true).
+///
+/// Idempotent for the same config+buffer: if the sampler is already
+/// running with identical arguments, returns ALREADY_RUNNING without changing
+/// anything. OK is returned only by the call that started a fresh session.
+///
+/// If another call is still starting a session (STARTING), returns IN_PROGRESS.
+///
+/// If a previous session is still shutting down or being reaped, returns
+/// BUSY without blocking. Callers should retry later.
+///
+/// If the sampler is already running with a different config or buffer,
+/// returns CONFIG_MISMATCH. Callers should stop the current session first.
+///
+/// A failure after this call won STOPPED -> STARTING reverts to STOPPED and returns its cause:
+/// INVALID_ARGS (null buffer, or a config emb_sampler_config_validate rejects after max_frames is
+/// clamped), NO_MAIN_THREAD, NO_MEMORY or THREAD_CREATE_FAILED. Returns FAULTED if the sampler is in
+/// its permanent faulted state.
+///
+/// @param err_out On THREAD_CREATE_FAILED, receives the error number pthread_create_suspended_np
+///                returned, or 0 if the thread was created but could not be resumed. 0 for every
+///                other result. May be NULL.
+emb_sampler_start_result_t emb_sampler_start(emb_ring_buffer_t *buffer, emb_sampler_config_t config, int *err_out);
+
+/// Request the sampler to stop.
+///
+/// This is non-blocking and fire-and-forget: it signals the worker thread
+/// to exit and returns immediately with no feedback. The worker thread
+/// will stop on its next iteration (within one sampling interval). Poll
+/// emb_sampler_is_active() to determine when the worker has actually exited.
+///
+/// Idempotent: safe to call when already stopped or already stopping.
+/// No-op if the sampler is not in RUNNING or STARTING state. A stop that races
+/// the worker's STARTING -> RUNNING step still lands (it retries the CAS).
+void emb_sampler_stop(void);
+
+/// Pause the sampler.
+///
+/// The worker thread continues to wake at the configured sampling cadence,
+/// but skips the suspend+walk+write block until ``emb_sampler_resume`` is
+/// called. No new samples are added to the ring buffer; existing samples
+/// remain readable.
+///
+/// Pause/resume bypass the engine gate and use only an atomic store on a
+/// dedicated bool (separate from the state machine). They are safe to call
+/// from any thread at high frequency.
+///
+/// Observation latency: up to one sampling interval. The worker observes the
+/// pause flag at the top of each loop iteration, so a pause request mid-sleep
+/// will not take effect until the current `mach_wait_until` deadline fires.
+/// The wake cadence does not depend on the flag, so pause/resume cycles cannot
+/// raise the sampling rate: the worker suspends the main thread at most once per
+/// wake-up, and wake-ups are at least min_sampling_interval_ms apart.
+///
+/// Returns true if the request was applied (sampler was in STARTING or RUNNING
+/// state, so a synchronous start-then-pause works). Returns false otherwise (no-op).
+bool emb_sampler_pause(void);
+
+/// Resume sampling after a pause.
+///
+/// Returns true if the request was applied (sampler was in STARTING or RUNNING
+/// state). Returns false otherwise (no-op).
+bool emb_sampler_resume(void);
+
+/// Returns true if the sampler is currently paused.
+///
+/// This reflects the pause flag, not a separate state. The sampler must be
+/// in RUNNING state for the flag to have any effect; querying this in any
+/// other state returns the last value of the flag (which is reset to the
+/// `start_paused` config value on each `emb_sampler_start`).
+bool emb_sampler_is_paused(void);
+
+/// Returns true if the sampler is active (STARTING, RUNNING, or STOPPING).
+///
+/// While active, the resources being used by the sampler MUST NOT be freed!
+///
+/// Returns false if the sampler was never started, has finished stopping,
+/// is in a faulted state, was never able to start, or is in ZOMBIE or REAPING.
+///
+/// If the worker has exited (ZOMBIE state), this function reaps it on the calling
+/// thread: it joins the worker and frees the frame buffer before returning false,
+/// so polling until false guarantees a fully clean state. A thread that finds
+/// REAPING (another thread is mid-reap) returns false without waiting for that
+/// reap to finish.
+bool emb_sampler_is_active(void);
+
+/// Get the current state of the sampler.
+///
+/// Note: EMB_SAMPLER_RUNNING means the worker is actively capturing stack
+/// traces. This is distinct from emb_sampler_is_active() which returns true
+/// only for STARTING, RUNNING and STOPPING (false in ZOMBIE, REAPING, STOPPED and
+/// FAULTED). Unlike emb_sampler_is_active(), this does not reap a ZOMBIE worker.
+emb_sampler_state_t emb_sampler_get_state(void);
+
+/// Get the fault reason string, or NULL if the sampler is not faulted.
+///
+/// The returned pointer is valid for the lifetime of the process (static storage).
+/// Do not free it. The text names the step that failed, not a guessed cause: for a failed
+/// thread_suspend or thread_resume, emb_sampler_get_fault_kern_return() has the Mach error.
+const char *emb_sampler_get_fault_reason(void);
+
+/// Get the kern_return_t of the failed thread_suspend or thread_resume that faulted the sampler
+/// (the main thread's, or the resume of a newly created worker).
+///
+/// Returns KERN_SUCCESS if the sampler is not faulted, or if the fault had another cause (a ring
+/// write failure, a state-machine violation).
+kern_return_t emb_sampler_get_fault_kern_return(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* !TARGET_OS_WATCH */
+
+#endif /* emb_sampler_h */
