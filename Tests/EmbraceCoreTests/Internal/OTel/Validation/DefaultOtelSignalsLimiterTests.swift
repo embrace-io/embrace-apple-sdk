@@ -191,7 +191,7 @@ class DefaultOtelSignalsLimiterTests: XCTestCase {
             17: 5
         ]
         let result1 = limiter.shouldCreateLog(type: .internal, severity: .info, source: .user)
-        let result2 = limiter.shouldCreateLog(type: .hang, severity: .warn, source: .user)
+        let result2 = limiter.shouldCreateLog(type: .metricKitHang, severity: .warn, source: .user)
         let result3 = limiter.shouldCreateLog(type: .crash, severity: .error, source: .user)
 
         // then the logs should be allowed to be created and the counters should not increase

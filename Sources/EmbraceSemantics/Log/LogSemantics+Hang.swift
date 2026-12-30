@@ -2,6 +2,11 @@
 //  Copyright © 2025 Embrace Mobile, Inc. All rights reserved.
 //
 
+extension EmbraceType {
+    /// Used for hang logs provided by MetricKit
+    public static let metricKitHang = EmbraceType(system: "ios.hang")
+}
+
 extension LogSemantics {
     /// Attribute keys and values for hang logs.
     public struct Hang {
