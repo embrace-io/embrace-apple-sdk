@@ -79,3 +79,51 @@ extension URLSessionTask {
         .contains(String(describing: type(of: self)))
     }
 }
+
+#if os(watchOS)
+    extension URLSessionTask {
+        private struct WatchOSAssociatedKeys {
+            static var embraceIgnored: UInt8 = 0
+        }
+
+        /// Whether the task was created by watchOS on behalf of another task, rather than by the app.
+        /// Ignored tasks are never captured, neither when they're created nor when they're resumed.
+        var embraceIgnored: Bool {
+            get {
+                if let value = objc_getAssociatedObject(self, &WatchOSAssociatedKeys.embraceIgnored) as? NSNumber {
+                    return value.boolValue
+                }
+
+                return false
+            }
+
+            set {
+                objc_setAssociatedObject(
+                    self,
+                    &WatchOSAssociatedKeys.embraceIgnored,
+                    NSNumber(booleanLiteral: newValue),
+                    .OBJC_ASSOCIATION_RETAIN)
+            }
+        }
+
+        /// Whether this is the task watchOS creates to carry out a request through its background networking
+        /// stack. watchOS creates one for every request the app sends.
+        ///
+        /// It's never created through a public `URLSession` method, so its session can't be checked and
+        /// it's recognized by its class name instead. If that name changes, these tasks are captured again,
+        /// but no request made by the app is ever skipped.
+        var isWatchOSInternalBackgroundTask: Bool {
+            String(describing: type(of: self)) == "__NSCFBackgroundDataTask"
+        }
+    }
+
+    extension URLSession {
+        /// Whether this is a session watchOS creates internally to perform the app's requests.
+        ///
+        /// The delegate of those sessions is always another `URLSession`. The delegate of an app's session is
+        /// the SDK's delegate proxy, the app's own delegate, or `nil`.
+        var isWatchOSInternalSession: Bool {
+            delegate is URLSession
+        }
+    }
+#endif
