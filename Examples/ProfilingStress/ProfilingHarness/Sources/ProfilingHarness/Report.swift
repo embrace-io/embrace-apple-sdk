@@ -293,6 +293,20 @@
         public var subWindowSeconds: Double
         /// From the retrieved samples' flags; empty when the runner did not retrieve the session's samples.
         public var externallySuspendedSubWindows: [SubWindowReport]
+        /// From the retrieved samples' timestamps: the longest time between two consecutive samples, which shows
+        /// whether sampling stopped for a while (the app suspended in the background, or the worker starved). Absent
+        /// when the runner retrieved fewer than two samples, and in reports from before the field.
+        public var largestSampleGap: SampleGapReport?
+    }
+
+    /// The longest time between two consecutive samples of the runner's session. A stop that never resumed has no
+    /// sample after it, so it shows in the sample count (``SampleCountExpectation``), not here.
+    public struct SampleGapReport: Codable, Equatable, Sendable {
+        public var nanoseconds: UInt64
+        /// Seconds from the session's start to the sample before the gap.
+        public var startSeconds: Double
+        /// Gaps of a second or more, the longest included.
+        public var gapsOverOneSecond: Int
     }
 
     /// The runner's incremental retrieves, once a second and once after the engine stops, timed: in a long run,
@@ -662,7 +676,8 @@
                     p50Nanoseconds: 16000, p99Nanoseconds: 32000, p999Nanoseconds: 40000, histogram: [0, 0, 0, 0, 100, 800, 99, 1, 0, 0, 0, 0, 0, 0, 0, 0]),
                 intervalOverruns: 0, samplesExternallySuspended: 0, asyncFramesWalked: 0, externallySuspendedShare: 0,
                 subWindowSeconds: 3,
-                externallySuspendedSubWindows: [SubWindowReport(index: 0, startSeconds: 0, samples: 300, externallySuspended: 0, share: 0)]),
+                externallySuspendedSubWindows: [SubWindowReport(index: 0, startSeconds: 0, samples: 300, externallySuspended: 0, share: 0)],
+                largestSampleGap: SampleGapReport(nanoseconds: 14_200_000, startSeconds: 4.31, gapsOverOneSecond: 0)),
             retrieval: RetrievalReport(
                 retrieves: 11, skipped: 0, samples: 1000, maxSamples: 101, engineTotalMs: 5.5, engineMaxMs: 0.9, harnessTotalMs: 12.1,
                 harnessMaxMs: 1.6),

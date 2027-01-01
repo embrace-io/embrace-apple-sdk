@@ -87,6 +87,9 @@
             let expected = try XCTUnwrap(report.invariants.expectedSampleCount, file: file, line: line)
             XCTAssertEqual(expected.actual, Int(statistics.samplesWritten), file: file, line: line)
             XCTAssertEqual(expected.minimum, Int((expected.nominal * 0.5).rounded(.down)), "the 50% floor", file: file, line: line)
+            let gap = try XCTUnwrap(statistics.largestSampleGap, file: file, line: line)
+            XCTAssertGreaterThan(gap.nanoseconds, 0, file: file, line: line)
+            XCTAssertLessThanOrEqual(gap.startSeconds, report.run.samplingDurationSeconds ?? 0, file: file, line: line)
 
             let thermal = try XCTUnwrap(report.thermal, file: file, line: line)
             XCTAssertEqual(thermal.changes.first, ThermalChangeReport(atSeconds: 0, state: report.device.thermalStateAtStart), file: file, line: line)

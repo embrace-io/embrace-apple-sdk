@@ -89,6 +89,19 @@
             XCTAssertEqual(checker.retrieves, 3)
         }
 
+        func test_incremental_largestGapSpansRetrieves() {
+            var checker = IncrementalRetrieveChecker(sessionStart: 1_000_000_000, maxFrames: 3)
+            var log = InvariantLog()
+            XCTAssertNil(checker.largestGap)
+            checker.ingest(samples([1_010_000_000]), isComplete: true, readAt: 1_020_000_000, into: &log)
+            XCTAssertNil(checker.largestGap, "one sample has no gap")
+            // 1.5 s between the last sample of one retrieve and the first of the next, then a 1.2 s gap inside one.
+            checker.ingest(samples([1_020_000_000, 1_030_000_000]), isComplete: true, readAt: 1_040_000_000, into: &log)
+            checker.ingest(samples([2_530_000_000, 2_540_000_000, 3_740_000_000]), isComplete: true, readAt: 3_750_000_000, into: &log)
+            XCTAssertEqual(log.count, 0, "\(log.violations)")
+            XCTAssertEqual(checker.largestGap, SampleGapReport(nanoseconds: 1_500_000_000, startSeconds: 0.03, gapsOverOneSecond: 2))
+        }
+
         func test_incremental_overlap() {
             var checker = IncrementalRetrieveChecker(sessionStart: 0, maxFrames: 3)
             var log = InvariantLog()
