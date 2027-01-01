@@ -87,14 +87,35 @@ final class HarnessModel: ObservableObject {
         done = DoneMarker(label: report.passed ? "passed" : "failed", value: Self.summary(report, file: outcome.fileURL))
     }
 
-    /// The report's key numbers, for A2UITests (the whole report is in the file and on the console).
+    /// The report's key numbers, for A2UITests (the whole report is in the file and on the console). A number the
+    /// report doesn't have is -1; `workerPolicy` is the report's `run.workerPolicy` as it stands, or null.
     static func summary(_ report: HarnessReport, file: URL?) -> String {
         let async = report.stackQuality.asyncFrames
+        let gap = report.statistics?.largestSampleGap
         let fields: [String: Any] = [
             "scenario": report.run.scenario,
             "passed": report.passed,
+            "outcome": report.outcome.rawValue,
             "failureReasons": report.failureReasons,
+            "startedAt": report.run.startedAt,
+            "durationSeconds": report.run.durationSeconds,
+            "samplingDurationSeconds": report.run.samplingDurationSeconds ?? -1,
+            "samplingIntervalMs": report.run.configuration.samplingIntervalMs,
             "samples": report.statistics?.samplesWritten ?? 0,
+            "expectedSamples": report.invariants.expectedSampleCount?.nominal ?? -1,
+            "suspensionMaxNs": report.statistics.map { Double($0.suspension.maxNanoseconds) } ?? -1,
+            "largestSampleGapNs": gap.map { Double($0.nanoseconds) } ?? -1,
+            "largestSampleGapStartSeconds": gap?.startSeconds ?? -1,
+            "sampleGapsOverOneSecond": gap?.gapsOverOneSecond ?? -1,
+            "workerPolicy": jsonObject(report.run.workerPolicy) ?? NSNull(),
+            // The runner's once-a-second retrieves and the watchdog's pings stop only when the whole process does, so
+            // against the run's duration they tell a suspended app from a starved worker.
+            "retrieves": report.retrieval?.retrieves ?? -1,
+            "retrievesSkipped": report.retrieval?.skipped ?? -1,
+            "pingsSent": Double(report.watchdog.pingsSent),
+            "pingsAnswered": Double(report.watchdog.pingsAnswered),
+            "pingIntervalMs": report.watchdog.pingIntervalMs,
+            "maxReplyLatencyMs": report.watchdog.maxReplyLatencyMs,
             "asyncFramesWalked": report.statistics?.asyncFramesWalked ?? 0,
             "asyncSampleShare": async?.asyncSampleShare ?? -1,
             "asyncReachesMainShare": async?.asyncReachesMainShare ?? -1,
@@ -107,5 +128,11 @@ final class HarnessModel: ObservableObject {
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]) else { return "{}" }
         return String(decoding: data, as: UTF8.self)
+    }
+
+    /// `value` as a JSON object for `summary`, through its Codable form; nil for nil.
+    private static func jsonObject<Value: Encodable>(_ value: Value?) -> Any? {
+        guard let value, let data = try? JSONEncoder().encode(value) else { return nil }
+        return try? JSONSerialization.jsonObject(with: data)
     }
 }

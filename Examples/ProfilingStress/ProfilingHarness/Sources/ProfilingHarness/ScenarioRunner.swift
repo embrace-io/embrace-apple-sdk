@@ -527,7 +527,7 @@
             let sampleTimes = self.sampleTimes
             analysisLock.unlock()
 
-            let statisticsReport = statistics.map { Self.report($0, subWindows: subWindows.report) }
+            let statisticsReport = statistics.map { Self.report($0, subWindows: subWindows.report, largestGap: incremental?.largestGap) }
             var stackQuality = quality.report(
                 resolver: symbolResolver, walkEndReasons: statisticsReport?.walkEndReasons ?? [:], markerSeconds: Double(markerNs) / 1e9,
                 samplingSeconds: samplingSeconds)
@@ -624,7 +624,9 @@
             return ReportOutput.publish(report, root: reportRoot)
         }
 
-        static func report(_ statistics: ProfilingEngine.Statistics, subWindows: [SubWindowReport]) -> EngineStatisticsReport {
+        static func report(
+            _ statistics: ProfilingEngine.Statistics, subWindows: [SubWindowReport], largestGap: SampleGapReport? = nil
+        ) -> EngineStatisticsReport {
             let suspension = statistics.suspension
             var reasons: [String: UInt64] = [:]
             for (reason, count) in statistics.walkEndReasons { reasons[String(describing: reason)] = count }
@@ -643,7 +645,8 @@
                 asyncFramesWalked: statistics.asyncFramesWalked,
                 externallySuspendedShare: statistics.samplesWritten > 0 ? Double(statistics.samplesExternallySuspended) / Double(statistics.samplesWritten) : nil,
                 subWindowSeconds: SubWindowAccumulator.defaultSeconds,
-                externallySuspendedSubWindows: subWindows)
+                externallySuspendedSubWindows: subWindows,
+                largestSampleGap: largestGap)
         }
     }
 

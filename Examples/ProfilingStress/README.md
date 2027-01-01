@@ -192,7 +192,8 @@ swift run --package-path Examples/ProfilingStress/ProfilingHarness profharness-s
 
 It holds the app, device (model, chip, OS, low-power and thermal state at start and end), the run's
 scenario and configuration, the engine's statistics with the externally-suspended share per 3 s
-sub-window, how long the runner's once-a-second retrieves took, the watchdog's pings and stall or deadlock events, invariant violations, stack quality
+sub-window and the largest gap between consecutive samples (`largestSampleGap`: how long, when, and how many gaps of a
+second or more), how long the runner's once-a-second retrieves took, the watchdog's pings and stall or deadlock events, invariant violations, stack quality
 (marker hit rate and duty cycle, the share of walks reaching `main`, the terminal image of the walks that
 don't, walk end reasons, and for a scenario that collects its stacks the async-frame split below), footprint, scenario
 checks, and a pass/fail for each README criterion.
@@ -295,7 +296,7 @@ their time is attributed to the right function, and how much main-thread time a 
 | --- | --- |
 | `A2Scenarios/` | A Swift package (tools 6.0): the scenarios, their views and checks (library `A2Scenarios`), and `A2ScenariosTests`, which runs every scenario through the harness in the test runner's main thread on a simulator, without the app. |
 | `Project.swift`, `A2/` | The Tuist app: the menu, the launch contract and the `profharness.done` marker (below the menu's list, so it never scrolls out of the accessibility tree). Links `ProfilingHarness` and `A2Scenarios` (which bring in `_EmbraceProfilingInternal`), nothing else. |
-| `A2UITests/` | The driver: launches the app per scenario, waits for `profharness.done`, reads the result from it; viewGraph and realistic get real swipes (by coordinate) and taps while their own views are up. |
+| `A2UITests/` | The driver: launches the app per scenario, waits for `profharness.done`, reads the result from it; viewGraph and realistic get real swipes (by coordinate) and taps while their own views are up. The background trips (below) send an idle run to the Home Screen and back. |
 
 | Scenario | The main thread does | Checks beyond the README's |
 | --- | --- | --- |
@@ -361,6 +362,84 @@ Examples/ProfilingStress/run.sh A2 all --sim <udid> --duration 30 --interval-ms 
 xcodebuild test -workspace Examples/ProfilingStress/A2-SwiftUIConcurrency/A2.xcworkspace -scheme A2 \
   -destination 'platform=iOS Simulator,OS=latest,name=iPhone 17' -derivedDataPath DerivedData
 ```
+
+### Background trips
+
+Whether the kernel demotes the engine's realtime worker while the app is in the background, and whether iOS suspends
+the app at all, needs a trip to the Home Screen in the middle of a run. A2UITests takes it with nobody at the phone:
+`test_backgroundTrip_short_realtime` and `test_backgroundTrip_long_realtime` run the built-in `idle` scenario at 10 ms
+with `-ProfWorkerPolicy realtime`, and press Home 30 s into the run (`XCUIDevice.shared.press(.home)`). After 5 s or
+60 s they bring the app back with `activate()`, and the run goes on for another 30 s.
+`test_backgroundTrip_short_interactive` and `test_backgroundTrip_long_interactive` do the same with `interactive`. The
+5 s trip is meant as the sample of an app in the background and still running, the 60 s trip as the one iOS has
+suspended; `stateBeforeActivate` (below) says which each actually was.
+
+The device must be cabled, unlocked, and set to Auto-Lock Never (Settings, Display & Brightness), so it doesn't lock
+during a run; a lock in the middle of one is a trip of its own. Run one:
+
+```bash
+(cd Examples/ProfilingStress/A2-SwiftUIConcurrency && tuist install && tuist generate --no-open)
+xcodebuild test -workspace Examples/ProfilingStress/A2-SwiftUIConcurrency/A2.xcworkspace -scheme A2 \
+  -destination 'platform=iOS,id=<udid>' -derivedDataPath DerivedData \
+  -only-testing:A2UITests/A2UITests/test_backgroundTrip_long_realtime \
+  CODE_SIGN_STYLE=Automatic DEVELOPMENT_TEAM=<team> -allowProvisioningUpdates PROF_ENGINE_COMMIT=$(git rev-parse --short HEAD)
+```
+
+Repeat `-only-testing:` for more than one; the long trips take about 2.5 minutes each with the launch. Demotion or a gap
+in the samples fails nothing, since they are the measurement. A trip fails only when the run didn't complete around
+it, and `completion` says how: `endedBeforeTrip`, `appGone` (the app wasn't running when the trip was over, so the test
+didn't bring it back), `relaunched` (the report's run started after the Home press), `unknownStart` (the report's
+`startedAt` is missing or unreadable, so a relaunch can't be ruled out; `startedAtParsed` is false), or
+`noDoneElement`. The run's own verdict is not the result either: `doneLabel` and `summary.passed` can read `failed`
+after a trip, since a suspended run falls below the sample-count floor and its watchdog logs a stall as long as the
+suspension.
+
+Each test prints an `A2UITEST_BACKGROUND_TRIP {json}` line in the xcodebuild log and attaches the same JSON to the
+result bundle: first a partial one just before `activate()` (`"partial": true`, attachment `backgroundTrip <seconds> s
+<policy> before activate`), so what the trip saw survives a failure after it, then the full one (`... result`). Read,
+in order:
+
+- `stateBeforeActivate`: the app's `XCUIApplication.state` just before `activate()`. `runningBackgroundSuspended`
+  means iOS suspended the app, `runningBackground` that it kept running. This answers the open question: whether an
+  app XCUITest launched gets suspended at all, or the test's connection keeps it running, as devicectl's `--console`
+  does. `suspendedAfterSeconds` is how long after the Home press the app was first seen suspended (absent when it
+  wasn't within the trip).
+- `missingPingSeconds` and `missingRetrieveSeconds`: the watchdog's pings (`pingsSent` against `expectedPings`, one
+  per 10 ms of the run) and the runner's once-a-second retrieves (`retrieves` against `expectedRetrieves`, one per
+  second of sampling), as seconds lost. Both stop only when the whole process does, so a suspended app loses about
+  the trip in both, and a worker that was merely starved loses neither. Each is good to a second or so.
+- `largestSampleGapSeconds` and `largestSampleGapStartSeconds`: the longest time between two consecutive samples, and
+  when it began, in seconds from the session's start. Compare it with `tripStartFromRunStartSeconds` and
+  `tripEndFromRunStartSeconds`, the Home press and the return from the report's `startedAt` (the test runner runs on
+  the device, so both are the device's clock; the session starts shortly after the run). A gap about as
+  long as the trip, starting at it, means sampling stopped while the app was away. `samples` against
+  `expectedSamples` (`samplingDuration / interval`) and `missingSamplingSeconds` say the same from the count.
+- `applied`, `realtimeKernReturn`, `realtimeAtExit` and `realtimeDemotedSamples`, from the report's `run.workerPolicy`:
+  under realtime, whether the worker got it, whether it still had it when it exited, and how many samples it took while
+  the kernel had it demoted to timeshare (0: at none). Neither places a demotion in time: `realtimeDemotedSamples` is a
+  count over the whole run, and `realtimeAtExit` is read once, about 30 s after the return, so a demotion the kernel
+  lifted when the app came back shows only in the count.
+- `suspensionMaxMs`, the longest main-thread suspension for a sample, and `summary`, the whole of the done marker's
+  value, which has the report's file on the device.
+
+The full report stays on the device, under the app's `Documents/profiling-reports/` (`summary.reportFile` has its
+path). Copy it off with `devicectl device copy from`. The copy holds every report the app has written since it was
+installed, named `<timestamp>-<scenario>.json`, so the newest idle report is the last trip's:
+
+```bash
+xcrun devicectl device copy from --device <udid> --domain-type appDataContainer --domain-identifier io.embrace.profiling.A2 \
+  --source Documents/profiling-reports --destination Examples/ProfilingStress/out/background-trips
+jq '{workerPolicy: .run.workerPolicy, gap: .statistics.largestSampleGap, subWindows: .statistics.externallySuspendedSubWindows}' \
+  "$(find Examples/ProfilingStress/out/background-trips -name '*-idle.json' | sort | tail -1)"
+```
+
+`externallySuspendedSubWindows` lists every 3 s sub-window with its sample count, so the trip shows as sub-windows
+with few samples or none.
+
+Whether the app is suspended decides what the trip measures. Suspended, every thread stops, the worker with it, so the
+gap is the trip and the realtime question is only whether the worker comes back realtime (`realtimeAtExit`). Kept
+running, the worker goes on sampling in the background, and `realtimeDemotedSamples` says whether the kernel demoted it
+there. run.sh's `--detach` is the other way to take the trip, by hand.
 
 ## A3: a 120 Hz game loop
 

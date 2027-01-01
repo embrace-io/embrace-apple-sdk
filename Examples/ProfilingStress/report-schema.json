@@ -714,6 +714,26 @@
         "intervalOverruns" : {
           "type" : "integer"
         },
+        "largestSampleGap" : {
+          "additionalProperties" : false,
+          "properties" : {
+            "gapsOverOneSecond" : {
+              "type" : "integer"
+            },
+            "nanoseconds" : {
+              "type" : "integer"
+            },
+            "startSeconds" : {
+              "type" : "number"
+            }
+          },
+          "required" : [
+            "gapsOverOneSecond",
+            "nanoseconds",
+            "startSeconds"
+          ],
+          "type" : "object"
+        },
         "samplesAttempted" : {
           "type" : "integer"
         },

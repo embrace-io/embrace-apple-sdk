@@ -216,6 +216,10 @@
         public private(set) var lastTimestamp: UInt64?
         public private(set) var totalSamples = 0
         public private(set) var retrieves = 0
+        /// The longest time between consecutive samples, across retrieves, and the sample before it.
+        public private(set) var largestGapNs: UInt64 = 0
+        public private(set) var largestGapStart: UInt64?
+        public private(set) var gapsOverOneSecond = 0
 
         public init(sessionStart: UInt64, maxFrames: Int) {
             self.sessionStart = sessionStart
@@ -236,7 +240,27 @@
                 log.record(.incrementalOverlap, source: source, "first sample at \(first.timestamp) ns, previous retrieve ended at \(lastTimestamp) ns")
             }
             totalSamples += samples.count
+            var previous = lastTimestamp
+            for sample in samples {
+                if let previous, sample.timestamp > previous {
+                    let gap = sample.timestamp - previous
+                    if gap >= 1_000_000_000 { gapsOverOneSecond += 1 }
+                    if gap > largestGapNs {
+                        largestGapNs = gap
+                        largestGapStart = previous
+                    }
+                }
+                previous = max(previous ?? 0, sample.timestamp)
+            }
             if let last = samples.last { lastTimestamp = max(lastTimestamp ?? 0, last.timestamp) }
+        }
+
+        /// The longest gap between consecutive samples so far; nil before two samples.
+        public var largestGap: SampleGapReport? {
+            guard let largestGapStart else { return nil }
+            return SampleGapReport(
+                nanoseconds: largestGapNs, startSeconds: Double(largestGapStart &- min(largestGapStart, sessionStart)) / 1e9,
+                gapsOverOneSecond: gapsOverOneSecond)
         }
 
         /// Checks the whole session once the engine is inactive: no samples skipped, and the count within the
