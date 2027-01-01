@@ -9,7 +9,7 @@
 #   run.sh <app> <scenario|all> [--sim <udid> | --device <udid>] [--repeat n] [--duration s] [--interval-ms n]
 #          [--storage memory|file] [--config <json>] [--crash-kind sigkill|abort] [--seed n]
 #          [--worker-policy realtime|interactive] [--engine on|off] [--scenario-options <json>]
-#          [--load <percent>] [--rate <hz>] [--timeout s] [--out <dir>]
+#          [--load <percent>] [--rate <hz>] [--timeout s] [--detach] [--out <dir>]
 #   run.sh A3 matrix [--device <udid>] [--rates 120,60] [--loads 30,60,85] [--intervals 100,10] [--reps n]
 #          [--duration s] [--warmup s] [--cooldown s] [--out <dir>] [--dry-run]
 #   run.sh build-xcframework [--out <dir>] [--platforms ios,ios-simulator,tvos,tvos-simulator,macos]
@@ -103,6 +103,10 @@ Run options:
                         so pass them with one of A3's scenarios rather than `all`)
   --timeout <s>         stop a run after this many seconds (default: the duration plus 120, for the launch and the
                         teardown, which don't grow with the duration)
+  --detach              with --device only: launch without devicectl's --console and poll every 5 s until the app
+                        exits, so nothing stays attached and iOS can suspend the app when you send it to the
+                        background (for run.workerPolicy.realtimeDemotedSamples and realtimeAtExit); the run has no
+                        console output, so its verdict comes from the report and .deadlock marker alone
   --out <dir>           where runs go (default: Examples/ProfilingStress/out/<UTC time>); one directory per run
 
 A3 matrix options:
@@ -131,6 +135,9 @@ Examples:
   run.sh SampleApp idle --device <udid> --duration 1000 --interval-ms 10
                         a long run: about 100,000 samples, for the suspension tail (the report's p99.9); stopped
                         if still going after 1,121 s
+  run.sh SampleApp idle --device <udid> --duration 180 --interval-ms 10 --detach --timeout 420
+                        detached: send the app to the Home Screen by hand during the run to see whether the
+                        kernel demotes the realtime worker
   run.sh A3 matrix --device <udid> --dry-run
   run.sh A3 matrix --device <udid> --rates 120,60 --out Examples/ProfilingStress/out/a3-matrix-iphone
   run.sh summarize Examples/ProfilingStress/out/<run>
@@ -647,15 +654,185 @@ run_on_device() { # timeout reused_root
         separator=","
     done
     environment+="}"
-    run_logged "$seconds" "$RUN_DIR/console.log" \
-        xcrun devicectl device process launch --device "$DEVICE_UDID" --console --terminate-existing \
-        --environment-variables "$environment" "$BUNDLE_ID"
+    if ((OPT_DETACH)); then
+        run_detached_on_device "$seconds" "$environment"
+    else
+        run_logged "$seconds" "$RUN_DIR/console.log" \
+            xcrun devicectl device process launch --device "$DEVICE_UDID" --console --terminate-existing \
+            --environment-variables "$environment" "$BUNDLE_ID"
+    fi
     if copy_from_device "$source" "$scratch/after" "$log"; then
         copy_new_files "$before" "$(copied_dir "$scratch/after" profiling-reports)" "$RUN_DIR/reports"
     else
         note "could not copy $source from the device (see $log)"
     fi
     rm -rf "$scratch"
+}
+
+# MARK: Detached launch
+
+# Seconds between the liveness polls of a detached run (PROFHARNESS_DETACH_POLL, for the driver's tests), and the
+# failed polls in a row after which run.sh stops polling (and the tries at finding the app's pid by its executable).
+DETACH_POLL=${PROFHARNESS_DETACH_POLL:-5}
+DETACH_MAX_POLL_FAILURES=3
+
+# What a detached run that ends with no report and no deadlock marker is, when its launch or its polling went wrong
+# (classify uses them), so a run run.sh lost track of isn't taken for a crash.
+DETACH_NO_REPORT_RESULT=""
+DETACH_NO_REPORT_DETAIL=""
+
+# The pid devicectl's launch reported, and `fallback` when it came from a processIdentifier other than
+# result.process.processIdentifier's.
+detached_pid() { # output
+    local pid
+    pid=$(jq -r '.result.process.processIdentifier // empty' "$1" 2>/dev/null || true)
+    if is_uint "$pid"; then echo "$pid"; return 0; fi
+    pid=$(jq -r 'first(.. | objects | .processIdentifier? // empty) // empty' "$1" 2>/dev/null || true)
+    if is_uint "$pid"; then echo "$pid fallback"; fi
+}
+
+# Writes devicectl's running processes to $1. False when the call fails or its output has no non-empty
+# result.runningProcesses (the running list always holds the app's own process, so an empty one is a bad answer,
+# not a device with nothing running); both are logged to $2.
+detached_poll() { # output log
+    rm -f "$1"
+    if ! xcrun devicectl device info processes --device "$DEVICE_UDID" --json-output "$1" >>"$2" 2>&1 </dev/null; then
+        echo "run.sh: $(utc_now) the info processes poll failed" >>"$2"
+        return 1
+    fi
+    if ! jq -e '(.result.runningProcesses | type) == "array" and (.result.runningProcesses | length) > 0' "$1" >/dev/null 2>>"$2"; then
+        echo "run.sh: $(utc_now) the info processes output has no running processes (result.runningProcesses)" >>"$2"
+        return 1
+    fi
+}
+
+# 0 when the pid is among the running processes, 1 when it isn't, 2 when the poll failed.
+detached_alive() { # pid output log
+    detached_poll "$2" "$3" || return 2
+    if jq -e --argjson pid "$1" 'any(.result.runningProcesses[]; .processIdentifier == $pid)' "$2" >/dev/null 2>>"$3"; then return 0; fi
+    return 1
+}
+
+# The pid of the running process whose executable is the app's (a URL or path ending in /<App>.app/<executable>),
+# from a poll's output; empty when none is.
+detached_pid_by_executable() { # output
+    jq -r --arg suffix "/$(basename "$APP_PATH")/$EXECUTABLE" \
+        'first(.result.runningProcesses[] | select((.executable // "") | endswith($suffix)) | .processIdentifier) // empty' "$1" 2>/dev/null || true
+}
+
+# The executable of a pid in a poll's output, or empty.
+detached_executable() { # pid output
+    jq -r --argjson pid "$1" 'first(.result.runningProcesses[] | select(.processIdentifier == $pid) | .executable // empty) // empty' "$2" 2>/dev/null || true
+}
+
+# Finds the app's pid by its executable, polling up to DETACH_MAX_POLL_FAILURES times; empty when it isn't found.
+detached_find_pid() { # output log
+    local try pid=""
+    for ((try = 1; try <= DETACH_MAX_POLL_FAILURES; try++)); do
+        if ((try > 1)); then sleep "$DETACH_POLL"; fi
+        if detached_poll "$1" "$2"; then pid=$(detached_pid_by_executable "$1"); fi
+        if is_uint "$pid"; then echo "$pid"; return 0; fi
+    done
+}
+
+# Sleeps until $2 seconds have passed since $1 (a SECONDS value).
+detached_wait_out() { # start seconds
+    local remaining=$(($2 - (SECONDS - $1)))
+    if ((remaining > 0)); then sleep "$remaining"; fi
+}
+
+# --detach: launches the app without --console, so nothing stays attached to it and iOS can suspend it when it goes
+# to the background, then polls until it exits or the timeout passes (then terminates it, and kills it if it is
+# still there KILL_GRACE seconds later). Sets RUN_STATUS (the launch's exit status; the verdict doesn't use it),
+# RUN_TIMED_OUT and DETACH_NO_REPORT_*, and writes a console.log saying there is no console output. devicectl's JSON
+# goes to *.devicectl.txt files, which summarize doesn't take for reports.
+run_detached_on_device() { # timeout environment
+    local seconds=$1 environment=$2 log="$RUN_DIR/devicectl-detached.log" launch_output="$RUN_DIR/launch.devicectl.txt"
+    local processes_output="$RUN_DIR/processes.devicectl.txt" pid="" source="" executable start failures=0 alive why="" expected
+    RUN_TIMED_OUT=0
+    RUN_STATUS=0
+    DETACH_NO_REPORT_RESULT=""
+    DETACH_NO_REPORT_DETAIL=""
+    expected="/$(basename "$APP_PATH")/$EXECUTABLE"
+    {
+        echo "run.sh: this run was launched detached (--detach: devicectl without --console), so none of the app's console"
+        echo "output was captured, and no report, deadlock or error line from it either. The verdict comes from the report and"
+        echo "any .deadlock marker copied from the device; devicectl's output is in $(basename "$log")."
+    } >"$RUN_DIR/console.log"
+    start=$SECONDS
+    xcrun devicectl device process launch --device "$DEVICE_UDID" --terminate-existing \
+        --environment-variables "$environment" --json-output "$launch_output" "$BUNDLE_ID" >>"$log" 2>&1 </dev/null || RUN_STATUS=$?
+    if ((RUN_STATUS != 0)); then
+        DETACH_NO_REPORT_RESULT=noReport
+        DETACH_NO_REPORT_DETAIL="the launch failed (devicectl status $RUN_STATUS); see $(basename "$log")"
+        echo "run.sh: $DETACH_NO_REPORT_DETAIL" >>"$RUN_DIR/console.log"
+        note "the detached launch failed with devicectl status $RUN_STATUS (see $log)"
+        return 0
+    fi
+    read -r pid source <<<"$(detached_pid "$launch_output")"
+    # A pid from the fallback key is checked against the app's executable; one that isn't the app's, or no pid at all,
+    # is looked up by the executable.
+    if [[ -n $pid && $source == fallback ]]; then
+        if detached_poll "$processes_output" "$log"; then
+            executable=$(detached_executable "$pid" "$processes_output")
+            if [[ $executable != *"$expected" ]]; then
+                echo "run.sh: pid $pid from the launch output runs '${executable:-nothing}', not $expected; looking the app up by its executable" >>"$RUN_DIR/console.log"
+                pid=""
+            fi
+        fi
+    fi
+    if [[ -z $pid ]]; then
+        pid=$(detached_find_pid "$processes_output" "$log")
+        if [[ -n $pid ]]; then echo "run.sh: found the app as pid $pid by its executable" >>"$RUN_DIR/console.log"; fi
+    fi
+    if [[ -z $pid ]]; then
+        # Nothing to poll or stop: wait out the timeout, by which the app has long exited on its own. With no report by
+        # then, the run timed out as far as run.sh can tell.
+        why="found no pid for the app (not in $(basename "$launch_output"), and no running $expected); waited the ${seconds}s timeout instead of polling"
+        note "$why"
+        echo "run.sh: $why" >>"$RUN_DIR/console.log"
+        DETACH_NO_REPORT_RESULT=timeout
+        DETACH_NO_REPORT_DETAIL="no report within ${seconds}s, and run.sh $why"
+        detached_wait_out "$start" "$seconds"
+        return 0
+    fi
+    echo "run.sh: following pid $pid" >>"$RUN_DIR/console.log"
+    # Elapsed time is SECONDS, not a count of polls: each poll takes a second or more of device time.
+    while ((SECONDS - start < seconds)); do
+        sleep "$DETACH_POLL"
+        alive=0
+        detached_alive "$pid" "$processes_output" "$log" || alive=$?
+        case $alive in
+            0) failures=0 ;;
+            1) why="exited"; break ;;
+            *)
+                failures=$((failures + 1))
+                if ((failures >= DETACH_MAX_POLL_FAILURES)); then
+                    # The app may still be writing its report: wait out the timeout before collecting it.
+                    why="stopped polling after $failures failed polls in a row (is the device still connected?), then waited out the ${seconds}s timeout"
+                    note "$why (see $log)"
+                    DETACH_NO_REPORT_RESULT=noReport
+                    DETACH_NO_REPORT_DETAIL="no report; run.sh $why; see $(basename "$log")"
+                    detached_wait_out "$start" "$seconds"
+                    break
+                fi
+                ;;
+        esac
+    done
+    if [[ -z $why ]]; then
+        RUN_TIMED_OUT=1
+        why="still running ${seconds}s after the launch; terminated"
+        xcrun devicectl device process terminate --device "$DEVICE_UDID" --pid "$pid" >>"$log" 2>&1 </dev/null || true
+        sleep "$KILL_GRACE"
+        alive=0
+        detached_alive "$pid" "$processes_output" "$log" || alive=$?
+        if ((alive != 1)); then
+            note "pid $pid still there ${KILL_GRACE}s after terminate; killing it"
+            xcrun devicectl device process terminate --device "$DEVICE_UDID" --pid "$pid" --kill >>"$log" 2>&1 </dev/null || true
+            why+=", then killed"
+        fi
+    fi
+    echo "run.sh: pid $pid $why after $((SECONDS - start))s" >>"$RUN_DIR/console.log"
 }
 
 # A sandboxed macOS app gets a relative root, which is in its container; any other gets one in the temporary
@@ -750,6 +927,9 @@ classify() { # status_known
     elif [[ -n $harness_error ]]; then
         RESULT=noReport
         DETAIL=$harness_error
+    elif [[ -n $DETACH_NO_REPORT_RESULT ]]; then
+        RESULT=$DETACH_NO_REPORT_RESULT
+        DETAIL=$DETACH_NO_REPORT_DETAIL
     elif ((RUN_TIMED_OUT)); then
         RESULT=timeout
         DETAIL="no report within ${OPT_TIMEOUT_USED}s"
@@ -759,6 +939,9 @@ classify() { # status_known
     elif [[ $status_known == 1 ]]; then
         RESULT=noReport
         DETAIL="exited with status $RUN_STATUS without a report"
+    elif ((OPT_DETACH)); then
+        RESULT=crash
+        DETAIL="ended without a report (launched detached: no console output; see console.log and devicectl-detached.log)"
     else
         RESULT=crash
         DETAIL="ended without a report (launcher exit status $RUN_STATUS); see console.log and crash/"
@@ -785,6 +968,7 @@ write_record() {
         printf '  "exitStatus": %s,\n' "$exit_json"
         printf '  "result": %s,\n' "$(json_string "$RESULT")"
         printf '  "report": %s,\n' "$(json_string_or_null "$REPORT_REL")"
+        if ((OPT_DETACH)); then printf '  "launch": "detached",\n'; fi
         printf '  "detail": %s\n' "$(json_string_or_null "$DETAIL")"
         printf '}\n'
     } >"$RUN_DIR/run.json"
@@ -804,6 +988,7 @@ OPT_ENGINE=""
 OPT_SCENARIO_OPTIONS=""
 OPT_TIMEOUT=""
 OPT_TIMEOUT_USED=""
+OPT_DETACH=0
 
 # Makes a run directory that didn't exist, numbered from $3 on; sets RUN_DIR and NEXT_RUN_NUMBER. A directory
 # that is already there (an earlier invocation's, or a concurrent one's) is never reused.
@@ -853,10 +1038,16 @@ run_app() {
             --warmup) check_value "$1" $# "${2:-}" number; warmup=$2; shift 2 ;;
             --timeout) check_value "$1" $# "${2:-}" positive; OPT_TIMEOUT=$(decimal "$2"); shift 2 ;;
             --out) check_value "$1" $# "${2:-}" any; out=$2; shift 2 ;;
+            --detach) OPT_DETACH=1; shift ;;
             -h | --help) usage; exit 0 ;;
             *) die "unknown option $1" ;;
         esac
     done
+    if ((OPT_DETACH)); then
+        [[ $target == device ]] || die "--detach needs --device: it launches through devicectl without --console, so a device can suspend the app"
+        command -v jq >/dev/null 2>&1 || die "--detach needs jq, to read devicectl's JSON (macOS 15 and later have /usr/bin/jq)"
+        is_number "$DETACH_POLL" || die "PROFHARNESS_DETACH_POLL needs a number of seconds, not '$DETACH_POLL'"
+    fi
 
     # --load, --rate and --warmup are shorthands for -ProfScenarioOptions keys; the JSON itself carries any others. Load
     # and warm-up go as JSON strings, which the harness keeps as text: a value like 085 is no JSON number.
@@ -922,7 +1113,8 @@ run_app() {
     esac
 
     local index=0 failures=0 marker before total=${#scenarios[@]} reused previous="" kept_rel="" kept_host="" start_epoch slack=0 waited
-    local invocation
+    local invocation launch_note=""
+    if ((OPT_DETACH)); then launch_note=" (detached)"; fi
     invocation="$(date -u +%Y%m%d-%H%M%S)-$$"
     if [[ $target == device ]]; then slack=$DEVICE_CLOCK_SLACK; fi
     NEXT_RUN_NUMBER=$(($(find "$out" -mindepth 1 -maxdepth 1 -type d | wc -l) + 1))
@@ -959,7 +1151,7 @@ run_app() {
         build_contract "$name"
         marker="$RUN_DIR/.started"
         : >"$marker"
-        note "[$index/$total] $name on ${DEVICE_LABEL:-$target}"
+        note "[$index/$total] $name on ${DEVICE_LABEL:-$target}$launch_note"
         case $target in
             simulator) run_on_simulator "$OPT_TIMEOUT_USED" ;;
             device) run_on_device "$OPT_TIMEOUT_USED" "$reused" ;;

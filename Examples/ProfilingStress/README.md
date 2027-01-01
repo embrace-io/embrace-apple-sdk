@@ -571,7 +571,8 @@ Examples/ProfilingStress/run.sh summarize Examples/ProfilingStress/out/a3-matrix
   runs in a row it stops, since the phone is likely gone, and a rerun tries the failed ones again. Every try gets a new
   attempt directory, and only the report `matrix.json` names counts, so an interrupted try never counts twice.
 - **Testing the driver.** `tests/matrix-driver-test.sh` checks the plan, the retry, resuming and the rest through
-  fake runs, with no device or Xcode; it runs in any bash shell, on Linux or a Mac.
+  fake runs, with no device or Xcode, and `tests/detach-test.sh` checks `--detach` against a fake `xcrun`; both run
+  in any bash shell, on Linux or a Mac.
 - **Exclusions.** A run is kept on disk but left out of the analysis, with its reason in `matrix.json` and in the
   summary, when its thermal state changed (`thermal.changes` lists more than the start), a frame interval over 250 ms
   was left out of its timing (`excludedLongIntervals` > 0), Low Power Mode was on or changed, or its achieved load
@@ -625,6 +626,7 @@ Examples/ProfilingStress/run.sh path/to/Other.app lockStorm --device <udid>
 Examples/ProfilingStress/run.sh path/to/MacApp.app idle          # macOS: runs the executable
 Examples/ProfilingStress/run.sh SampleApp idle --device <udid> --duration 1000 --interval-ms 10   # a long run
 Examples/ProfilingStress/run.sh SampleApp cpuContention --repeat 3 --worker-policy interactive    # another worker policy
+Examples/ProfilingStress/run.sh SampleApp idle --device <udid> --duration 180 --interval-ms 10 --detach --timeout 420
 ```
 
 A **long run** (`--duration 1000 --interval-ms 10`, about 100,000 samples) is for the suspension tail: the report's
@@ -641,6 +643,15 @@ baseline. run.sh refuses it for crashMidSession, recoverCheck and lifecycle, whi
 leaves them out of `all`. **`--scenario-options <json>`** passes `-ProfScenarioOptions`; for A3, `--load <percent>`, `--rate <hz>` and
 `--warmup <s>` build it (`{"loadPercent": "85", "rateHz": 60, "warmupSeconds": "10"}`; `--load` takes a percentage above 0),
 and can't be combined with `--scenario-options`.
+
+**`--detach`** (with `--device` only) launches the app without devicectl's `--console`. An attached console keeps iOS
+from suspending the app, so with it a run sent to the Home Screen keeps sampling and the realtime worker is never
+demoted. Detached, you can background the app by hand during the run (a long `--duration`, and a `--timeout` that
+leaves room) and see whether the kernel demotes the realtime worker: the report's `run.workerPolicy.realtimeDemotedSamples`
+and `realtimeAtExit`. What it loses is the console: `console.log` only says the run was detached, so there is no
+`PROFHARNESS_REPORT` line to fall back on and no `PROFHARNESS_DEADLOCK` or `PROFHARNESS_ERROR` line; the verdict comes
+from the report and the `.deadlock` marker copied from the device, and a run that writes neither is a crash. It needs
+`jq` (macOS 15 and later have it). crashMidSession and recoverCheck work as usual. The A3 matrix doesn't take it.
 
 - **The app** is `SampleApp`, `A2` or `A3`, which run.sh finds in `DerivedData/Build/Products` at the repository root (or in
   `$PROFHARNESS_DERIVED_DATA`), or a path: an iOS or tvOS `.app` for `--sim` and `--device`, a macOS `.app`,
@@ -663,7 +674,16 @@ and can't be combined with `--scenario-options`.
 - **Device**: run.sh installs and launches with `xcrun devicectl`, passing the contract only as
   `--environment-variables` (devicectl would read app arguments as its own options), and copies the run's
   report root from the app's data container with `devicectl device copy from`, logging to
-  `devicectl-copy.log`. The app must be signed for the device.
+  `devicectl-copy.log`. The app must be signed for the device. With `--detach` the launch returns at once: run.sh
+  reads the app's pid from `devicectl device process launch --json-output` (`result.process.processIdentifier`;
+  one found under another key is checked against the app's executable), or failing that finds it in
+  `devicectl device info processes` by its executable (`.../<App>.app/<executable>`). It then checks every 5 s whether
+  the pid is still among the running processes (time measured on the clock, so slow polls stretch the timeout by
+  at most one poll), and on the timeout runs `devicectl device process terminate`, then `--kill` 5 s later if the
+  app is still there. A poll that fails or has no running processes is a failed poll; after 3 in a row run.sh stops
+  polling, waits out the timeout and then collects the report, and a run that leaves none is `noReport` with the
+  reason. So is a failed launch. With no pid found at all, run.sh waits out the timeout, and a run that leaves no
+  report timed out. devicectl's output goes to `devicectl-detached.log`, and `run.json` carries `"launch": "detached"`.
 - **macOS**: run.sh runs the executable with the arguments and the `PROF_*` variables.
 
 Each run gets a new directory under `--out` (default `Examples/ProfilingStress/out/<UTC time>/`, ignored by
@@ -671,10 +691,11 @@ git); run.sh never reuses one that exists, so an earlier run's files can't stand
 
 | File | What it is |
 | --- | --- |
-| `console.log` | The app's standard output and error. |
+| `console.log` | The app's standard output and error; with `--detach`, only a note that the run was detached, its pid and how it ended. |
 | `reports/` | The report files and `.deadlock` markers the run wrote in its report root. A file that isn't this run's report (another scenario, a start before the run's, or cut short) is renamed `*.rejected`. |
 | `report.json` | Only when `reports/` has no report of the run: the console's `PROFHARNESS_REPORT` line, if it is a complete report of the run. A line cut short goes to `report.json.partial` instead. |
 | `crash/` | Crash reports for the app written during the run (simulator and macOS). After a crash or a deadlock run.sh waits up to 10 s for one. |
+| `devicectl-detached.log`, `launch.devicectl.txt`, `processes.devicectl.txt` | With `--detach`: devicectl's output and run.sh's notes on each poll, devicectl's launch JSON (the pid), and its last `info processes` JSON. Named `.txt` so `summarize` doesn't read them as reports. |
 | `run.json` | run.sh's record: app, scenario, device, exit status where known, result, the report it judged by, and why. |
 
 The report files are written atomically, so run.sh prefers them to the console line, which a crash can cut
